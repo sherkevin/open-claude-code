@@ -20,6 +20,7 @@ import anyio
 import httpx
 from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
+from pydantic import ValidationError
 from referencing import Registry
 from referencing.exceptions import NoSuchResource
 
@@ -33,6 +34,29 @@ MAX_RESPONSE_BYTES = 1_000_000
 MAX_MODEL_RESULT_BYTES = 32_000
 MAX_SCHEMA_BYTES = 128_000
 MCP_TIMEOUT_SECONDS = 60
+# Only upstream codes verified against real evidence may cross the trust
+# boundary. Adding a code requires captured, reviewed protocol evidence, not a
+# model or remote message claiming it is safe.
+KNOWN_UPSTREAM_TOOL_ERROR_CODES = frozenset({"QUERY_EXECUTION_FAILED"})
+# A correlation ID is echoed only when it is exactly a canonical UUID. This is
+# the same bounded shape the connector's local diagnostic already validates.
+UPSTREAM_REQUEST_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE | re.ASCII,
+)
+MAX_UPSTREAM_ERROR_DETAIL_BYTES = 16 * 1024
+# MCP protocol-level transport error codes for a closed session or an expired
+# request deadline. They are fixed codes, not remote prose, so they may be
+# classified without reading message text.
+MCP_CONNECTION_CLOSED = -32000
+MCP_REQUEST_TIMEOUT = -32001
+_ANYIO_STREAM_ERRORS = tuple(
+    cls for cls in (
+        getattr(anyio, "BrokenResourceError", None),
+        getattr(anyio, "ClosedResourceError", None),
+        getattr(anyio, "EndOfStream", None),
+    ) if isinstance(cls, type)
+)
 _transport_logging = ContextVar("harness_mcp_transport_logging", default=False)
 
 
@@ -222,6 +246,158 @@ def clean_mcp_value(value, credential=None):
     return value
 
 
+def _bounded_error_object(value):
+    """Parse one bounded candidate; never retain unknown remote fields."""
+    if isinstance(value, str):
+        try:
+            if len(value.encode("utf-8")) > MAX_UPSTREAM_ERROR_DETAIL_BYTES:
+                return None
+        except UnicodeError:
+            return None
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    try:
+        if len(encoded(value).encode("utf-8")) > MAX_UPSTREAM_ERROR_DETAIL_BYTES:
+            return None
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        return None
+    return value
+
+
+def known_upstream_tool_error(result):
+    """Return (code, request_id) only for an allowlisted, validated shape.
+
+    MCP transports report tool failures inside a successful JSON-RPC result
+    (``isError=true``). The remote text is business data and must not be
+    projected to the model, evidence, or logs. Only a fixed code verified in
+    real evidence and a canonical UUID correlation ID may cross this boundary.
+    """
+    candidates = []
+    structured = getattr(result, "structuredContent", None)
+    if structured is None:
+        structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        candidates.append(structured)
+    content = getattr(result, "content", None)
+    if isinstance(content, (list, tuple)):
+        for item in content:
+            text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+            candidates.append(text)
+    for candidate in candidates:
+        payload = _bounded_error_object(candidate)
+        if payload is None:
+            continue
+        code = payload.get("code")
+        if isinstance(code, str) and code in KNOWN_UPSTREAM_TOOL_ERROR_CODES:
+            request_id = payload.get("request_id")
+            verified = isinstance(request_id, str) and UPSTREAM_REQUEST_ID.fullmatch(request_id)
+            return code, request_id if verified else None
+    return None, None
+
+
+def tool_result_failure(result, credential=None):
+    """Translate an explicit remote tool failure into a bounded public error."""
+    code, request_id = known_upstream_tool_error(result)
+    if request_id and isinstance(credential, str) and request_id.lower() in credential.lower():
+        request_id = None
+    detail = f"错误码 {code}" if code else "isError=true"
+    if request_id:
+        detail += f"，请求号 {request_id}"
+    message = (f"上游业务工具明确报告执行失败（{detail}）；本次未取得可用业务结果，"
+               "外部操作不会自动重试。该状态由上游 MCP 工具返回，不等同于开物登录、"
+               "MCP 网络连接或业务数据库账号的结论。")
+    if request_id:
+        message += "可按请求号核对上游 MCP 及业务服务日志。"
+    return AppError(502, "HARNESS_MCP_TOOL_ERROR", message)
+
+
+def _is_mcp_error(exc):
+    try:
+        from mcp.shared.exceptions import McpError
+    except ImportError:
+        return False
+    return isinstance(exc, McpError)
+
+
+def _mcp_error_code(exc):
+    if not _is_mcp_error(exc):
+        return None
+    code = getattr(getattr(exc, "error", None), "code", None)
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+
+def _http_status(exc):
+    # Only a real HTTP response object is evidence of an HTTP status.
+    # McpError.error.message can be entirely controlled by a remote JSON-RPC
+    # peer, so never infer authentication or transport status from that text.
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if type(status) is int and 100 <= status <= 599:
+            return status
+    return None
+
+
+def classify_mcp_failure(exc):
+    """Map only determinable transport/protocol evidence to fixed public codes.
+
+    Never copy exception text: it can contain a URL, credential, remote body,
+    or business record. HTTP 401/403 describes MCP authentication, not a SQL
+    Server login result, so it must not be presented as a database diagnosis.
+    """
+    status = _http_status(exc)
+    if status in (401, 403):
+        return AppError(
+            502, "HARNESS_MCP_AUTH_REJECTED",
+            f"上游 MCP 服务拒绝认证（HTTP {status}）。这只表示 MCP 接入认证或授权未通过，"
+            "不能据此判断业务数据库 SQL 登录失败或业务账号状态；本次未取得业务结果，未自动重试。",
+        )
+    if status is not None:
+        if 300 <= status <= 399:
+            return AppError(
+                502, "HARNESS_MCP_PROTOCOL_ERROR",
+                "上游 MCP 返回了不允许的重定向，未继续请求，未取得业务结果；本次未自动重试。",
+            )
+        return AppError(
+            502, "HARNESS_MCP_HTTP_ERROR",
+            f"上游 MCP 服务返回 HTTP {status}，未取得业务结果；本次未自动重试。",
+        )
+    mcp_code = _mcp_error_code(exc)
+    timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException))
+    if timed_out or mcp_code == MCP_REQUEST_TIMEOUT:
+        return AppError(
+            504, "HARNESS_MCP_TIMEOUT",
+            "业务工具调用超时，未取得可核验结果；上游可能仍在执行，本平台未自动重试，"
+            "请核对业务状态后再决定是否重发。",
+        )
+    if mcp_code == MCP_CONNECTION_CLOSED:
+        return AppError(
+            502, "HARNESS_MCP_NETWORK_UNAVAILABLE",
+            "上游 MCP 会话已关闭或连接中断，未取得业务结果；本次未自动重试。"
+            "请检查连接器、内网中继和网络状态。",
+        )
+    if _is_mcp_error(exc) or isinstance(exc, (
+            httpx.ProtocolError, httpx.DecodingError, json.JSONDecodeError, ValidationError,
+            UnicodeError, RecursionError)):
+        return AppError(
+            502, "HARNESS_MCP_PROTOCOL_ERROR",
+            "上游 MCP 的协议或结果格式未通过校验，未取得可用业务结果；本次未自动重试。",
+        )
+    if isinstance(exc, (httpx.TransportError, OSError, *_ANYIO_STREAM_ERRORS)):
+        return AppError(
+            502, "HARNESS_MCP_NETWORK_UNAVAILABLE",
+            "无法连接上游 MCP 服务或连接中断，未取得业务结果；本次未自动重试。"
+            "请检查连接器、内网中继和网络状态。",
+        )
+    return AppError(
+        502, "HARNESS_MCP_TOOL_FAILED",
+        "业务工具未完成，外部操作不会自动重试；请核对业务状态后再决定是否重发",
+    )
+
+
 def offline_resource(uri):
     raise NoSuchResource(ref=uri)
 
@@ -252,15 +428,39 @@ def schema_validator(schema):
         raise AppError(422, "HARNESS_MCP_SCHEMA_UNSUPPORTED", "业务工具参数定义无效或包含不支持的外部引用") from None
 
 
+class MCPTransportEvidence:
+    """One call's locally observed failure; never store remote content.
+
+    The SDK runs transport tasks in a task group and may surface a timeout or
+    wrapper exception instead of the original response guard exception.
+    Retain a bounded host classification before that information is lost.
+    Successful protocol steps reset the receipt; a cleanup DELETE cannot
+    replace evidence from the actual request.
+    """
+    def __init__(self):
+        self.failure = None
+
+    def reset(self):
+        self.failure = None
+
+    def record(self, failure):
+        if self.failure is None:
+            self.failure = failure
+
+
 class BoundedStream(httpx.AsyncByteStream):
-    def __init__(self, stream):
+    def __init__(self, stream, evidence=None):
         self.stream = stream
+        self.evidence = evidence
 
     async def __aiter__(self):
         size = 0
         async for chunk in self.stream:
             size += len(chunk)
             if size > MAX_RESPONSE_BYTES:
+                if self.evidence is not None:
+                    self.evidence.record(AppError(502, "HARNESS_MCP_RESPONSE_TOO_LARGE",
+                        "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。"))
                 raise httpx.DecodingError("MCP response exceeded the host limit")
             yield chunk
 
@@ -268,16 +468,30 @@ class BoundedStream(httpx.AsyncByteStream):
         await self.stream.aclose()
 
 
-async def bound_response(response):
+async def bound_response(response, evidence=None):
     # The official MCP transport can follow same-origin redirects itself even
     # when httpx.follow_redirects is false. Reject before it can replay a POST.
+    # DELETE is cleanup; do not let its status override request evidence.
+    receipt = evidence if response.request.method != "DELETE" else None
     if response.is_redirect:
+        error = httpx.HTTPStatusError("MCP redirects are not supported", request=response.request, response=response)
+        if receipt is not None:
+            receipt.record(classify_mcp_failure(error))
         await response.aclose()
-        raise httpx.HTTPStatusError("MCP redirects are not supported", request=response.request, response=response)
+        raise error
     if response.headers.get("Content-Encoding", "identity").lower().strip() != "identity":
+        error = httpx.DecodingError("Compressed MCP responses are not supported")
+        if receipt is not None:
+            receipt.record(classify_mcp_failure(error))
         await response.aclose()
-        raise httpx.DecodingError("Compressed MCP responses are not supported")
-    response.stream = BoundedStream(response.stream)
+        raise error
+    # The SDK's optional GET stream can legitimately return 405; only a
+    # rejected POST is an HTTP failure receipt for a request step. Do not
+    # change the SDK's handling, follow redirects, or replay an operation.
+    if receipt is not None and response.request.method == "POST" and response.is_error:
+        receipt.record(classify_mcp_failure(httpx.HTTPStatusError(
+            "MCP request HTTP failure", request=response.request, response=response)))
+    response.stream = BoundedStream(response.stream, receipt)
 
 
 class MCPBusinessTool:
@@ -340,6 +554,11 @@ class MCPBusinessTool:
         self.runtime.service.policy.require_tool(self.canonical_name)
         row = self.current()
         recheck()
+        transport_evidence = MCPTransportEvidence()
+
+        async def response_hook(response):
+            await bound_response(response, transport_evidence)
+
         try:
             with transport_logs(), anyio.fail_after(MCP_TIMEOUT_SECONDS):
                 headers = {**self.route.get("headers", {}), "Accept-Encoding": "identity"}
@@ -350,12 +569,13 @@ class MCPBusinessTool:
                     self.current()
                     recheck()
                 async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(MCP_TIMEOUT_SECONDS, connect=10),
-                        follow_redirects=False, max_redirects=0, trust_env=False, event_hooks={"response": [bound_response]}) as http:
+                        follow_redirects=False, max_redirects=0, trust_env=False, event_hooks={"response": [response_hook]}) as http:
                     async with streamable_http_client(self.route["url"], http_client=http) as streams:
                         async with ClientSession(streams[0], streams[1]) as session:
                             await session.initialize()
                             matches, cursor = [], None
                             for _ in range(20):
+                                transport_evidence.reset()
                                 response = await session.list_tools(cursor=cursor)
                                 matches.extend(tool for tool in response.tools if tool.name == self.server_tool)
                                 cursor = response.nextCursor
@@ -372,30 +592,44 @@ class MCPBusinessTool:
                             # Network initialization is an await boundary: an
                             # old approval cannot survive revocation during it.
                             recheck()
-                            result = await session.call_tool(self.server_tool, arguments=arguments,
-                                read_timeout_seconds=timedelta(seconds=MCP_TIMEOUT_SECONDS))
+                            transport_evidence.reset()
+                            try:
+                                result = await session.call_tool(self.server_tool, arguments=arguments,
+                                    read_timeout_seconds=timedelta(seconds=MCP_TIMEOUT_SECONDS))
+                            except Exception as exc:
+                                # Capture typed RPC evidence before the SDK task-group
+                                # exits and potentially wraps the original exception.
+                                transport_evidence.record(classify_mcp_failure(exc))
+                                raise
             if result.isError:
-                raise ValueError("remote tool error")
-            body = result.model_dump(mode="json", exclude_none=True)
-            if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
-                raise ValueError("large result")
-            if any(item.get("type") != "text" for item in body.get("content", [])):
-                raise AppError(422, "HARNESS_MCP_RESULT_UNSUPPORTED", "此业务工具返回了尚未验收的非文本内容")
-            body = include_structured_text(body)
-            # Decide equivalence before clean() normalizes JSON text, so a
-            # duplicate-key/precision ambiguity cannot become false equality.
-            body = self.clean(clean_mcp_value(body, credential)) if self.oauth else self.clean(body)
-            if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
-                raise ValueError("large normalized result")
-            enforce_model_result_budget(body)
-            return body
+                raise tool_result_failure(result, credential)
+            try:
+                body = result.model_dump(mode="json", exclude_none=True)
+                if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
+                    raise AppError(502, "HARNESS_MCP_RESPONSE_TOO_LARGE",
+                        "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。")
+                if any(item.get("type") != "text" for item in body.get("content", [])):
+                    raise AppError(422, "HARNESS_MCP_RESULT_UNSUPPORTED", "此业务工具返回了尚未验收的非文本内容")
+                body = include_structured_text(body)
+                # Decide equivalence before clean() normalizes JSON text, so a
+                # duplicate-key/precision ambiguity cannot become false equality.
+                body = self.clean(clean_mcp_value(body, credential)) if self.oauth else self.clean(body)
+                if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
+                    raise AppError(502, "HARNESS_MCP_RESPONSE_TOO_LARGE",
+                        "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。")
+                enforce_model_result_budget(body)
+                return body
+            except AppError:
+                raise
+            except (ValueError, TypeError, RecursionError, UnicodeError, InvalidOperation):
+                raise AppError(422, "MCP_RESULT_INVALID", "业务工具回包不是可核验的有限 JSON 数据，未作为业务结果使用") from None
         except asyncio.CancelledError:
             raise
         except AppError:
             raise
-        except Exception:
-            # Never persist arbitrary remote exceptions, headers or URLs.
-            raise AppError(502, "HARNESS_MCP_TOOL_FAILED", "业务工具未完成，外部操作不会自动重试；请核对业务状态后再决定是否重发") from None
+        except Exception as exc:
+            # Never persist arbitrary remote exceptions, headers, URLs or bodies.
+            raise (transport_evidence.failure or classify_mcp_failure(exc)) from None
 
 
 def build_mcp_tools(runtime):

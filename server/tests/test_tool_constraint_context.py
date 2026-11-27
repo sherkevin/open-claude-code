@@ -125,3 +125,28 @@ def test_large_combined_rules_fail_explicitly_before_entering_model_context(env)
 def test_trial_context_has_no_business_config_or_secret_access():
     runtime = SimpleNamespace(service=SimpleNamespace(policy=SimpleNamespace(is_trial=True)))
     assert sdk_constraint_context(runtime) == ""
+
+
+def test_confirmed_dictionary_and_success_sample_use_existing_instruction_path(env):
+    dictionary = (
+        "【合成业务数据目录，仅用于配置验收，客户确认后替换】\n"
+        "数据集 SYNTHETIC-DATASET-01：合成订单明细。\n"
+        "字段 synthetic_order_id：合成订单号。\n"
+        "成功查询样例：dataset=SYNTHETIC-DATASET-01，field=synthetic_order_id，rows=1。\n"
+        "只能使用以上已确认值；未确认时先询问，不猜测编码或字段。"
+    )
+    env.service.save_assistant({"instructions": dictionary}, env.assistant["id"], user=env.user)
+    prepare(env)
+
+    async def unused(*args, **kwargs):
+        raise AssertionError("Configuration inspection must not execute a tool")
+
+    runtime = HarnessRuntime(env.service, env.conversation["id"],
+                             env.service.runtime_config(env.conversation["id"]), unused, unused)
+    assert runtime.config["instructions"] == dictionary
+    assert json.dumps(dictionary, ensure_ascii=False) in runtime.model_system_prompt()
+    # Existing binding and deterministic constraints stay unchanged: prose
+    # context is model input, never a new grant or a relaxed request boundary.
+    assert len(runtime.bridge.business_tools) == 1
+    definition = next(iter(runtime.bridge.business_tools.values())).definition()
+    assert definition["input_schema"] == constrained_input_schema(REMOTE, CONSTRAINT)
