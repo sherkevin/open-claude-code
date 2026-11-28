@@ -34,6 +34,15 @@ REQUIRED_MARKERS = (
     ("describe_code_only", r"精确详情只按\s*`code`"),
     ("no_field_guessing", r"不得猜测字段名"),
     ("finite_discovery", r"有限发现"),
+    ("bounded_keyword_search", r"最多两次关键词检索"),
+    ("bounded_detail_refresh", r"字段失败最多一次精确详情复核"),
+    ("identity_scope", r"仅有全员可见记录不能代替本人记录"),
+    ("business_error_distinction", r"NOT_AVAILABLE[^\n]+QUERY_EXECUTION_FAILED[^\n]+HTTP 200 不覆盖业务失败"),
+    ("grain_and_currency", r"同一订单头金额不得按明细重复累计，不跨币种直接相加"),
+    ("pagination_scope", r"跨页必须保持数据集、字段、过滤、排序、权限和连接版本一致"),
+    ("deduplication_boundary", r"仅按已证实唯一业务键去重；无键时只能报告行数口径"),
+    ("bounded_retry", r"可恢复的只读失败最多重试一次"),
+    ("manual_evidence", r"未取得手册时说明资料不足，不编造菜单或操作步骤"),
     ("no_forced_discovery", r"不重复发现|按需且有界"),
     ("order_by_clause", r"order_by"),
     ("select_explicit_alias", r"聚合一律使用显式\s*`alias`"),
@@ -324,9 +333,15 @@ def validate_page_claim(claim: dict, result: dict) -> list[str]:
 def validate_discovery(plan: dict) -> list[str]:
     """Discovery is bounded and skipped when the needed fields are already verified."""
     errors: list[str] = []
-    rounds = int(plan.get("describe_rounds", 0))
-    if rounds > 3:
-        errors.append("too_many_discovery_rounds")
+    rounds = int(plan.get("keyword_searches", 0))
+    if rounds > 2:
+        errors.append("too_many_keyword_searches")
+    if rounds == 2 and not plan.get("synonym_needed"):
+        errors.append("unnecessary_synonym_search")
+    if plan.get("detail_refreshes", 0) > 1:
+        errors.append("too_many_detail_refreshes")
+    if plan.get("required_dimension_absent") and plan.get("continued_after_absence"):
+        errors.append("continued_after_absence")
     if plan.get("already_verified") and rounds and not plan.get("needed_refresh"):
         errors.append("unnecessary_discovery")
     return sorted(set(errors))
@@ -514,18 +529,27 @@ def test_describe_detail_rejects_pagination_arguments():
 
 
 def test_discovery_is_on_demand_and_bounded():
-    assert validate_discovery({"already_verified": True, "describe_rounds": 0}) == []
-    assert validate_discovery({"already_verified": False, "describe_rounds": 3}) == []
+    assert validate_discovery({"already_verified": True, "keyword_searches": 0}) == []
+    assert validate_discovery({"already_verified": False, "keyword_searches": 2, "synonym_needed": True}) == []
     assert (
-        validate_discovery({"already_verified": False, "describe_rounds": 4})
-        == ["too_many_discovery_rounds"]
+        validate_discovery({"already_verified": False, "keyword_searches": 3})
+        == ["too_many_keyword_searches"]
     )
     assert validate_discovery(
-        {"already_verified": True, "describe_rounds": 1}
+        {"already_verified": True, "keyword_searches": 1}
     ) == ["unnecessary_discovery"]
     assert validate_discovery(
-        {"already_verified": True, "describe_rounds": 1, "needed_refresh": True}
+        {"already_verified": True, "keyword_searches": 1, "needed_refresh": True}
     ) == []
+
+
+@pytest.mark.parametrize(("plan", "expected"), [
+    ({"keyword_searches": 2}, "unnecessary_synonym_search"),
+    ({"detail_refreshes": 2}, "too_many_detail_refreshes"),
+    ({"required_dimension_absent": True, "continued_after_absence": True}, "continued_after_absence"),
+])
+def test_discovery_stops_at_the_declared_boundaries(plan, expected):
+    assert validate_discovery(plan) == [expected]
 
 
 def test_rows_is_page_size_not_length_of_data():
