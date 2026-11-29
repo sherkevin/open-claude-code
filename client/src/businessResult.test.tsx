@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import BusinessResults, { BusinessResultCard, csvCell, displayBusinessCell, displayBusinessTime, parseBusinessResult, preferredChartMetric, questionForRun, resultCSV, resultsFromEvents } from './BusinessResult';
+import BusinessResults, { BusinessResultCard, BusinessResultChart, chartSeries, csvCell, displayBusinessCell, displayBusinessTime, parseBusinessResult, preferredChartMetric, questionForRun, resultCSV, resultsFromEvents } from './BusinessResult';
 import type { Message, StreamEvent } from './types';
 const sample=()=>({schema_version:'business-result/v1',title:'发货汇总',columns:[{key:'customer',label:'客户'},{key:'amount',label:'金额',unit:'CNY'}],rows:[{customer:'甲厂',amount:1200},{customer:'乙厂',amount:2400}],scope:{region:'华北',date:'2026-11-14'},complete:true,synthetic:true,truncated:false,total_rows:2,warnings:[],data_time:'2026-11-14T10:00:00+08:00'});
 const event=(success:unknown=true,run='run-1'):StreamEvent=>({id:1,run_id:run,type:'tool.completed',created_at:'2026-11-14',data:{success,business_result:sample(),source_ids:['src_1']}});
@@ -119,6 +119,113 @@ it('formats explicit monetary units with two minimum decimals without changing s
  expect(resultCSV(data,'money',1)).toContain('"7112374.3"');
 });
 
+
+describe('chart truthfulness uses only returned numeric values',()=>{
+ const chartResult=(overrides: Record<string, unknown>={})=>parseBusinessResult({...sample(),...overrides})!;
+ const bars=(html: string)=>html.match(/class="br-bar-row"/g)?.length||0;
+ it('keeps a returned zero as a zero bar and reports null rows as missing rather than zero',()=>{
+   const result=chartResult({rows:[{customer:'零值厂',amount:0},{customer:'有值厂',amount:5},{customer:'缺失厂',amount:null}]});
+   const series=chartSeries(result,'amount','customer');
+   expect(series.points).toEqual([{index:0,label:'零值厂',value:0},{index:1,label:'有值厂',value:5}]);
+   expect(series).toMatchObject({usable:2,missing:1,omitted:0,zero:1,max:5,cap:20});
+   const html=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+   expect(bars(html)).toBe(2);
+   expect(html).toMatch(/style="width:0%;?"/);
+   expect(html).toContain('可用数值中零值 1 条');
+   expect(html).toContain('1 行该指标为空或未提供数值，未按零绘制');
+   expect(html).toContain('可用数值 2 条，全部显示');
+   expect(html).toContain('>0.00</strong>');
+   expect(html).toContain('>5.00</strong>');
+   expect(html).not.toContain('缺失厂');
+   expect(html).not.toContain('当前结果前');
+   expect(renderToStaticMarkup(<BusinessResultCard result={result} runId="zero" eventId={1}/>)).toContain('图表</button>');
+ });
+ it('does not offer or draw a chart with fewer than two usable values',()=>{
+   for(const rows of [[{customer:'甲厂',amount:null},{customer:'乙厂',amount:null}],[{customer:'甲厂',amount:7},{customer:'乙厂',amount:null}]]){
+     const result=chartResult({rows});
+     expect(renderToStaticMarkup(<BusinessResultCard result={result} runId="sparse" eventId={1}/>)).not.toContain('图表</button>');
+     const html=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+     expect(bars(html)).toBe(0);
+     expect(html).toContain('未绘制图表');expect(html).not.toContain('当前结果前');
+   }
+   const singleZero=chartResult({rows:[{customer:'甲厂',amount:0},{customer:'乙厂',amount:null}]});
+   expect(chartSeries(singleZero,'amount','customer')).toMatchObject({usable:1,missing:1,zero:1});
+   expect(renderToStaticMarkup(<BusinessResultChart result={singleZero} metric="amount" label="customer"/>)).toContain('可用数值中零值 1 条');
+   const empty=chartResult({rows:[],total_rows:0});
+   expect(chartSeries(empty,'amount','customer')).toMatchObject({points:[],usable:0,missing:0,omitted:0,zero:0,max:0});
+   const emptyHtml=renderToStaticMarkup(<BusinessResultCard result={empty} runId="empty" eventId={2}/>);
+   expect(emptyHtml).toContain('本次查询未返回记录');expect(emptyHtml).not.toContain('图表</button>');
+ });
+ it('keeps the chart selector available for an alternative metric without substituting the sparse default',()=>{
+   const result=chartResult({columns:[{key:'customer',label:'客户'},{key:'amount',label:'金额',unit:'CNY'},{key:'other',label:'其他数量',unit:'件'}],rows:[{customer:'甲厂',amount:1,other:10},{customer:'乙厂',amount:null,other:20}]});
+   expect(renderToStaticMarkup(<BusinessResultCard result={result} runId="sparse-alt" eventId={1} question="金额"/>)).toContain('图表</button>');
+   const sparse=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+   expect(bars(sparse)).toBe(0);
+   expect(sparse).toContain('不足 2 条');
+   expect(bars(renderToStaticMarkup(<BusinessResultChart result={result} metric="other" label="customer"/>))).toBe(2);
+ });
+ it('does not draw invalid negative or missing selected columns',()=>{
+   const result=chartResult({rows:[{customer:'甲厂',amount:-3},{customer:'乙厂',amount:5}]});
+   expect(chartSeries(result,'amount','customer').points).toEqual([]);
+   expect(chartSeries(chartResult(),'amount','absent').points).toEqual([]);
+   expect(bars(renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>))).toBe(0);
+ });
+ it('keeps returned order and states the exact omitted count at the 20-row display cap',()=>{
+   const rows=Array.from({length:25},(_,index)=>({customer:`客户-${index+1}`,amount:(index+1)*10}));
+   const result=chartResult({rows});
+   const series=chartSeries(result,'amount','customer');
+   expect(series.points).toHaveLength(20);
+   expect(series.points.map(point=>point.index)).toEqual(Array.from({length:20},(_,index)=>index));
+   expect(series.points[0]).toMatchObject({label:'客户-1',value:10});
+   expect(series.points[19]).toMatchObject({label:'客户-20',value:200});
+   expect(series).toMatchObject({usable:25,missing:0,omitted:5,cap:20});
+   const html=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+   expect(bars(html)).toBe(20);
+   expect(html).toContain('可用数值 25 条，仅显示前 20 条（显示上限 20 条），另有 5 条可用数值未显示');
+   expect(html).toContain('title="客户-1"');expect(html).toContain('title="客户-20"');expect(html).not.toContain('客户-21');
+   expect(html.indexOf('title="客户-1"')).toBeLessThan(html.indexOf('title="客户-2"'));
+   expect(html.indexOf('title="客户-2"')).toBeLessThan(html.indexOf('title="客户-3"'));
+ });
+ it('skips null metric cells without changing the returned row order',()=>{
+   const result=chartResult({rows:[{customer:'甲厂',amount:1},{customer:'乙厂',amount:null},{customer:'丙厂',amount:0},{customer:'丁厂',amount:4}]});
+   const series=chartSeries(result,'amount','customer');
+   expect(series.points.map(point=>point.index)).toEqual([0,2,3]);
+   expect(series.points.map(point=>point.label)).toEqual(['甲厂','丙厂','丁厂']);
+   const html=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+   expect(html.indexOf('title="甲厂"')).toBeLessThan(html.indexOf('title="丙厂"'));
+   expect(html.indexOf('title="丙厂"')).toBeLessThan(html.indexOf('title="丁厂"'));
+   expect(html).not.toContain('乙厂');
+ });
+ it('shows partial, unknown and truncated source coverage in the chart caption',()=>{
+   const cases=[
+     {complete:false,truncated:false,caption:'覆盖状态：部分结果',absent:'完整性未说明'},
+     {complete:null,truncated:false,caption:'覆盖状态：完整性未说明',absent:'数据源标记为完整'},
+     {complete:true,truncated:true,caption:'覆盖状态：结果已截取',absent:'数据源标记为完整'},
+     {complete:true,truncated:false,caption:'覆盖状态：数据源标记为完整',absent:'部分结果'},
+   ];
+   for(const item of cases){
+     const html=renderToStaticMarkup(<BusinessResultChart result={chartResult({complete:item.complete,truncated:item.truncated})} metric="amount" label="customer"/>);
+     expect(html).toContain(item.caption);expect(html).not.toContain(item.absent);
+     expect(html).toContain('不重新聚合');expect(html).toContain('不代表业务总量');
+   }
+ });
+ it('never substitutes another grouping or metric column for the selected keys',()=>{
+   const result=chartResult({columns:[{key:'customer',label:'客户'},{key:'region',label:'区域'},{key:'amount',label:'金额',unit:'CNY'},{key:'other',label:'其他数量',unit:'件'}],
+     rows:[{customer:null,region:'华北',amount:3,other:8},{customer:'',region:'华东',amount:2,other:9}]});
+   const series=chartSeries(result,'amount','customer');
+   expect(series.points).toEqual([{index:0,label:'未提供',value:3},{index:1,label:'（空文本）',value:2}]);
+   const html=renderToStaticMarkup(<BusinessResultChart result={result} metric="amount" label="customer"/>);
+   expect(html).toContain('未提供');expect(html).toContain('（空文本）');
+   expect(html).not.toContain('华北');expect(html).not.toContain('华东');
+   expect(html).not.toContain('8.00');expect(html).not.toContain('9.00');
+   const sparse=chartResult({columns:[{key:'customer',label:'客户'},{key:'amount',label:'金额',unit:'CNY'},{key:'other',label:'其他数量',unit:'件'}],
+     rows:[{customer:'甲厂',amount:1,other:10},{customer:'乙厂',amount:null,other:20}]});
+   expect(chartSeries(sparse,'amount','customer').points).toEqual([{index:0,label:'甲厂',value:1}]);
+   const sparseHtml=renderToStaticMarkup(<BusinessResultChart result={sparse} metric="amount" label="customer"/>);
+   expect(sparseHtml).not.toContain('10.00');expect(sparseHtml).not.toContain('20.00');
+   expect(sparseHtml).toContain('可用数值 1 条，不足 2 条，未绘制图表');
+ });
+});
 
 it('presents source data time without browser timezone conversion or loss of precision',()=>{
  expect(displayBusinessTime('2026-11-14T12:00:00+08:00')).toBe('2026-11-14 12:00:00（UTC+08:00）');
