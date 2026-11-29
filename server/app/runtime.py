@@ -142,15 +142,23 @@ def result_fact_metadata(success, result, sources, arguments=None):
     from .business_results import project_business_result
     business_result = project_business_result(result, metadata["source_ids"])
     count_receipt = None
+    matrix_receipt = None
     if business_result is None and isinstance(arguments, dict):
         from .huawi_aggregate_receipt import count_receipt_metadata
         aggregate = count_receipt_metadata(arguments, result, metadata["source_ids"])
         if aggregate is not None:
             business_result = aggregate["business_result"]
             count_receipt = aggregate["count_receipt"]
+        else:
+            from .huawi_matrix_projection import matrix_receipt_metadata
+            matrix = matrix_receipt_metadata(arguments, result, metadata["source_ids"])
+            if matrix is not None:
+                business_result = matrix["business_result"]
+                matrix_receipt = matrix["matrix_receipt"]
     return {"source_ids": metadata["source_ids"], "result_facts": facts,
             **({"business_result": business_result} if business_result is not None else {}),
-            **({"count_receipt": count_receipt} if count_receipt is not None else {})}
+            **({"count_receipt": count_receipt} if count_receipt is not None else {}),
+            **({"matrix_receipt": matrix_receipt} if matrix_receipt is not None else {})}
 
 
 def model_execution_error(result, assistant_error=None):
@@ -568,7 +576,10 @@ class SDKRuntime(WorkspaceRuntime):
                     from .business_results import presentation_receipt, count_presentation_receipt
                     from .mcp_tools import enforce_model_result_budget
                     receipt = result_facts.get("count_receipt")
-                    display = count_presentation_receipt(receipt) if receipt else presentation_receipt(response)
+                    from .huawi_matrix_projection import matrix_presentation_receipt
+                    display = (count_presentation_receipt(receipt) if receipt else
+                               matrix_presentation_receipt(result_facts) if result_facts.get("matrix_receipt") else
+                               presentation_receipt(response))
                     combined = replacement + "\n" + (display or "")
                     try:
                         extra["model_input_bytes"] = enforce_model_result_budget({"content": [{"type": "text", "text": combined}]})

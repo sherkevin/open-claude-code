@@ -526,3 +526,48 @@ def project_matrix_result(query, result):
     if len(encoded) > MAX_RESULT_BYTES:
         return None
     return projection
+
+
+def matrix_receipt_metadata(query, result, source_ids=()):
+    """Bounded display only, after an authorized host query; no new authority.
+
+    Existing canonical cards and strict ungrouped aggregate rules win.
+    Never turn an empty or rejected ungrouped count into a matrix card.
+    Preserve unknown total/complete and avoid duplicate raw rows in events.
+    """
+    from .business_results import project_business_result
+    if project_business_result(result) is not None:
+        return None
+    p = project_matrix_result(query, result)
+    if p is None or (p["has_aggregate"] and not p["grouped"]):
+        return None
+    card = project_business_result({"structuredContent": {
+        "title": "工具报告查询结果（当前页）",
+        "columns": [{"key": c["name"], "label": c["name"]} for c in p["columns"]],
+        "rows": p["rows"],
+        "warnings": p["warnings"],
+    }}, source_ids)
+    if card is None:
+        return None
+    receipt = {k: p[k] for k in (
+        "classification", "dataset", "returned_rows", "page", "page_size",
+        "has_more", "total_basis", "grouped", "filtered", "scope_verified",
+        "aggregate_value_verified", "pagination_completeness", "select_column_binding"
+    )}
+    return {"matrix_receipt": receipt, "business_result": card}
+
+
+def matrix_presentation_receipt(metadata):
+    """No remote strings in the host-generated model instruction."""
+    if not metadata:
+        return None
+    p = metadata["matrix_receipt"]
+    return (
+        "【工作台显示回执：当前查询页】"
+        f"页码={p['page']}，页大小={p['page_size']}，"
+        f"返回行数={p['returned_rows']}，has_more={str(p['has_more']).lower()}。"
+        "仅显示本次工具报告的已选列；空页不是业务零，"
+        "输出行数不等于底层记录数，分组及聚合值未经独立核验。"
+        "不得据此声称权限范围、完整性或全量；若需全量，"
+        "须先核实业务口径和分页规则。"
+    )

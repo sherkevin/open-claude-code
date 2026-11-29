@@ -410,9 +410,13 @@ class HarnessToolBridge:
                     sources = [source["id"] for source in registered][:30]
                     from .huawi_aggregate_receipt import count_receipt_metadata
                     aggregate = count_receipt_metadata(arguments, result, sources) if business.server_tool == "query" else None
+                    from .huawi_matrix_projection import matrix_receipt_metadata, matrix_presentation_receipt
+                    matrix = (matrix_receipt_metadata(arguments, result, sources)
+                              if business.server_tool == "query" and aggregate is None else None)
                     display_status = (
                         count_presentation_receipt(aggregate["count_receipt"])
-                        if aggregate is not None else presentation_receipt(result))
+                        if aggregate is not None else matrix_presentation_receipt(matrix)
+                        if matrix is not None else presentation_receipt(result))
                     if display_status:
                         result["content"].append({"type": "text", "text": display_status})
                     # Citation context is real model input too; do not exempt it.
