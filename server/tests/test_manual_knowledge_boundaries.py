@@ -131,3 +131,29 @@ def test_nested_heading_still_counts_towards_system_ambiguity(system):
                           system="甲", record_evidence=audit.append)
     assert "打开状态为待确认的样卡" in reply["message"]
     assert [entry["document_id"] for entry in audit] == [flat.document_id]
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "暂无具体步骤。", "没有具体说明。", "缺少详细的操作步骤。", "尚无操作说明。",
+        "未给出可执行的流程。", "暂时没有提供相关操作指引。", "本页并无进一步说明。",
+        "具体步骤尚未列出。", "操作说明目前不完整。", "操作步骤未明确。",
+        "暂未提供这一环节的具体步骤。", "此处尚未整理出操作步骤。", "暂无有效的步骤可供使用。",
+    ],
+)
+def test_explicitly_missing_guidance_invalidates_the_whole_procedure(gap):
+    from app.manual_knowledge import _procedure
+
+    assert _procedure("演示系统", "如何登记？", f"1. 打开登记页。\n2. {gap}", "合成文档.md") is None
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["没有记录时，点击新建。", "如缺少必填字段，填写后保存。", "选择暂无说明的样卡。",
+     "暂无库存时打开补货页。", "如没有具体说明，请点击帮助。"],
+)
+def test_missing_business_data_can_be_a_condition_for_an_explicit_action(step):
+    from app.manual_knowledge import _procedure
+
+    assert _procedure("演示系统", "如何登记？", f"1. {step}", "合成文档.md").endswith(f"1. {step}")

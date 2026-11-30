@@ -46,6 +46,16 @@ _UNFINISHED = re.compile(
     r"|占位(?:符)?|\b(?:TODO|TBD|FIXME|placeholder)\b|\.{3}|…", re.IGNORECASE,
 )
 
+# A negative statement about procedure information is not itself a step.
+# Match the two concepts within a clause, irrespective of modifier or word order.
+_GUIDANCE = re.compile(r"步骤|说明|流程|指引|指南|方法|细则|指示|指导")
+_ABSENCE = re.compile(
+    r"没有|缺少|缺乏|欠缺|缺失|暂缺|空缺|不详|不完整|未明确|未定|不足以|"
+    r"无(?!须|需|误|关|论|线|效)|"
+    r"(?:未|暂不)(?:曾|能|予以)?(?:给出|提供|列出|记录|编写|载明|描述|制定|确定|公布|整理|编制|说明|补充)"
+)
+_ACTION = re.compile(r"点击|单击|选择|选中|填写|输入|保存|提交|打开|新建|新增|创建|核对|确认|复核|检查|登记|联系|上传|记录到")
+
 
 def _sections(text, query):
     headings = list(_HEADING.finditer(text))
@@ -75,11 +85,39 @@ def _sections(text, query):
         yield title, start, body if standalone else None
 
 
+def _missing_guidance(body):
+    for line in body.splitlines():
+        text = re.sub(r"^\s*\d+[.)、]\s*", "", line)
+        for sentence in re.split(r"[。；;！!？?]", text):
+            clauses = re.split(r"[，,]", sentence)
+            for i, clause in enumerate(clauses):
+                missing = _ABSENCE.search(clause)
+                subject = _GUIDANCE.search(clause)
+                if not missing or not subject:
+                    continue
+                # Only exempt an explicit data condition with an action, or a
+                # named field value used as the object of an instruction.
+                tail = clause[max(missing.end(), subject.end()):]
+                if (i + 1 < len(clauses) and
+                        (clause.lstrip().startswith(("如果", "若", "如", "当")) or clause.rstrip().endswith("时"))
+                        and _ACTION.search(clauses[i + 1])):
+                    continue
+                remainder = clause[missing.end():]
+                condition = re.search(r"(?:时|则|情况下)", remainder)
+                if condition and _ACTION.search(remainder[condition.end():]):
+                    continue
+                prefix = clause[:min(subject.start(), missing.start())]
+                if _ACTION.search(prefix) and (tail.startswith(("的", "”", "」")) or "是否" in prefix):
+                    continue
+                return True
+    return False
+
+
 def _procedure(system, title, body, filename):
     # Only emit a complete, consecutive sequence. Do not discard unmatched
     # lines: a discarded condition could change the meaning of a procedure.
     visible = f"{system}\n{title}\n{body}"
-    if (len(body) > 24000 or _PRIVATE.search(visible) or _UNFINISHED.search(body)
+    if (len(body) > 24000 or _PRIVATE.search(visible) or _UNFINISHED.search(body) or _missing_guidance(body)
             or Path(filename).stem.casefold() in visible.casefold()):
         return None
     lines = []
