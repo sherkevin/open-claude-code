@@ -598,17 +598,23 @@ class MCPBusinessTool:
                                 cursor = response.nextCursor
                                 if not cursor:
                                     break
-                            if cursor or len(matches) != 1 or encoded(matches[0].inputSchema) != encoded(self.input_schema):
-                                raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端定义已变化，请重新测试连接并发送任务")
-                            confirmation = getattr(recheck, "definition_digest", None)
-                            if confirmation:
-                                from .read_only_tools import require_eligible
-                                if require_eligible(matches[0]) != confirmation:
-                                    raise AppError(409, "READ_ONLY_CONFIRMATION_STALE", "远端工具定义已变化，请重新测试连接并确认只读用途")
-                            self.current()
-                            # Network initialization is an await boundary: an
-                            # old approval cannot survive revocation during it.
-                            recheck()
+                            try:
+                                if cursor or len(matches) != 1 or encoded(matches[0].inputSchema) != encoded(self.input_schema):
+                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端定义已变化，请重新测试连接并发送任务")
+                                confirmation = getattr(recheck, "definition_digest", None)
+                                if confirmation:
+                                    from .read_only_tools import require_eligible
+                                    if require_eligible(matches[0]) != confirmation:
+                                        raise AppError(409, "READ_ONLY_CONFIRMATION_STALE", "远端工具定义已变化，请重新测试连接并确认只读用途")
+                                self.current()
+                                # Network initialization is an await boundary: an
+                                # old approval cannot survive revocation during it.
+                                recheck()
+                            except AppError as failure:
+                                # Only host checks run in this block. Preserve their actual
+                                # rejection before the SDK task groups wrap it on exit.
+                                transport_evidence.record(failure)
+                                raise
                             transport_evidence.reset()
                             try:
                                 result = await session.call_tool(self.server_tool, arguments=arguments,
