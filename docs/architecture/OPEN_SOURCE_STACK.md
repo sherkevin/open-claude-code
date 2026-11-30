@@ -233,3 +233,5 @@ D3 默认关闭的产品 API 已独立验收：复用 Mem0 2.2.1 adapter、Mem0H
 Goal 父会话继续复用固定 DeepSeek Harness 的原生父子运行、开物原有共享名额及经本人权限校验的运行回执。用户提问和父答读取同一份子任务快照；历史分页仅有已确认的混合结局父答时，再读它自己的快照。未引入执行服务。见[父会话部分成果验收](../evidence/KAIWU_GOAL_PARTIAL_RESULTS_2026-11-28.md)。
 
 失败子项的续问沿用普通会话草稿和已有 Harness 分配入口。明确分配时只提交一个新子项，沿用当前成员和活动父轮的权限与资源限制。既有 Goal 授权保持结算状态。旧子号延续须由执行底层保存相应上下文；本次两端原生工具与开物的实际行为见[失败子项补做对照](../evidence/KAIWU_FAILED_CHILD_FOLLOWUP_2026-11-28.md)。
+
+2026-12-01 原生 Jobs 持久写入准入隔离合同（P2-003aa）：复用宿主既有 SQLite `BEGIN IMMEDIATE`/WAL 事务和会话级精确 owner-token 语义，每个会话一条 owner/generation 记录；两个独立连接只有一个准入赢家，活动行在进程重启后继续阻断，释放只接受精确 claim 并保留已释放行，代次用 CAS 递增。组件默认关闭，表不在 `app.db.SCHEMA`，只由显式 `initialize_schema` 创建；缺表/残表/无会话主键/写失败/回读不一致均 fail closed，无过期、PID、心跳、空注册表、重启、父回收或 force 清除路径。未新增依赖、job producer、PTY、shell、子进程、模型/工具权限或产品接线，未上线。原始27/27通过；独立反例修正后新增1项，联合回归82通过、1项固定官方Harness补验通过；真实跨进程重启探针通过。产品接入必须先把显式迁移和默认关闭开关落地，准入放在 `ensure_runtime` 的 runtime 构造之前，释放只放在 P2-003y/z 的同一精确进程退出证明之后；混合模式、重启后的旧进程和后代退出不由本组件证明。见 [准入证据](../evidence/KAIWU_JOBS_DURABLE_ADMISSION_2026-12-01.md) 与 docs/plans/KAIWU_PARITY_EXECUTION.md 的 P2-003aa。

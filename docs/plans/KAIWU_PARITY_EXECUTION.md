@@ -283,3 +283,9 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 接续 P2-003y 冻结候选，修复普通关闭路径可绕过栅栏的问题。`_close_runtime(require_reaped=False)`（普通 run 完成/取消、context、fork、配置指纹变化、actor 退役等）在 runtime 已发布 `owned_process` 时，关闭返回后必须由同一 runtime 的 `require_process_reaped` 对关闭前捕获的精确进程对象给出证明；关闭抛错、证明缺失/返回 false/为异步、或关闭过程中进程身份被替换或清空，均保留该 runtime 与精确进程身份并抛出错误，不再把 `runtime=None` 当作可重开。从未 spawn 进程（`owned_process is None`、无证明能力）的 legacy SDK/分路径保持原行为，不生成退出回执。新增确定性回归测试覆盖普通关闭无证明、健康证明、no-spawn、legacy、缺失/假/替换证明与精确进程释放；结果待总控独立执行，未上线。
 
 限制沿用 P2-003y：栅栏仅限当前宿主进程，重启后内存中的 runtime/进程身份与证明一并消失；本实现不声称父进程回收证明子进程，也不做持久生命周期迁移、跨宿主或重启后的旧进程处置。
+
+## P2-003aa 原生 Jobs 持久写入准入（2026-12-01）
+
+基于 ff6ba79 新增默认关闭、未接产品的隔离组件 `server/app/native_jobs_admission.py`：每个会话一条 `conversation_id` 主键的 owner/generation 记录，活动行无过期、PID、心跳、空注册表、重启或父回收清除路径。`admit` 在宿主既有 `Database.transaction()`（`BEGIN IMMEDIATE`）内完成读取、插入/代次 CAS 和事务内回读，提交成功后返回；两个独立连接只有一个赢家。释放只接受成功准入返回的精确 `WriterClaim`（generation + owner_token + host_instance），释放后保留行；下一次准入再按代次 CAS 递增。快照不暴露 token。缺表、残表、无会话主键、写入失败或回读不一致均 fail closed，显式 `initialize_schema` 只建表/索引且不修复残表。未修改 `runtime.py`/`config.py`/`db.py`，未创建 job、PTY、shell、子进程、模型或工具权限，未新增依赖或外部调用。原始27项及新增1项真实 SQLite 确定性测试，覆盖默认关闭零访问、两连接竞争、释放后代次 CAS、foreign/stale 身份、重启、时间老化、故障回滚、残表与无恢复面；原始27/27、修订联合82通过及固定Harness补验1/1、独立重启探针通过，未上线。证据见 [持久写入准入](../evidence/KAIWU_JOBS_DURABLE_ADMISSION_2026-12-01.md)。
+
+产品接入前置已逐条记录：先做显式迁移、再加默认关闭开关、准入必须在 `ensure_runtime` 的 `runtime_factory`/`connect` 之前、释放只能在 P2-003y/z 的同一精确进程退出证明之后；首次连接失败且无 `owned_process` 时保留活动行，重启/空注册表/父回收/超时均不释放。混合模式（部分 host 关闭或旧版本）不被本切片保护；若需支持，先落部署模式标记。回滚只停新准入，不删表、不删行。
