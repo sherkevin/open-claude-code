@@ -332,7 +332,7 @@ def test_session_approval_modes_use_the_same_certified_read_and_keep_permissions
     assert changes[-1]["actor_id"] == system.owner["id"] and changes[-1]["mode"] == mode
 
 
-@pytest.mark.parametrize("change", ["unchanged", "schema_changed", "tool_removed"])
+@pytest.mark.parametrize("change", ["unchanged", "schema_changed", "tool_removed", "connection_disabled"])
 def test_manual_approval_checks_the_live_catalog_before_call(system, change):
     new_run(system, permission_mode="manual")
 
@@ -345,9 +345,20 @@ def test_manual_approval_checks_the_live_catalog_before_call(system, change):
             system.server.tools[0]["inputSchema"]["properties"]["limit"]["maximum"] = 4
         elif change == "tool_removed":
             system.server.tools[:] = [tool for tool in system.server.tools if tool["name"] != "read_records"]
+        elif change == "connection_disabled":
+            system.server.delayed = True
+            system.server.delay_method = "tools/list"
+            system.server.started.clear()
         system.service.db.execute("UPDATE approvals SET decided_by=?,decision_source='user' WHERE id=?",
                                   (system.owner["id"], approval["id"]))
         system.actor.manager.approvals[approval["id"]].set_result("allow")
+        if change == "connection_disabled":
+            try:
+                await wait_for_http_boundary(system)
+                assert system.server.methods[-1] == "tools/list"
+                system.service.save_connection({"enabled": False}, system.connection["id"], user=system.owner)
+            finally:
+                system.server.released.set()
         await asyncio.wait_for(task, 10)
 
     asyncio.run(scenario())
@@ -359,7 +370,8 @@ def test_manual_approval_checks_the_live_catalog_before_call(system, change):
     else:
         assert system.server.methods == methods and not system.server.calls
         assert not event["success"] and event["source_ids"] == []
-        assert event["error_code"] == "HARNESS_MCP_SCHEMA_CHANGED"
+        expected = "HARNESS_MCP_CONFIG_CHANGED" if change == "connection_disabled" else "HARNESS_MCP_SCHEMA_CHANGED"
+        assert event["error_code"] == expected
 
 
 def test_automatic_approval_rejects_live_definition_change_before_call(system):
