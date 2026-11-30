@@ -1,0 +1,66 @@
+import hashlib
+import logging
+from io import BytesIO
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.artifacts import MAX_COLUMNS, xlsx_bytes
+from app.config import Settings
+from app.main import create_app
+from app.security import AppError
+from test_api import PASSWORD, login
+
+
+def read_rows(payload):
+    namespace = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with ZipFile(BytesIO(payload)) as workbook:
+        sheet = ET.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+    return [[cell.text for cell in row.findall(".//s:t", namespace)]
+            for row in sheet.findall(".//s:row", namespace)]
+
+
+def test_column_limit_preserves_explicit_projection_and_first_seen_order():
+    first = {f"字段{i}": i for i in range(MAX_COLUMNS - 1)}
+    rows = [first, {"末列": 0}, {"额外列": 1}]
+    assert read_rows(xlsx_bytes([{"rows": rows[:2]}]))[0] == [*first, "末列"]
+    with pytest.raises(AppError) as exc:
+        xlsx_bytes([{"rows": rows}])
+    assert exc.value.code == "ARTIFACT_TOO_MANY_COLUMNS"
+    assert read_rows(xlsx_bytes([{"rows": rows, "columns": ["末列"]}])) == [
+        ["末列"], [None], ["0"], [None],
+    ]
+
+
+def test_download_matches_audit_and_failed_validation_registers_nothing(tmp_path, caplog):
+    app = create_app(Settings(data_dir=tmp_path, provider_settings=""))
+    with TestClient(app) as client, caplog.at_level(logging.INFO, logger="app.artifacts"):
+        app.state.service.create_user({"username": "member", "display_name": "合成账户",
+                                      "password": PASSWORD, "role": "member"})
+        login(client, "member")
+        def export(rows):
+            return client.post("/api/v1/artifacts/xlsx", json={"sheets": [{"rows": rows}]})
+
+        rejected = export([{f"列{i}": i for i in range(MAX_COLUMNS + 1)}])
+        assert rejected.status_code == 422
+        assert rejected.json()["error"]["code"] == "ARTIFACT_TOO_MANY_COLUMNS"
+        assert app.state.service.db.all("SELECT id FROM files") == []
+        assert list((tmp_path / "files").iterdir()) == []
+        assert not any("xlsx_export_created" in message for message in caplog.messages)
+
+        created = export([[-12.375, -1, 0, None, "1234567890123456.7800", "-原样文本"]])
+        assert created.status_code == 201
+        artifact = created.json()
+        downloaded = client.get(artifact["download_path"])
+        assert downloaded.status_code == 200
+        blob = downloaded.content
+        assert read_rows(blob)[1] == ["-12.375", "-1", "0", None, "1234567890123456.7800", "'-原样文本"]
+        file_id = artifact["file"]["id"]
+        registered = app.state.service.db.one("SELECT user_id, size FROM files WHERE id=?", (file_id,))
+        assert registered["size"] == len(blob)
+        assert caplog.messages.count(
+            f"xlsx_export_created file_id={file_id} owner_id={registered['user_id']} "
+            f"bytes={len(blob)} sheets=1 sha256={hashlib.sha256(blob).hexdigest()}"
+        ) == 1

@@ -12,8 +12,17 @@ const MAX_OFFSET=1_000_000;
 export const dataCell=(value:unknown,column:DataColumn)=> value===null||value===undefined?'—':column.format==='currency_cents'&&typeof value==='number'?(value/100).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}):String(value);
 const provenance={demo:'非生产数据',public:'公开数据',business:'业务数据'};
 export const dataPageCsv=(value:DataPage)=> {
-  const safe=(s:string)=>'"'+(/^[\s\u0000-\u001f]*[=+@-]/.test(s)?"'"+s:s).replaceAll('"','""')+'"';
-  return '\ufeff'+[value.table.columns.map(c=>safe(c.label)).join(','),...value.rows.map(row=>value.table.columns.map(c=>safe(dataCell(row[c.key],c))).join(','))].join('\r\n');
+  const quoteCell = (text:string, numeric = false) => {
+    const escaped = !numeric && /^[\s\u0000-\u001f]*[=+@-]/.test(text) ? "'" + text : text;
+    return '"' + escaped.replaceAll('"', '""') + '"';
+  };
+  const columns = value.table.columns;
+  const header = columns.map(column => quoteCell(column.label));
+  const rows = value.rows.map(row => columns.map(column => {
+    const cell = row[column.key];
+    return quoteCell(dataCell(cell, column), typeof cell === 'number');
+  }));
+  return '\ufeff' + [header, ...rows].map(row => row.join(',')).join('\r\n');
 };
 export type DataCondition = { field:string; operator:string; value?:string; value_to?:string };
 type FilterRow = DataCondition & { id:number };
