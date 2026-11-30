@@ -8,6 +8,7 @@ import './business-result.css';
 import './business-dashboard.css';
 import { unitContext } from './businessChartUnits';
 import { BusinessTrendChart, canShowDateTrend } from './BusinessTrendChart';
+import { matrixPageLabels } from './huawiMatrixPage';
 
 type Cell = string | number | boolean | null;
 export type ResultColumn = { key: string; label: string; type?: string; unit?: string };
@@ -212,8 +213,8 @@ export function BusinessResultChart({result, metric, label, style = 'bar'}: {
   }
   return <><p className="br-chart-caption">{caption}</p>{plot}</>;
 }
-export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, dashboard = false, groupBy, requestedChart, suppressChart = false, preferTable = false}: {
-  result: BusinessResult; runId: string; eventId: number; question?: string; answerIncomplete?: boolean;
+export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, pageLabel, dashboard = false, groupBy, requestedChart, suppressChart = false, preferTable = false}: {
+  result: BusinessResult; runId: string; eventId: number; question?: string; answerIncomplete?: boolean; pageLabel?: string;
   dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; suppressChart?: boolean; preferTable?: boolean;
 }) {
   const measureColumns = result.columns.filter(column => !identifierColumn(column.key) && !groupBy?.includes(column.key));
@@ -266,7 +267,7 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
     {answerIncomplete&&<div className="br-warnings" role="status"><p><strong>业务数据已返回，回答未完成。</strong> 可核对下方数据与来源，或导出当前结果。</p></div>}
     {!!primaryScope.length&&<div className="br-condition-tags" aria-label="主要查询条件">{primaryScope.map(([key,value])=><span key={key}><small>{scopeLabel[key]||key}</small>{scopeText(value)}</span>)}</div>}
     {result.summary&&<p className="br-summary">{result.summary}</p>}
-    <p className="br-coverage">已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
+    <p className="br-coverage">{pageLabel && <>{pageLabel} · </>}已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
     {!!result.warnings.length&&<div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>}
     {!suppressChart && (dashboard || requestedChart) && (!mayPlot || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
       selectedColumn && !units.comparable ? '返回行的币种或计量单位不一致或未提供，请按原表核对。'
@@ -289,26 +290,27 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
       </select></label>
     </div><BusinessResultChart result={result} metric={metric} label={grouping} style={chartStyle}/></div>}
     <details className="br-evidence" open={!result.rows.length || undefined}><summary><span><Database size={15}/>查询范围与依据{result.source_ids?.length?` · ${result.source_ids.length}`:''}</span><ChevronDown size={15}/></summary><div className="br-evidence-body"><dl className="br-evidence-scope">{scope.map(([key,value])=><div key={key}><dt>{scopeLabel[key]||key}</dt><dd>{scopeText(value)}</dd></div>)}<div><dt>数据时间</dt><dd title={result.data_time||undefined}>{displayBusinessTime(result.data_time)}</dd></div></dl><div className="br-source-actions">{result.source_ids?.length?result.source_ids.map((id,i)=><button type="button" key={id} onClick={()=>setSource(id)}><Database size={14}/>查看依据 {i+1}</button>):<span>本次结果未提供来源详情。</span>}</div><p>仅展示本次返回的数据。摘要、表格、图表和导出使用同一份结果。</p></div></details>
-    <footer className="br-footer"><span>结果编号 {eventId} · 当前结果版本</span><span title={result.data_time||undefined}>数据时间：{displayBusinessTime(result.data_time)}</span></footer>
+    <footer className="br-footer"><span>结果编号 {eventId} · {pageLabel ? '本次工具回执' : '当前结果版本'}</span><span title={result.data_time||undefined}>数据时间：{displayBusinessTime(result.data_time)}</span></footer>
     {notice&&<p className="br-coverage" role="status">{notice}</p>}{source&&<SourceDialog id={source} onClose={()=>setSource(null)}/>}
   </section>;
 }
 
 function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[];runId:string;status:RunStatus;question?:string}) {
   const results=useMemo(()=>resultsFromEvents(events,runId,status),[events,runId,status]);
+  const pageLabels=useMemo(()=>matrixPageLabels(events,runId,results),[events,runId,results]);
   const answerIncomplete=status==='failed'||events.some(event=>event.run_id===runId&&event.type==='run.completed'&&event.data.status==='failed');
   if (!results.length) return null;
-  return <RunResultViews key={runId} runId={runId} results={results} question={question} answerIncomplete={answerIncomplete}/>;
+  return <RunResultViews key={runId} runId={runId} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>;
 }
 
-function RunResultViews({runId, results, question, answerIncomplete}: {
-  runId: string; results: ReturnType<typeof resultsFromEvents>; question: string; answerIncomplete: boolean;
+function RunResultViews({runId, results, pageLabels, question, answerIncomplete}: {
+  runId: string; results: ReturnType<typeof resultsFromEvents>; pageLabels: Map<number, string>; question: string; answerIncomplete: boolean;
 }) {
   const [selectedDashboard, setDashboard] = useState<boolean>();
   const display = requestedDisplay(question);
   const dashboard = selectedDashboard ?? display.dashboard;
   const cards = results.map(({event, result}) => <BusinessResultCard key={event.id}
-    result={result} runId={runId} eventId={event.id} question={question} answerIncomplete={answerIncomplete}
+    result={result} runId={runId} eventId={event.id} pageLabel={pageLabels.get(event.id)} question={question} answerIncomplete={answerIncomplete}
     dashboard={dashboard} requestedChart={display.chart} suppressChart={display.suppressChart} preferTable={display.table} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
   return <>
     <div className="br-view-controls">
