@@ -228,5 +228,8 @@ class HarnessChild(HarnessRuntime):
 async def execute_harness_child(service, child, task, output_limit):
     parent = await offload(service.require, "runs", child["parent_run_id"])
     actor, runtime = service.subagents.harness_parent(parent)
+    # A separate child process does not pass through SessionActor.ensure_runtime.
+    from .native_jobs_runtime_gate import require_native_jobs_runtime_allowed
+    await offload(require_native_jobs_runtime_allowed, service, runtime.config)
     worker = await offload(HarnessChild, service, child, actor, runtime)
     return await worker.complete(task["task"], output_limit)

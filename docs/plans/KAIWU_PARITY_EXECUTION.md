@@ -297,3 +297,11 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 存在任何 `active` admission 行时，bootstrap、激活和回滚都拒绝，活动行不会被本模块释放、重置、过期、删除或按 PID/重启/空注册表/父回收清除；已释放行保留为证据。`require_mode(expected_mode, fence=...)` 提供混合模式与陈旧 fence 拒绝：本地配置与权威标记不一致的 host 必须 fail closed。组件不修改 `runtime.py`/`config.py`/`db.py`，未创建 job、PTY、shell、子进程，无模型/工具权限、新依赖或网络调用，未接产品、未上线。
 
 产品接入前必须：(1) 先在所有能创建旧 runtime 的 host 的 spawn 前调用 `require_mode("legacy", fence=<observed>)`；(2) 停止或禁用旧创建路径后，操作员才能声明 `legacy_runtime_creation_fenced=true`；(3) 显式 `initialize_schema` 并 `bootstrap_legacy`；(4) 确认 `unresolved_count()==0` 后 `migrate_to_durable`；(5) host 切到 durable，仍未切的 legacy host 必须 fail closed。回滚同理要求 `durable_writer_creation_fenced=true` 且无活动行，之后只改标记，不删 admission 表/行。该 fence 不杀死已 spawn 的旧 runtime，也不能关闭“最后一次检查后、spawn 前”的竞争窗口；不声称旧二进制会遵守标记，操作员 evidence 也不证明旧进程或后代退出。见 [证据](../evidence/KAIWU_JOBS_DEPLOYMENT_MODE_2026-12-01.md)。工人未执行测试；总控独立固定上游联合166/166，零跳过；修复计数与历史转换不一致的非法标记，并通过双OS进程竞争与重启探针。
+
+## P2-003ac 原生 Jobs 部署模式产品门（2026-12-01）
+
+基于 `45092a1` 把 P2-003ab 的只读 `require_mode` 合同接入产品原生 Harness 创建路径，不新增调度器、队列或自动迁移。新增默认未配置的严格配置 `AGENT_NATIVE_JOBS_DEPLOYMENT_MODE`（仅接受未设置、`legacy`、`durable`，其他值启动即拒绝）。`SessionActor.ensure_runtime` 在 `runtime_factory` 构造和 `connect` 之前调用 `app/native_jobs_runtime_gate.py`：普通 run、只读 native-state、context、fork、Goal、Team 的 actor 路径经过同一入口；独立 HarnessChild 创建另调用同一个只读门，不能绕过。`claude`/SDK 与其他执行器不进入该门；标记与准入表均缺失且配置未设置时保持既有 legacy 行为；孤立准入表、大小写异常标记或 legacy 下未解除准入均拒绝创建。
+
+门只读 SQLite：不执行 DDL、不调用 `initialize_schema`、不 bootstrap/迁移、不改 admission 行。显式 `legacy`/`durable` 配置要求标记表已显式初始化且有效，缺表、缺记录、残表/非法记录或模式不一致均 fail closed；`durable` 标记不允许未配置或 `legacy` host 继续启动原生 runtime。当前 durable writer/claim 生命周期尚未接入 runtime 构造，因此即使配置与标记都为 `durable` 也拒绝构造，绝不静默回落到 legacy。错误发生在 factory/connect 之前，不产生 job、PTY、shell 或子进程。
+
+限制：spawn 前读取不是离线静默证明，不能停止已在运行的旧二进制，也不能关闭“读取后、spawn 前”的竞争窗口；创建/激活模式时必须由操作员保证所有旧创建路径已离线，该离线静默是强制前置条件。门不提供迁移 API、不做自动模式变更，也不改变既有 P2-003y/z 精确进程回收栅栏。新增独立测试覆盖未迁移默认 legacy、显式缺失/非法/不一致、durable 标记拒绝默认 host、匹配 durable 拒绝未接线、SDK 不受影响、拒绝时零 factory/connect、无 DDL/无 admission 行变化及既有栅栏优先。未上线。

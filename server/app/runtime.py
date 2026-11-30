@@ -1000,6 +1000,12 @@ class SessionActor:
         if self.runtime and (config["fingerprint"] != self.fingerprint or inventory != self.mcp_inventory):
             await self._close_runtime(require_reaped=False)
         if self.runtime is None:
+            # Fail-closed product gate immediately before a native Harness
+            # runtime is constructed or connected. SDK/other executors and an
+            # unmigrated database (no marker table) keep their existing path.
+            # The check is read-only and cannot prove offline quiescence.
+            from .native_jobs_runtime_gate import require_native_jobs_runtime_allowed
+            await offload(require_native_jobs_runtime_allowed, self.service, config)
             self.runtime = self.manager.runtime_factory(self.service, self.conversation_id, config, self.approve, self.emit)
             self.fingerprint = config["fingerprint"]
             self.mcp_inventory = inventory

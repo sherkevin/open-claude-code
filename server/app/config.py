@@ -274,6 +274,13 @@ class Settings:
     mem0_top_k: int = field(default_factory=lambda: int(os.getenv("AGENT_MEM0_TOP_K", "5")))
     mem0_threshold: float = field(default_factory=lambda: float(os.getenv("AGENT_MEM0_THRESHOLD", "0.0")))
     mem0_max_context_bytes: int = field(default_factory=lambda: int(os.getenv("AGENT_MEM0_MAX_CONTEXT_BYTES", "16384")))
+    # Strict native Jobs deployment-mode expectation for the native Harness
+    # creation path. Unset (the default) means legacy-compatible: an unmigrated
+    # database with no marker table keeps the existing behavior, while a
+    # durable marker still fails closed. An explicit "legacy"/"durable" value
+    # requires an already-initialized, valid marker; any other value is refused
+    # at startup. This setting never bootstraps or changes a mode.
+    native_jobs_deployment_mode: str = field(default_factory=lambda: os.getenv("AGENT_NATIVE_JOBS_DEPLOYMENT_MODE", "").strip().lower())
 
     def __post_init__(self) -> None:
         if self.kaiwu_assist_control_origin:
@@ -297,6 +304,13 @@ class Settings:
             raise ValueError("AGENT_RUNTIME_TYPE must be claude or harness")
         self.runtime_type = self.runtime_type.strip().lower()
         self.deployment_mode = valid_deployment_mode(self.deployment_mode)
+        # Explicit native Jobs deployment configuration is strict. An absent
+        # value is the legacy-compatible default, not an implicit bootstrap.
+        native_mode = self.native_jobs_deployment_mode
+        if not isinstance(native_mode, str) or native_mode.strip().lower() not in {"", "legacy", "durable"}:
+            raise ValueError(
+                "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE must be unset, legacy or durable")
+        self.native_jobs_deployment_mode = native_mode.strip().lower()
         # The task lifecycle is a narrower opt-in on top of the native Team
         # projection. Never let it mount a mutation seam while the reviewed
         # read-only service is off.
