@@ -24,6 +24,7 @@ from app.conversation_native_state import native_state_view
 from app.harness_native_state import PINNED_COMMIT, JobsStateReceipt, TerminalStateReceipt
 from app.harness_runtime import HarnessRuntime
 from app.main import create_app
+from app.runtime import RunManager, SessionActor
 from app.security import AppError
 from test_api import (  # noqa: F401  (pytest fixtures)
     PASSWORD, FakeRuntime, client, configured, conversation, login, poll, send,
@@ -631,3 +632,269 @@ def test_fence_releases_only_for_the_exact_fenced_process(native_env):
     assert cleaned.status_code == 200, cleaned.text
     assert NativeStateRuntime.constructed == 2
     assert cid not in service.manager.native_runtime_fences
+
+
+# ---------------------------------------------------------------------------
+# Ordinary close paths must also prove an actually spawned native process.
+# These cases use only lightweight fakes: no Node child, model, job or PTY.
+# ---------------------------------------------------------------------------
+
+class _FenceRecorder:
+    """Minimal manager surface used by ``SessionActor._close_runtime``."""
+
+    def __init__(self):
+        self.fenced = []
+
+    def fence_native_runtime(self, conversation_id, runtime):
+        self.fenced.append((conversation_id, runtime))
+
+
+def _close_actor(manager, runtime) -> SessionActor:
+    actor = object.__new__(SessionActor)
+    actor.manager, actor.conversation_id, actor.runtime = (
+        manager, "conversation", runtime)
+    return actor
+
+
+class _SpawnedRuntime:
+    """A native runtime that published one exact child process identity."""
+
+    def __init__(self, process, *, reap_error=None, reap_result=None,
+                 close_error=None, replacement=None):
+        self.owned_process = process
+        self.reap_error, self.reap_result = reap_error, reap_result
+        self.close_error, self.replacement = close_error, replacement
+        self.reap_calls = 0
+
+    async def close(self):
+        if self.replacement is not None:
+            self.owned_process = self.replacement
+        if self.close_error is not None:
+            raise self.close_error
+
+    def require_process_reaped(self):
+        self.reap_calls += 1
+        if self.reap_error is not None:
+            raise self.reap_error
+        return self.reap_result
+
+
+def test_ordinary_close_fences_spawned_process_without_exit_proof():
+    # The controller counterexample: require_reaped=False must not discard a
+    # previously spawned native process after close() merely returns.
+    runtime = _SpawnedRuntime(object(), reap_error=AppError(
+        409, "MEMORY_EXECUTOR_STILL_RUNNING", "synthetic live process"))
+    manager = _FenceRecorder()
+    actor = _close_actor(manager, runtime)
+    with pytest.raises(AppError) as error:
+        asyncio.run(actor._close_runtime(require_reaped=False))
+    assert error.value.code == "MEMORY_EXECUTOR_STILL_RUNNING"
+    assert manager.fenced == [("conversation", runtime)]
+    assert runtime.reap_calls == 1
+    assert actor.runtime is None
+
+
+@pytest.mark.parametrize("require_reaped", [False, True])
+def test_spawned_process_with_exit_proof_closes_without_fence(require_reaped):
+    runtime = _SpawnedRuntime(object())
+    manager = _FenceRecorder()
+    actor = _close_actor(manager, runtime)
+    asyncio.run(actor._close_runtime(require_reaped=require_reaped))
+    assert runtime.reap_calls == 1
+    assert manager.fenced == []
+    assert actor.runtime is None
+
+
+def test_spawned_process_with_missing_reap_check_is_fenced():
+    class Runtime:
+        owned_process = object()
+
+        async def close(self):
+            pass
+
+    runtime = Runtime()
+    manager = _FenceRecorder()
+    with pytest.raises(AppError) as error:
+        asyncio.run(_close_actor(manager, runtime)._close_runtime(
+            require_reaped=False))
+    assert error.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+    assert manager.fenced == [("conversation", runtime)]
+
+
+def test_spawned_process_with_false_reap_result_is_fenced():
+    runtime = _SpawnedRuntime(object(), reap_result=False)
+    manager = _FenceRecorder()
+    with pytest.raises(AppError) as error:
+        asyncio.run(_close_actor(manager, runtime)._close_runtime(
+            require_reaped=False))
+    assert error.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+    assert manager.fenced == [("conversation", runtime)]
+
+
+def test_async_reap_check_is_not_accepted_as_proof():
+    class Runtime:
+        owned_process = object()
+
+        async def close(self):
+            pass
+
+        def require_process_reaped(self):
+            return asyncio.sleep(0)
+
+    runtime = Runtime()
+    manager = _FenceRecorder()
+    with pytest.raises(AppError) as error:
+        asyncio.run(_close_actor(manager, runtime)._close_runtime(
+            require_reaped=False))
+    assert error.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+    assert manager.fenced == [("conversation", runtime)]
+
+
+def test_spawned_process_close_error_is_fenced():
+    runtime = _SpawnedRuntime(
+        object(), close_error=RuntimeError("synthetic close failure"))
+    manager = _FenceRecorder()
+    with pytest.raises(RuntimeError):
+        asyncio.run(_close_actor(manager, runtime)._close_runtime(
+            require_reaped=False))
+    assert manager.fenced == [("conversation", runtime)]
+
+
+@pytest.mark.parametrize("require_reaped", [False, True])
+def test_runtime_that_never_spawned_is_not_fenced_or_given_a_receipt(
+        require_reaped):
+    class Runtime:
+        owned_process = None
+
+        def __init__(self):
+            self.reap_calls = 0
+
+        async def close(self):
+            pass
+
+        def require_process_reaped(self):
+            self.reap_calls += 1
+            raise AppError(409, "MEMORY_EXECUTOR_STILL_RUNNING",
+                           "must not be consulted for a no-spawn runtime")
+
+    runtime = Runtime()
+    manager = _FenceRecorder()
+    asyncio.run(_close_actor(manager, runtime)._close_runtime(
+        require_reaped=require_reaped))
+    assert runtime.reap_calls == 0
+    assert manager.fenced == []
+
+
+def test_no_spawn_close_failure_is_not_fenced():
+    class Runtime:
+        owned_process = None
+
+        async def close(self):
+            raise RuntimeError("synthetic close failure")
+
+        def require_process_reaped(self):
+            raise AssertionError("no process receipt may be invented")
+
+    manager = _FenceRecorder()
+    with pytest.raises(RuntimeError):
+        asyncio.run(_close_actor(manager, Runtime())._close_runtime(
+            require_reaped=False))
+    assert manager.fenced == []
+
+
+def test_legacy_sdk_close_keeps_previous_behavior():
+    class Legacy:
+        async def close(self):
+            pass
+
+    manager = _FenceRecorder()
+    asyncio.run(_close_actor(manager, Legacy())._close_runtime(
+        require_reaped=False))
+    assert manager.fenced == []
+
+    class BrokenLegacy:
+        async def close(self):
+            raise RuntimeError("legacy close failure")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(_close_actor(manager, BrokenLegacy())._close_runtime(
+            require_reaped=False))
+    assert manager.fenced == []
+
+
+def test_ordinary_close_rejects_process_replacement_and_keeps_identity():
+    process, replacement = object(), object()
+    # close() succeeds and even publishes a different process; a passing check
+    # for the replacement must not transfer proof to it.
+    runtime = _SpawnedRuntime(process, replacement=replacement)
+    manager = RunManager(SimpleNamespace())
+    with pytest.raises(AppError) as error:
+        asyncio.run(_close_actor(manager, runtime)._close_runtime(
+            require_reaped=False))
+    assert error.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+    fence = manager.native_runtime_fences["conversation"]
+    assert fence.runtime is runtime
+    assert fence.process is process
+
+
+def test_fence_releases_only_for_the_exact_fenced_process():
+    process = object()
+    runtime = _SpawnedRuntime(process, reap_error=AppError(
+        409, "MEMORY_EXECUTOR_STILL_RUNNING", "synthetic live process"))
+    manager = RunManager(SimpleNamespace())
+    manager.fence_native_runtime("conversation", runtime)
+
+    with pytest.raises(AppError) as blocked:
+        manager.require_native_runtime_clear("conversation")
+    assert blocked.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+
+    # The check now passes, but a replacement process must not inherit proof.
+    runtime.reap_error = None
+    runtime.owned_process = object()
+    with pytest.raises(AppError) as changed:
+        manager.require_native_runtime_clear("conversation")
+    assert changed.value.code == "EXECUTION_RUNTIME_UNCLEAN"
+
+    runtime.owned_process = process
+    manager.require_native_runtime_clear("conversation")
+    assert "conversation" not in manager.native_runtime_fences
+
+
+@pytest.mark.parametrize("receipt", [False, 0, 1, "yes", {}])
+def test_fence_recovery_rejects_non_receipt_result(receipt):
+    process = object()
+    runtime = _SpawnedRuntime(process, reap_result=receipt)
+    manager = RunManager(SimpleNamespace())
+    manager.fence_native_runtime("conversation", runtime)
+    with pytest.raises(AppError):
+        manager.require_native_runtime_clear("conversation")
+    assert manager.native_runtime_fences["conversation"].process is process
+    runtime.reap_result = None
+    manager.require_native_runtime_clear("conversation")
+
+
+def test_fence_recovery_rejects_identity_changed_during_check():
+    process = object()
+    runtime = _SpawnedRuntime(process)
+    manager = RunManager(SimpleNamespace())
+    manager.fence_native_runtime("conversation", runtime)
+    def replace_during_check():
+        runtime.owned_process = object()
+    runtime.require_process_reaped = replace_during_check
+    with pytest.raises(AppError):
+        manager.require_native_runtime_clear("conversation")
+    assert manager.native_runtime_fences["conversation"].process is process
+
+
+def test_fence_recovery_rejects_future_receipt():
+    async def check():
+        runtime = _SpawnedRuntime(object())
+        manager = RunManager(SimpleNamespace())
+        manager.fence_native_runtime("conversation", runtime)
+        future = asyncio.get_running_loop().create_future()
+        runtime.reap_result = future
+        with pytest.raises(AppError):
+            manager.require_native_runtime_clear("conversation")
+        assert "conversation" in manager.native_runtime_fences
+        future.cancel()
+    asyncio.run(check())

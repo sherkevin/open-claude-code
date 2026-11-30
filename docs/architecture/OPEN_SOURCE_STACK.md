@@ -226,6 +226,8 @@ D3 默认关闭的产品 API 已独立验收：复用 Mem0 2.2.1 adapter、Mem0H
 
 2026-12-01 原生 Jobs/Terminal 只读产品路径的回收栅栏候选：在宿主当前进程内保留未证实退出的精确 runtime/进程对象，阻断后续 actor 构造、connect、普通 run 及 context/fork/Goal/Team 维护路径；只有同一进程对象的显式回收证明可释放，空状态、时间和开关变化均不作为证明。未新增依赖、持久生命周期迁移、job producer、PTY、shell 或工具权限，未上线。该栅栏仅限同一宿主进程，重启后的旧进程处置不由本机制证明。见 docs/plans/KAIWU_PARITY_EXECUTION.md 的 P2-003y。
 
+2026-12-01 同一栅栏的普通关闭补充（P2-003z）：普通 run 完成/取消、context、fork、配置指纹变化和 actor 退役路径，在 runtime 已实际 spawn 进程时也必须由关闭前捕获的同一精确进程对象给出 `require_process_reaped` 证明；关闭抛错、证明缺失/返回 false/为异步、或关闭过程中进程身份被替换或清空时，保留精确 runtime/进程并失败关闭，不再把 `runtime=None` 当作可重开。从未 spawn 进程（`owned_process is None`）的 legacy SDK/分路径保持原行为，不生成退出回执。该栅栏仍只在当前宿主进程内有效，不声称父进程回收证明子进程，也不做持久生命周期迁移或重启恢复。新增确定性回归测试覆盖普通关闭无证明、健康证明、no-spawn、legacy、缺失/假/替换证明与精确进程释放；结果待总控独立执行，未上线。见 docs/plans/KAIWU_PARITY_EXECUTION.md 的 P2-003z。
+
 普通成员首次工程入口已复用原 Codex 工程确认窗、作用域草稿和固定 0.165.0 App Server。选择时只创建或打开会话，显式提交仍走既有文本接口。回环实测 1 次工程提交、1 个原生轮次和 1 次工程模型收件。入口与原生对照见[首次交付工程任务](../evidence/KAIWU_ENGINEERING_FIRST_ENTRY_2026-11-28.md)。
 
 Goal 父会话继续复用固定 DeepSeek Harness 的原生父子运行、开物原有共享名额及经本人权限校验的运行回执。用户提问和父答读取同一份子任务快照；历史分页仅有已确认的混合结局父答时，再读它自己的快照。未引入执行服务。见[父会话部分成果验收](../evidence/KAIWU_GOAL_PARTIAL_RESULTS_2026-11-28.md)。

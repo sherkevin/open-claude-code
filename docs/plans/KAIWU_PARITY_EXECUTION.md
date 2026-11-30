@@ -277,3 +277,9 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 基于 P2-003x 冻结候选，为原生状态读取增加同一宿主进程内的回收栅栏。native-state 读取关闭运行时后，必须由同一 runtime 的 `require_process_reaped` 证明原进程已退出；关闭抛错或证明失败时，管理器保留该 runtime 及捕获到的 `owned_process` 精确身份，不再把 `runtime=None` 当作可以重开。后续 actor 构造、`connect`、普通 run、context/fork/Goal/Team 等维护路径在进入前统一复核栅栏；`harness_native_state_enabled` 等开关的关闭或恢复都不解除栅栏。释放条件仅为同一 runtime 仍持有同一进程对象且其 `require_process_reaped` 明确通过；等待时间、空注册表、功能开关变化或新建 runtime 均不作为退出证明，没有证明时保持阻断。健康路径仍按原流程关闭并继续，真实固定 dsh 的无模型用例保留。未新增依赖、持久生命周期迁移、job producer、PTY、shell、工具或模型权限，生产未变更。
 
 限制：该栅栏只在当前宿主进程内有效。宿主重启后内存中的 runtime/process 身份与证明一并消失，本实现不做持久化生命周期迁移，也不能据空状态或经过时间推断旧子进程已退出；跨宿主或重启后的旧进程处置必须由宿主/进程监管另行提供证据。
+
+## P2-003z 普通关闭路径的精确进程退出证明（2026-12-01）
+
+接续 P2-003y 冻结候选，修复普通关闭路径可绕过栅栏的问题。`_close_runtime(require_reaped=False)`（普通 run 完成/取消、context、fork、配置指纹变化、actor 退役等）在 runtime 已发布 `owned_process` 时，关闭返回后必须由同一 runtime 的 `require_process_reaped` 对关闭前捕获的精确进程对象给出证明；关闭抛错、证明缺失/返回 false/为异步、或关闭过程中进程身份被替换或清空，均保留该 runtime 与精确进程身份并抛出错误，不再把 `runtime=None` 当作可重开。从未 spawn 进程（`owned_process is None`、无证明能力）的 legacy SDK/分路径保持原行为，不生成退出回执。新增确定性回归测试覆盖普通关闭无证明、健康证明、no-spawn、legacy、缺失/假/替换证明与精确进程释放；结果待总控独立执行，未上线。
+
+限制沿用 P2-003y：栅栏仅限当前宿主进程，重启后内存中的 runtime/进程身份与证明一并消失；本实现不声称父进程回收证明子进程，也不做持久生命周期迁移、跨宿主或重启后的旧进程处置。

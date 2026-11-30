@@ -5,6 +5,7 @@ import anyio
 import contextlib
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -941,24 +942,11 @@ class NativeRuntimeFence:
         self.process = getattr(runtime, "owned_process", None)
 
     def proven_exited(self) -> bool:
-        if self.runtime is None:
-            return False
-        # A replacement process object is a different process, even if its own
-        # reap check would pass.  Never transfer proof to it.
-        if getattr(self.runtime, "owned_process", None) is not self.process:
-            return False
-        check = getattr(self.runtime, "require_process_reaped", None)
-        if not callable(check):
-            # No trustworthy exit proof exists; remain blocked.
+        if self.runtime is None or self.process is None:
             return False
         try:
-            result = check()
+            SessionActor._require_native_process_exit(self.runtime, self.process)
         except Exception:
-            return False
-        if asyncio.iscoroutine(result):
-            # An async check cannot be awaited from synchronous admission
-            # paths; close it and treat the exit as unproven.
-            result.close()
             return False
         return True
 
@@ -1025,27 +1013,84 @@ class SessionActor:
 
         The exact runtime and process objects are retained by the manager, so
         dropping the actor reference cannot admit a replacement process.  A
-        close error is fenced too: the host cannot tell whether the child is
-        still running.  ``require_reaped`` preserves the existing paths that
-        already demand an explicit exit receipt before releasing work.
+        close error is fenced when this runtime actually spawned a native
+        process.  The same proof is required on ordinary close, cancellation,
+        context, fork, fingerprint-change and retirement paths -- not only on
+        the paths that already pass ``require_reaped=True``.
+
+        ``owned_process is None`` means no native process was ever spawned by
+        this runtime.  That keeps legacy SDK behavior and is never turned into
+        a synthetic exit receipt.  A missing, false, asynchronous or replaced
+        proof is unproven: the exact captured process is fenced and the close
+        raises instead of silently discarding the runtime.
+
+        ``require_reaped`` is retained for existing callers; it no longer
+        decides whether a spawned process needs proof, and it cannot create an
+        identity for a runtime that never spawned one.
         """
         runtime, self.runtime = self.runtime, None
         if runtime is None:
             return
+        # Capture the exact child identity before close can clear or replace
+        # the runtime's own reference.
+        process = getattr(runtime, "owned_process", None)
         try:
             await runtime.close()
-            if require_reaped:
-                check = getattr(runtime, "require_process_reaped", None)
-                if callable(check):
-                    check()
+            current = getattr(runtime, "owned_process", None)
+            if process is None:
+                # An aborted connect may publish the child only in close().
+                process = current
+            elif current is not process:
+                # A replacement or cleared identity cannot inherit the exit
+                # proof of the process this actor actually owned.
+                raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                               "执行进程尚未确认退出，会话暂时不可用")
+            if process is not None:
+                self._require_native_process_exit(runtime, process)
         except BaseException:
-            # Only runtimes that can eventually prove process identity are
-            # fenced.  Legacy SDK sessions keep their previous retry behavior
-            # because this host has no exact process object to prove.
-            if (require_reaped
-                    or callable(getattr(runtime, "require_process_reaped", None))):
-                self.manager.fence_native_runtime(self.conversation_id, runtime)
+            # Retain an exact spawned process even when close itself failed.
+            # No spawned process means no exit receipt to invent, so legacy
+            # SDK/no-spawn runtimes keep their previous behavior.
+            if process is None:
+                process = getattr(runtime, "owned_process", None)
+            if process is not None:
+                self._fence_native_runtime(runtime, process)
             raise
+
+    @staticmethod
+    def _require_native_process_exit(runtime, process):
+        """Require this exact process's own explicit exit proof."""
+        check = getattr(runtime, "require_process_reaped", None)
+        if (process is None or getattr(runtime, "owned_process", None) is not process
+                or not callable(check)):
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "执行进程尚未确认退出，会话暂时不可用")
+        result = check()
+        if inspect.isawaitable(result):
+            # An asynchronous return is not an exit receipt.
+            if inspect.iscoroutine(result):
+                result.close()
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "执行进程尚未确认退出，会话暂时不可用")
+        if result is not None and result is not True:
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "执行进程尚未确认退出，会话暂时不可用")
+        if getattr(runtime, "owned_process", None) is not process:
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "执行进程尚未确认退出，会话暂时不可用")
+
+    def _fence_native_runtime(self, runtime, process):
+        """Retain the exact runtime/process pair in the manager-level fence."""
+        self.manager.fence_native_runtime(self.conversation_id, runtime)
+        fences = getattr(self.manager, "native_runtime_fences", None)
+        fence = fences.get(self.conversation_id) if isinstance(fences, dict) else None
+        current = getattr(runtime, "owned_process", None)
+        if (fence is not None and fence.runtime is runtime and process is not None
+                and fence.process is current):
+            # ``close`` may have replaced the runtime's own reference; the
+            # fence must keep the process this actor actually spawned.  An
+            # older fence for this runtime keeps its first captured identity.
+            fence.process = process
 
     async def context_command(self, future):
         kind = (await offload(self.service.require, "conversations", self.conversation_id)).get("runtime_type")
