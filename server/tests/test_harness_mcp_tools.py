@@ -332,6 +332,36 @@ def test_session_approval_modes_use_the_same_certified_read_and_keep_permissions
     assert changes[-1]["actor_id"] == system.owner["id"] and changes[-1]["mode"] == mode
 
 
+@pytest.mark.parametrize("change", ["unchanged", "schema_changed", "tool_removed"])
+def test_manual_approval_checks_the_live_catalog_before_call(system, change):
+    new_run(system, permission_mode="manual")
+
+    async def scenario():
+        task = asyncio.create_task(system.runtime.bridge.invoke(request(system)))
+        approval = await pending_approval(system)
+        system.server.methods.clear()
+        assert not system.server.calls
+        if change == "schema_changed":
+            system.server.tools[0]["inputSchema"]["properties"]["limit"]["maximum"] = 4
+        elif change == "tool_removed":
+            system.server.tools[:] = [tool for tool in system.server.tools if tool["name"] != "read_records"]
+        system.service.db.execute("UPDATE approvals SET decided_by=?,decision_source='user' WHERE id=?",
+                                  (system.owner["id"], approval["id"]))
+        system.actor.manager.approvals[approval["id"]].set_result("allow")
+        await asyncio.wait_for(task, 10)
+
+    asyncio.run(scenario())
+    methods = ["initialize", "notifications/initialized", "tools/list"]
+    event = completed(system)
+    if change == "unchanged":
+        assert system.server.methods == methods + ["tools/call"]
+        assert len(system.server.calls) == 1 and event["success"] and event["source_ids"]
+    else:
+        assert system.server.methods == methods and not system.server.calls
+        assert not event["success"] and event["source_ids"] == []
+        assert event["error_code"] == "HARNESS_MCP_SCHEMA_CHANGED"
+
+
 def test_automatic_approval_rejects_live_definition_change_before_call(system):
     certify_read(system)
     new_run(system, permission_mode="auto")

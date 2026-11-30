@@ -599,7 +599,10 @@ class MCPBusinessTool:
                                 if not cursor:
                                     break
                             if cursor or len(matches) != 1 or encoded(matches[0].inputSchema) != encoded(self.input_schema):
-                                raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端定义已变化，请重新测试连接并发送任务")
+                                # SDK task groups can wrap the host's own rejection on exit.
+                                failure = AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端定义已变化，请重新测试连接并发送任务")
+                                transport_evidence.record(failure)
+                                raise failure
                             confirmation = getattr(recheck, "definition_digest", None)
                             if confirmation:
                                 from .read_only_tools import require_eligible
