@@ -48,7 +48,7 @@ export function SkillEditor({ value, admin, onClose, onSaved }: { value: Skill |
       event.preventDefault(); if (!editable || busy) return; setBusy(true); setError('');
       try { if (!name.trim() || !instructions.trim()) throw new Error('请填写名称和流程指引。'); const parsed = JSON.parse(resources); if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object' || Object.values(parsed).some(item => typeof item !== 'string')) throw new Error('参考资料须为名称与文本组成的 JSON 对象。');
         const body = { name: name.trim(), description, instructions, scope, enabled, required_tools: [...new Set(tools.split('\n').map(tool => tool.trim()).filter(Boolean))], resources: parsed };
-        if (value) await patch(`/skills/${value.id}`, body); else await post('/skills', body); onSaved();
+        if (value) await patch(`/skills/${value.id}`, { ...body, expected_revision: value.revision }); else await post('/skills', body); onSaved();
       } catch (cause) { setError(errorText(cause)); } finally { setBusy(false); }
     }}><div className="modal-body skill-editor-body"><ErrorNotice message={error}/><fieldset disabled={!editable || busy} className="plain-fieldset">
       <div className="two-col"><Field label="名称" required><input value={name} onChange={event => setName(event.target.value)} maxLength={100} required/></Field><ScopeField value={scope} onChange={setScope} admin={admin} disabled={!!value}/></div>
