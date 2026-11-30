@@ -789,6 +789,9 @@ class Service:
                 raise AppError(409, "CONVERSATION_ARCHIVED", "请先恢复此对话")
             if conversation["active_run_id"]:
                 raise AppError(409, "CONVERSATION_BUSY", "当前任务仍在执行，请等待或停止后重试")
+            if conversation_runtime_type(conversation) == "harness" and native_session_id(conversation):
+                from .huawi_receipt_resume import require_readable_receipt_history
+                require_readable_receipt_history(self, conversation_id, user["id"])
             scheduled = self.db.one("SELECT id,execution_mode,series_id FROM conversation_schedules WHERE id=? AND conversation_id=?",
                                     (data["client_request_id"], conversation_id))
             if scheduled and not queue_sequence:

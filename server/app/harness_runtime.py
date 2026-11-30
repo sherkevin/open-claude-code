@@ -477,6 +477,10 @@ class HarnessRuntime(WorkspaceRuntime):
         self.subagent_child_id = self.config.get("subagent_child_id")
         self.bridge = HarnessToolBridge(self, parent_bridge)
 
+    def _check_receipt_history(self):
+        from .huawi_receipt_resume import require_readable_receipt_history
+        require_readable_receipt_history(self.service, self.conversation_id, self.config["user"]["id"])
+
     def model_system_prompt(self):
         return build_system_prompt(public_model_id=self.config["public_model_id"],
             public_model_label=self.config["public_model_label"], assistant_instructions=self.config["instructions"],
@@ -563,6 +567,7 @@ class HarnessRuntime(WorkspaceRuntime):
                                     model=self.config["upstream_model"], reasoning_effort=effort,
                                     max_tokens=max_output, approval_requests=True)
             if self.config.get("native_session_id"):
+                await offload(self._check_receipt_history)
                 await asyncio.to_thread(self.client.resume_session, self.session_id)
             self.accepting_subagent_plans = "delegate_tasks" in tool_names
         except BaseException:
@@ -843,6 +848,7 @@ class HarnessRuntime(WorkspaceRuntime):
             raise AppError(503, "HARNESS_NOT_CONFIGURED", "执行引擎不可用")
         expected_round = goal["native_rounds_before"] + 1
         await self.emit("run.stage", {"stage": "goal_arming"})
+        await offload(self._check_receipt_history)
         try:
             receipt = await asyncio.to_thread(
                 client.request, "workspace/goal-round", {"sessionId": self.session_id},
@@ -1140,6 +1146,7 @@ class HarnessRuntime(WorkspaceRuntime):
         client = self.client
         if client is None:
             raise AppError(503, "HARNESS_NOT_CONFIGURED", "Harness 上下文压缩执行器不可用")
+        await offload(self._check_receipt_history)
         notifications = []
         subscription = client.subscribe_session_notifications(self.session_id)
         timeout = self.service.settings.harness_compaction_timeout_seconds

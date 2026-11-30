@@ -556,4 +556,6 @@ class AttachmentPrompt:
                 self.blocks[index]["text"] += "\n引用此附件时使用 [[source:" + source["id"] + "]]"
         if self.runtime.interrupted:
             raise asyncio.CancelledError()
+        from .huawi_receipt_resume import require_readable_receipt_history
+        require_readable_receipt_history(self.service, self.runtime.conversation_id, self.run["user_id"])
         return client.session_prompt(session_id, [{"type": "text", "text": prompt}] + self.blocks)
