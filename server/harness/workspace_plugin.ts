@@ -28,9 +28,37 @@ const MAX_TOOL_DEFINITION_BYTES = 524_288
 const MAX_SCHEMA_DEPTH = 128
 const MAX_ARGUMENT_BYTES = 1_048_576
 const MAX_RESULT_BYTES = 2_097_152
+const MAX_NATIVE_STATE_ITEMS = 200
+const MAX_NATIVE_STATE_BYTES = 262_144
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
+
+const JOB_STATUSES = new Set(['running', 'stopping', 'completed', 'killed', 'failed'])
+const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
+const TERMINAL_ID = /^pty-[1-9][0-9]{0,9}$/u
+
+const isEpoch = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+const isProjectionText = (value: unknown, max: number, allowEmpty = false): value is string =>
+  typeof value === 'string' && (allowEmpty || value.length > 0) && value.length <= max
+  && Buffer.byteLength(value, 'utf8') <= max * 4 && !value.includes('\u0000')
+
+const hasOnlyKeys = (value: Record<string, unknown>, allowed: readonly string[]): boolean =>
+  Object.keys(value).every(key => allowed.includes(key))
+
+/** Optional native service without turning it into a hard Cordis dependency. */
+function optionalService(ctx: any, service: string): any {
+  try {
+    // Cordis exposes the inject-free lookup as ctx.reflect.get(name); the
+    // property fallback keeps the memory transport used by focused tests.
+    if (typeof ctx.reflect?.get === 'function') return ctx.reflect.get(service)
+    return ctx[service]
+  } catch {
+    return undefined
+  }
+}
 
 interface GoalRoundConfig {
   readonly goalId: string
@@ -137,6 +165,157 @@ export function readWorkspaceContext(ctx: any, config: any, params: unknown, ini
   return result
 }
 
+/** Copy only stable JobView status fields; never chunks, results, cursors or spill paths. */
+function projectJob(value: unknown, sessionId: string): Record<string, unknown> {
+  if (!isRecord(value) || value.owner !== sessionId
+      || typeof value.id !== 'string' || !JOB_ID.test(value.id)
+      || !isProjectionText(value.kind, 64) || !isProjectionText(value.label, 4096)
+      || typeof value.status !== 'string' || !JOB_STATUSES.has(value.status)
+      || !isEpoch(value.startedAt)
+      || (value.finishedAt !== undefined && (!isEpoch(value.finishedAt) || value.finishedAt < value.startedAt))
+      || (value.progress !== undefined && !isProjectionText(value.progress, 1024))
+      || (value.detail !== undefined && !isProjectionText(value.detail, 4096))
+      || !isRecord(value.output) || !hasOnlyKeys(value.output, ['total', 'earliest', 'spillPaths'])
+      || !isEpoch(value.output.total) || !isEpoch(value.output.earliest)
+      || value.output.earliest > value.output.total) {
+    throw new Error('Invalid jobs projection')
+  }
+  // The official projection includes finishedAt and detail only after settlement,
+  // and clears the live progress line then. Reject mixed lifecycle evidence.
+  const status = value.status as string
+  const finishedAt = value.finishedAt as number | undefined
+  const progress = value.progress as string | undefined
+  const detail = value.detail as string | undefined
+  const terminal = status === 'completed' || status === 'killed' || status === 'failed'
+  if (terminal
+    ? finishedAt === undefined || progress !== undefined
+    : finishedAt !== undefined || detail !== undefined) {
+    throw new Error('Invalid jobs projection')
+  }
+  return {
+    id: value.id as string, kind: value.kind as string, label: value.label as string,
+    status, ...(progress !== undefined ? { progress } : {}),
+    ...(detail !== undefined ? { detail } : {}), startedAt: value.startedAt as number,
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    output: { total: value.output.total as number, earliest: value.output.earliest as number },
+  }
+}
+
+/** Copy only TerminalSessionSnapshot status; never pid, scrollback or raw terminal input. */
+function projectTerminal(value: unknown): Record<string, unknown> {
+  if (!isRecord(value) || typeof value.sessionId !== 'string' || !TERMINAL_ID.test(value.sessionId)
+      || !isProjectionText(value.type, 64)
+      || (value.name !== undefined && !isProjectionText(value.name, 256))
+      || !isRecord(value.status)) {
+    throw new Error('Invalid terminal projection')
+  }
+  const status = value.status
+  const common = {
+    sessionId: value.sessionId as string,
+    ...(value.name !== undefined ? { name: value.name as string } : {}),
+    type: value.type as string,
+  }
+  if (status.kind === 'running' && hasOnlyKeys(status, ['kind'])) {
+    return { ...common, status: { kind: 'running' } }
+  }
+  if (status.kind === 'exited' && hasOnlyKeys(status, ['kind', 'exitCode', 'signal'])
+      && (status.exitCode === null || (typeof status.exitCode === 'number'
+        && Number.isSafeInteger(status.exitCode) && status.exitCode >= 0 && status.exitCode <= 255))
+      && (status.signal === null
+        || (typeof status.signal === 'string' && isProjectionText(status.signal, 32)))) {
+    return { ...common, status: { kind: 'exited', exitCode: status.exitCode as number | null,
+      signal: status.signal as string | null } }
+  }
+  throw new Error('Invalid terminal projection')
+}
+
+/**
+ * Read the official process-local JobRegistry for exactly config.sessionId.
+ * Absent service is reported unavailable, never as an empty verified list.
+ * This is a status projection only: it never starts, reads, waits on, kills or
+ * removes a job, and it never exposes the output ring. The official list()
+ * also returns ownerless jobs to every caller; reject the whole batch rather
+ * than silently filtering foreign or ownerless work.
+ */
+export function readJobsState(ctx: any, config: any, params: unknown, initialized: boolean): unknown {
+  if (config.jobsState !== true || !initialized || !isRecord(params)
+      || Object.keys(params).join(',') !== 'sessionId'
+      || params.sessionId !== config.sessionId || config.sourceCommit !== SOURCE_COMMIT) {
+    throw new Error('Unauthorized jobs request')
+  }
+  // A session id alone is not enough: the exact initialized Agent must still be
+  // live. After disposal the process-local registry is no longer authoritative.
+  const agent = typeof ctx.agents?.get === 'function' ? ctx.agents.get(config.sessionId) : undefined
+  if (!agent || agent.session?.id !== config.sessionId) throw new Error('Jobs session unavailable')
+  const observedAt = Date.now()
+  const base = { schema: 'workspace-jobs-state/v1', sourceCommit: SOURCE_COMMIT,
+    sessionId: config.sessionId as string, liveOnly: true as const, observedAt }
+  const registry = optionalService(ctx, 'jobs')
+  if (registry === undefined || registry === null) return { ...base, available: false, jobs: [] }
+  if (typeof registry.list !== 'function') throw new Error('Jobs state unavailable')
+  let views: unknown
+  try {
+    views = registry.list(config.sessionId)
+  } catch {
+    throw new Error('Jobs state unavailable')
+  }
+  if (!Array.isArray(views) || views.length > MAX_NATIVE_STATE_ITEMS) {
+    throw new Error('Invalid jobs projection')
+  }
+  let jobs: Record<string, unknown>[]
+  try {
+    jobs = Array.from(views, view => projectJob(view, config.sessionId))
+  } catch {
+    throw new Error('Invalid jobs projection')
+  }
+  const result = { ...base, available: true, jobs }
+  if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_NATIVE_STATE_BYTES) {
+    throw new Error('Jobs projection exceeds host limit')
+  }
+  return result
+}
+
+/**
+ * Read the official process-local terminal registry for the exact Agent that
+ * owns config.sessionId. The service fences sessions by Agent identity, so the
+ * session id alone is never enough. No spawn, send, signal or close is called.
+ */
+export function readTerminalState(ctx: any, config: any, params: unknown, initialized: boolean): unknown {
+  if (config.terminalState !== true || !initialized || !isRecord(params)
+      || Object.keys(params).join(',') !== 'sessionId'
+      || params.sessionId !== config.sessionId || config.sourceCommit !== SOURCE_COMMIT) {
+    throw new Error('Unauthorized terminal request')
+  }
+  const agent = typeof ctx.agents?.get === 'function' ? ctx.agents.get(config.sessionId) : undefined
+  if (!agent || agent.session?.id !== config.sessionId) throw new Error('Terminal session unavailable')
+  const observedAt = Date.now()
+  const base = { schema: 'workspace-terminal-state/v1', sourceCommit: SOURCE_COMMIT,
+    sessionId: config.sessionId as string, liveOnly: true as const, observedAt }
+  const service = optionalService(ctx, 'terminals')
+  if (service === undefined || service === null) return { ...base, available: false, terminals: [] }
+  if (typeof service.list !== 'function') throw new Error('Terminal state unavailable')
+  let views: unknown
+  try {
+    views = service.list(agent)
+  } catch {
+    throw new Error('Terminal state unavailable')
+  }
+  if (!Array.isArray(views) || views.length > MAX_NATIVE_STATE_ITEMS) {
+    throw new Error('Invalid terminal projection')
+  }
+  let terminals: Record<string, unknown>[]
+  try {
+    terminals = Array.from(views, projectTerminal)
+  } catch {
+    throw new Error('Invalid terminal projection')
+  }
+  const result = { ...base, available: true, terminals }
+  if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_NATIVE_STATE_BYTES) {
+    throw new Error('Terminal projection exceeds host limit')
+  }
+  return result
+}
+
 /** External schemas are opaque metadata, never executable code or resolvers. */
 function assertLocalSchemaReferences(root: Record<string, unknown>): void {
   const pending: { value: unknown, depth: number }[] = [{ value: root, depth: 0 }]
@@ -165,7 +344,9 @@ export async function apply(ctx: any, config: any): Promise<void> {
       || !Array.isArray(config.tools) || !Number.isSafeInteger(config.maxSteps) || config.maxSteps < 1
       || (config.teamState !== undefined && typeof config.teamState !== 'boolean')
       || (config.teamTasks !== undefined && typeof config.teamTasks !== 'boolean')
-      || (config.teamTasks === true && config.teamState !== true)) {
+      || (config.teamTasks === true && config.teamState !== true)
+      || (config.jobsState !== undefined && typeof config.jobsState !== 'boolean')
+      || (config.terminalState !== undefined && typeof config.terminalState !== 'boolean')) {
     throw new Error('Invalid locked workspace profile')
   }
   const sourceImport = (path: string) => import(pathToFileURL(resolve(config.sourceDir, path)).href)
@@ -590,6 +771,8 @@ export async function apply(ctx: any, config: any): Promise<void> {
       if (config.teamTasks !== true || !teamContext) throw new Error('Team task disabled')
       return teamTaskRequest(teamContext, config, params, initialized)
     }
+    if (method === 'workspace/jobs-state') return readJobsState(ctx, config, params, initialized)
+    if (method === 'workspace/terminal-state') return readTerminalState(ctx, config, params, initialized)
     if (method === 'workspace/fork' && initialized) return forkWorkspaceSession(ctx, config, params)
     if (method === 'workspace/steer') {
       if (goalRound !== undefined) throw new Error('Goal round runs do not accept steering')
