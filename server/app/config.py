@@ -51,6 +51,11 @@ class Settings:
     harness_goal_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_GOAL_STATE_ENABLED", "false").lower() == "true")
     # Owner-only native Team projection; no providers or model tools mounted.
     harness_team_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_TEAM_STATE_ENABLED", "false").lower() == "true")
+    # Owner-only read-only status for the official process-local Jobs and
+    # Terminal registries of one exact idle native session. This mounts the
+    # registry services only: no job producer, PTY backend, shell, tool or
+    # model permission is added by this switch.
+    harness_native_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_STATE_ENABLED", "false").lower() == "true")
     # Separate, default-off task lifecycle (enable/create/claim/complete) on the
     # official Team board. It is metadata-only: no model turn, subagent spawn,
     # shell, provider or business write is mounted by this switch.

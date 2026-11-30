@@ -1,0 +1,390 @@
+"""Product host read-only path for native Jobs/Terminal state.
+
+These cases cover the feature-gated GET endpoint, the shared maintenance
+reservation, exact owner/session validation, explicit off/unavailable
+distinctions, and the receipt contract from ``app/harness_native_state.py``.
+The last case starts the real pinned Node Harness through the product profile
+and resumes a seeded session without any model request.
+
+No case starts a job producer, PTY backend, shell, tool, model turn or business
+call.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.conversation_native_state import native_state_view
+from app.harness_native_state import PINNED_COMMIT, JobsStateReceipt, TerminalStateReceipt
+from app.harness_runtime import HarnessRuntime
+from app.main import create_app
+from app.security import AppError
+from test_api import PASSWORD, FakeRuntime, client, conversation, login  # noqa: F401
+from test_harness_native_state_child import _seed_balanced_session
+from test_harness_real_runtime import image_fixture_settings, model_server
+
+SESSION = "workspace-" + "d" * 32
+NOW = 1_700_000_000_000
+JOB = {
+    "id": "bash-0123456789abcdef", "kind": "bash", "label": "synthetic label",
+    "status": "running", "progress": "2/3", "startedAt": NOW - 1000,
+    "output": {"total": 12, "earliest": 0},
+}
+TERMINAL = {"sessionId": "pty-1", "name": "main", "type": "shell",
+            "status": {"kind": "running"}}
+
+
+def _jobs(**overrides) -> dict:
+    value = {"schema": "workspace-jobs-state/v1",
+             "sourceCommit": PINNED_COMMIT, "sessionId": SESSION,
+             "liveOnly": True, "observedAt": NOW, "available": True, "jobs": []}
+    value.update(overrides)
+    return value
+
+
+def _terminals(**overrides) -> dict:
+    value = {"schema": "workspace-terminal-state/v1",
+             "sourceCommit": PINNED_COMMIT, "sessionId": SESSION,
+             "liveOnly": True, "observedAt": NOW, "available": True, "terminals": []}
+    value.update(overrides)
+    return value
+
+
+def _error(response) -> str:
+    return response.json()["error"]["code"]
+
+
+# ---------------------------------------------------------------------------
+# Receipt validation: no Node, no runtime, no model.
+# ---------------------------------------------------------------------------
+
+def test_native_state_view_accepts_exact_owned_live_status():
+    view = native_state_view(_jobs(jobs=[JOB]), _terminals(terminals=[TERMINAL]),
+                             session_id=SESSION, now_ms=NOW)
+    assert view["schema"] == "harness-native-state/v1"
+    assert view["source_commit"] == PINNED_COMMIT
+    assert view["session_id"] == SESSION
+    assert view["available"] is True and view["live_only"] is True
+    # An empty or live registry is not completion evidence.
+    assert view["completion_evidence"] == "none"
+    assert view["execution_enabled"] is False
+    assert view["live_jobs"] == 1 and view["live_terminals"] == 1
+    assert view["jobs"] == [JOB]
+    assert view["terminals"] == [TERMINAL]
+    # Owner is host-verified, never copied into the status projection.
+    assert "owner" not in view["jobs"][0]
+
+
+def test_native_state_view_preserves_explicit_exited_signal():
+    terminal = {"sessionId": "pty-2", "type": "shell",
+                "status": {"kind": "exited", "exitCode": 0, "signal": None}}
+    view = native_state_view(_jobs(), _terminals(terminals=[terminal]),
+                             session_id=SESSION, now_ms=NOW)
+    # The official projection distinguishes an explicit null signal from an
+    # absent field; the product view must not erase that distinction.
+    assert view["terminals"][0]["status"] == {
+        "kind": "exited", "exitCode": 0, "signal": None}
+
+
+@pytest.mark.parametrize("jobs,terminals,now_ms", [
+    (_jobs(sessionId="foreign-session"), _terminals(), NOW),
+    (_jobs(), _terminals(sessionId="foreign-session"), NOW),
+    (_jobs(observedAt=NOW - 30_001), _terminals(), NOW),
+    (_jobs(), _terminals(observedAt=NOW + 30_001), NOW),
+    (_jobs(jobs=[{**JOB, "status": "paused"}]), _terminals(), NOW),
+    (_jobs(jobs=[{**JOB, "output": {"total": 1, "earliest": 2}}]), _terminals(), NOW),
+    (None, _terminals(), NOW),
+    (_jobs(), None, NOW),
+    ({"schema": "workspace-jobs-state/v1"}, _terminals(), NOW),
+    ({**_jobs(), "extra": True}, _terminals(), NOW),
+])
+def test_native_state_view_fails_closed_on_foreign_stale_or_malformed(jobs, terminals, now_ms):
+    with pytest.raises(AppError) as error:
+        native_state_view(jobs, terminals, session_id=SESSION, now_ms=now_ms)
+    assert error.value.status == 502
+    assert error.value.code == "NATIVE_STATE_RECEIPT_INVALID"
+
+
+@pytest.mark.parametrize("jobs,terminals", [
+    (_jobs(available=False), _terminals()),
+    (_jobs(), _terminals(available=False)),
+])
+def test_native_state_view_reports_unavailable_not_empty(jobs, terminals):
+    with pytest.raises(AppError) as error:
+        native_state_view(jobs, terminals, session_id=SESSION, now_ms=NOW)
+    assert error.value.status == 503
+    assert error.value.code == "NATIVE_STATE_UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# HarnessRuntime: validate the two official RPC receipts without a child.
+# ---------------------------------------------------------------------------
+
+class _FakeClient:
+    """Mimics the SDK's response-model validation without a Node process."""
+
+    def __init__(self, responses):
+        self.responses, self.calls = responses, []
+
+    def request(self, method, params, *, response_model, timeout_seconds):
+        self.calls.append((method, params, timeout_seconds))
+        value = self.responses[method]
+        if isinstance(value, BaseException):
+            raise value
+        return response_model.model_validate(value)
+
+
+def _bare_runtime(responses):
+    runtime = object.__new__(HarnessRuntime)
+    runtime.session_id = SESSION
+    runtime.subagent_child_id = None
+    runtime.current_run = None
+    runtime.client = _FakeClient(responses)
+    runtime.service = SimpleNamespace(
+        settings=SimpleNamespace(harness_native_state_enabled=True),
+        policy=SimpleNamespace(is_trial=False))
+    return runtime
+
+
+def test_runtime_native_state_reads_only_the_exact_owned_session():
+    # HarnessRuntime uses the live clock for the freshness decision.
+    now = int(time.time() * 1000)
+    runtime = _bare_runtime({
+        "workspace/jobs-state": _jobs(observedAt=now, jobs=[JOB]),
+        "workspace/terminal-state": _terminals(observedAt=now, terminals=[TERMINAL]),
+    })
+    value = asyncio.run(runtime.native_state())
+    assert value["session_id"] == SESSION and value["available"] is True
+    assert runtime.client.calls == [
+        ("workspace/jobs-state", {"sessionId": SESSION}, 30),
+        ("workspace/terminal-state", {"sessionId": SESSION}, 30),
+    ]
+
+
+@pytest.mark.parametrize("jobs_response,code,status", [
+    (_jobs(sessionId="foreign-session"), "NATIVE_STATE_RECEIPT_INVALID", 502),
+    (_jobs(observedAt=NOW - 60_000), "NATIVE_STATE_RECEIPT_INVALID", 502),
+    ({"schema": "workspace-jobs-state/v1"}, "NATIVE_STATE_RECEIPT_INVALID", 502),
+    (RuntimeError("Invalid jobs projection"), "NATIVE_STATE_RECEIPT_INVALID", 502),
+    (_jobs(available=False), "NATIVE_STATE_UNAVAILABLE", 503),
+    (RuntimeError("transport closed"), "NATIVE_STATE_UNAVAILABLE", 503),
+])
+def test_runtime_native_state_maps_untrusted_receipts_explicitly(
+        jobs_response, code, status):
+    runtime = _bare_runtime({
+        "workspace/jobs-state": jobs_response,
+        "workspace/terminal-state": _terminals(),
+    })
+    with pytest.raises(AppError) as error:
+        asyncio.run(runtime.native_state())
+    assert error.value.status == status
+    assert error.value.code == code
+
+
+def test_runtime_native_state_refuses_non_idle_disabled_or_missing_client():
+    runtime = _bare_runtime({})
+    runtime.subagent_child_id = "child"
+    with pytest.raises(AppError) as error:
+        asyncio.run(runtime.native_state())
+    assert error.value.status == 409 and error.value.code == "NATIVE_STATE_SESSION_BUSY"
+    assert runtime.client.calls == []
+
+    runtime = _bare_runtime({})
+    runtime.service.settings.harness_native_state_enabled = False
+    with pytest.raises(AppError) as error:
+        asyncio.run(runtime.native_state())
+    assert error.value.status == 409 and error.value.code == "NATIVE_STATE_SESSION_BUSY"
+    assert runtime.client.calls == []
+
+    runtime = _bare_runtime({})
+    runtime.client = None
+    with pytest.raises(AppError) as error:
+        asyncio.run(runtime.native_state())
+    assert error.value.status == 503 and error.value.code == "NATIVE_STATE_RUNTIME_UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# Product API through the existing session actor reservation.
+# ---------------------------------------------------------------------------
+
+class NativeStateRuntime(FakeRuntime):
+    """Fake Node seam returning a validated status projection; never a model."""
+
+    failure = None
+    session_override = None
+    value = {
+        "schema": "harness-native-state/v1", "source_commit": PINNED_COMMIT,
+        "session_id": SESSION, "observed_at": NOW, "available": True,
+        "live_only": True, "completion_evidence": "none",
+        "jobs": [{k: v for k, v in JOB.items()}], "terminals": [],
+        "live_jobs": 1, "live_terminals": 0, "execution_enabled": False,
+    }
+
+    def __init__(self, service, conversation_id, config, approve, emit):
+        super().__init__(service, conversation_id, config, approve, emit)
+        self.session_id = type(self).session_override or config.get("native_session_id")
+
+    async def native_state(self):
+        if type(self).failure is not None:
+            raise type(self).failure
+        return dict(type(self).value)
+
+
+def _settings(tmp_path):
+    return Settings(data_dir=tmp_path, provider_settings="",
+                    origins=("http://testserver",),
+                    mcp_hosts=("localhost", "127.0.0.1"),
+                    idle_seconds=60, approval_seconds=3,
+                    runtime_type="harness", harness_native_state_enabled=True)
+
+
+@pytest.fixture
+def native_env(tmp_path):
+    NativeStateRuntime.failure = None
+    NativeStateRuntime.session_override = None
+    app = create_app(_settings(tmp_path), runtime_factory=NativeStateRuntime)
+    with TestClient(app) as client:
+        service = app.state.service
+        service.create_user({"username": "admin", "display_name": "admin",
+                             "password": PASSWORD, "role": "admin"})
+        login(client)
+        yield client, service
+
+
+def _seed_session(client, service) -> str:
+    cid = conversation(client)["id"]
+    service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
+                       (SESSION, cid))
+    return cid
+
+
+def _path(cid: str) -> str:
+    return f"/api/v1/conversations/{cid}/native-state"
+
+
+def test_native_state_is_disabled_by_default(client):
+    cid = conversation(client)["id"]
+    assert client.get(_path(cid)).status_code == 404
+
+
+def test_native_state_requires_owner_exact_session_and_idle_conversation(native_env):
+    client, service = native_env
+    cid = conversation(client)["id"]
+    not_ready = client.get(_path(cid))
+    assert not_ready.status_code == 409
+    assert _error(not_ready) == "NATIVE_STATE_SESSION_NOT_READY"
+
+    service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
+                       (SESSION, cid))
+    response = client.get(_path(cid))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["session_id"] == SESSION and body["available"] is True
+    assert body["completion_evidence"] == "none"
+    assert body["live_jobs"] == 1 and body["live_terminals"] == 0
+    assert response.headers["cache-control"] == "no-store"
+
+    service.create_user({"username": "other", "display_name": "other",
+                         "password": PASSWORD, "role": "member"})
+    login(client, "other")
+    assert client.get(_path(cid)).status_code == 404
+    login(client)
+
+    service.db.execute("UPDATE conversations SET archived=1 WHERE id=?", (cid,))
+    busy = client.get(_path(cid))
+    assert busy.status_code == 409
+    assert _error(busy) == "NATIVE_STATE_SESSION_BUSY"
+
+
+def test_native_state_shares_the_existing_maintenance_reservation(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    # This is the same slot used by Goal/Team state maintenance and fenced by
+    # archive/memory/run changes. Presence alone must reject a second reader.
+    service.manager.goal_requests[cid] = object()
+    try:
+        busy = client.get(_path(cid))
+        assert busy.status_code == 409
+        assert _error(busy) == "NATIVE_STATE_BUSY"
+    finally:
+        service.manager.goal_requests.pop(cid, None)
+    assert client.get(_path(cid)).status_code == 200
+
+
+def test_native_state_reports_unavailable_and_runtime_mismatch(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    NativeStateRuntime.failure = AppError(
+        503, "NATIVE_STATE_UNAVAILABLE", "native state unavailable")
+    unavailable = client.get(_path(cid))
+    assert unavailable.status_code == 503
+    assert _error(unavailable) == "NATIVE_STATE_UNAVAILABLE"
+
+    NativeStateRuntime.failure = AppError(
+        502, "NATIVE_STATE_RECEIPT_INVALID", "native state receipt invalid")
+    invalid = client.get(_path(cid))
+    assert invalid.status_code == 502
+    assert _error(invalid) == "NATIVE_STATE_RECEIPT_INVALID"
+
+    NativeStateRuntime.failure = None
+    NativeStateRuntime.session_override = "workspace-foreign"
+    mismatch = client.get(_path(cid))
+    assert mismatch.status_code == 503
+    assert _error(mismatch) == "NATIVE_STATE_RUNTIME_UNAVAILABLE"
+    NativeStateRuntime.session_override = None
+
+
+# ---------------------------------------------------------------------------
+# Actual pinned dsh profile and child: no model request.
+# ---------------------------------------------------------------------------
+
+def test_real_product_native_state_reads_empty_live_registries_without_model(
+        tmp_path, model_server):
+    node, source = os.getenv("HARNESS_TEST_NODE"), os.getenv("HARNESS_TEST_SOURCE")
+    if not node or not source:
+        pytest.skip("requires pinned Node Harness")
+    base, requests = model_server
+    settings = image_fixture_settings(tmp_path, node, source, base)
+    settings.harness_native_state_enabled = True
+    app = create_app(settings)
+    with TestClient(app) as client:
+        service = app.state.service
+        service.create_user({"username": "admin", "display_name": "admin",
+                             "password": PASSWORD, "role": "admin"})
+        login(client)
+        cid = conversation(client)["id"]
+        workspace = settings.data_dir / "workspaces" / cid
+        private = settings.data_dir / "harness" / cid
+        workspace.mkdir(parents=True, exist_ok=True)
+        # Seed the same resumable official session the product reconnect path
+        # expects; the host resumes it without sending a prompt.
+        seeded = _seed_balanced_session(private / "sessions", SESSION, workspace)
+        service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
+                           (SESSION, cid))
+
+        response = client.get(_path(cid))
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["session_id"] == SESSION
+        assert body["available"] is True and body["live_only"] is True
+        assert body["completion_evidence"] == "none"
+        assert body["jobs"] == [] and body["terminals"] == []
+        assert body["live_jobs"] == 0 and body["live_terminals"] == 0
+        assert body["execution_enabled"] is False
+        assert len(requests) == 0
+        assert sorted((private / "sessions").glob("*/*/session.v*.jsonl")) == [seeded]
+
+    # A restart reads the same exact session again, still without a model call.
+    with TestClient(create_app(settings)) as client:
+        login(client)
+        response = client.get(_path(cid))
+        assert response.status_code == 200, response.text
+        assert response.json()["session_id"] == SESSION
+        assert response.json()["jobs"] == [] and response.json()["terminals"] == []
+        assert len(requests) == 0

@@ -1054,6 +1054,62 @@ class SessionActor:
                     else:
                         future.set_exception(AppError(503,"EXECUTION_STOPPED","执行服务已停止，请刷新会话状态"))
 
+    async def native_state_command(self, user, session_id, future):
+        """Read-only native status inside the reserved actor, then close it.
+
+        The exact session id is revalidated before and after the native read.
+        The runtime is closed and reaped before the maintenance reservation is
+        released so a later request cannot overlap two processes.
+        """
+        from .conversation_native_state import require_native_state_session
+
+        value = failure = None
+        try:
+            await offload(require_native_state_session, self.service,
+                          self.conversation_id, user, session_id)
+            await self.ensure_runtime()
+            await offload(require_native_state_session, self.service,
+                          self.conversation_id, user, session_id)
+            if (getattr(self.runtime, "session_id", None) != session_id
+                    or not callable(getattr(self.runtime, "native_state", None))):
+                raise AppError(503, "NATIVE_STATE_RUNTIME_UNAVAILABLE",
+                               "原生任务状态运行器不可用")
+            value = await self.runtime.native_state()
+        except AppError as error:
+            failure = error
+        except Exception:
+            failure = AppError(503, "NATIVE_STATE_UNAVAILABLE",
+                               "原生任务状态暂不可核验，请稍后刷新")
+        finally:
+            try:
+                if self.runtime:
+                    try:
+                        await self.runtime.close()
+                        if callable(getattr(self.runtime, "require_process_reaped", None)):
+                            self.runtime.require_process_reaped()
+                    finally:
+                        self.runtime = None
+                if failure is None:
+                    # Archive, ownership or session changes during the read
+                    # still invalidate this observation.
+                    await offload(require_native_state_session, self.service,
+                                  self.conversation_id, user, session_id)
+            except AppError as error:
+                failure = error
+            except Exception:
+                failure = AppError(503, "NATIVE_STATE_UNAVAILABLE",
+                                   "原生任务状态暂不可核验，请稍后刷新")
+            finally:
+                self.manager.goal_requests.pop(self.conversation_id, None)
+                if not future.done():
+                    if failure is not None:
+                        future.set_exception(failure)
+                    elif value is not None:
+                        future.set_result(value)
+                    else:
+                        future.set_exception(AppError(
+                            503, "EXECUTION_STOPPED", "执行服务已停止，请刷新会话状态"))
+
     async def team_task_command(self, request, user, session_id, future, operation_id):
         """One owner-approved native Team board mutation, never a model turn.
 
@@ -1481,6 +1537,8 @@ class SessionActor:
                         await self.goal_command(*run_id[1:])
                     elif run_id[0] == "team":
                         await self.goal_command(*run_id[1:],team=True)
+                    elif run_id[0] == "native-state":
+                        await self.native_state_command(*run_id[1:])
                     elif run_id[0] == "team-task":
                         await self.team_task_command(*run_id[1:])
                     else:
@@ -1874,6 +1932,25 @@ class RunManager:
         # memory mutation and run/Goal authorization exclusion checks.
         self.goal_requests[conversation_id]=future
         actor.enqueue(("team",{"action":"get"},user,row["harness_session_id"],future))
+        return await asyncio.shield(future)
+
+    async def native_state(self, conversation_id, user):
+        """Read live-only native Jobs/Terminal status through the session actor.
+
+        This reuses the same single maintenance reservation as the read-only
+        Team and Goal state paths (``goal_requests``), so a read is serialized
+        with archive, memory mutation and run/authorization changes. No new
+        lease, lifecycle or supervisor is introduced.
+        """
+        from .conversation_native_state import require_native_state_session
+        row = await offload(require_native_state_session, self.service,
+                            conversation_id, user)
+        if self.maintenance_busy(conversation_id):
+            raise AppError(409, "NATIVE_STATE_BUSY", "会话正在处理其他操作，请稍后刷新")
+        actor = self.actor_for(conversation_id)
+        future = asyncio.get_running_loop().create_future()
+        self.goal_requests[conversation_id] = future
+        actor.enqueue(("native-state", user, row["harness_session_id"], future))
         return await asyncio.shield(future)
 
     async def team_task(self, conversation_id, user, request, operation_id):

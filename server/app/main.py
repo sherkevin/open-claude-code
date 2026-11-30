@@ -292,6 +292,9 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
             if settings.harness_team_tasks_enabled:
                 from .conversation_team_tasks import create_team_tasks_router
                 app.include_router(create_team_tasks_router(svc, authenticated))
+        if settings.harness_native_state_enabled:
+            from .conversation_native_state import create_native_state_router
+            app.include_router(create_native_state_router(svc, authenticated))
         if settings.harness_goal_state_enabled:
             app.include_router(create_goal_router(svc, authenticated))
             if settings.harness_goal_execution_enabled:

@@ -645,6 +645,34 @@ def test_team_profile_mounts_only_read_only_services(arguments):
     assert all("tool-subagent" not in e["name"] and "tool-agent-team" not in e["name"] and "spawn-in-process" not in e["name"] for e in entries)
 
 
+def test_native_state_profile_is_off_by_default(arguments):
+    result = write_profile(**arguments)
+    entries = json.loads((Path(result["profile_dir"]) / "cordis.patch.yml").read_text())[0]["insert"]
+    identifiers = [entry["id"] for entry in entries]
+    assert "jobs-local" not in identifiers and "terminal" not in identifiers
+    host = next(entry for entry in entries if entry["id"] == "workspace-host")["config"]
+    assert "jobsState" not in host and "terminalState" not in host
+
+
+def test_native_state_profile_mounts_only_read_only_registries(arguments):
+    source = arguments["source_dir"]
+    for package in ("jobs/jobs-local", "terminal/terminal"):
+        path = source / "packages" / package / "src" / "index.ts"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// test fixture")
+    result = write_profile(**arguments, jobs_state=True, terminal_state=True)
+    entries = json.loads((Path(result["profile_dir"]) / "cordis.patch.yml").read_text())[0]["insert"]
+    identifiers = [entry["id"] for entry in entries]
+    # Both registries mount before the Agent exists, but no producer, PTY
+    # backend, shell, tool or sandbox package is inserted.
+    assert identifiers.index("jobs-local") < identifiers.index("sdk-app-startup")
+    assert identifiers.index("terminal") < identifiers.index("sdk-app-startup")
+    assert not any(name in identifiers for name in (
+        "terminal-bash", "subprocess", "tool-terminal", "tool-jobs", "sandbox"))
+    host = next(entry for entry in entries if entry["id"] == "workspace-host")["config"]
+    assert host["jobsState"] is True and host["terminalState"] is True
+
+
 def test_team_task_profile_requires_state_and_stays_narrow(arguments):
     source=arguments["source_dir"]
     for package in ("subagent/subagent","team/agent-team"):
