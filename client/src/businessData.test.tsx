@@ -7,6 +7,15 @@ describe('read-only business data presentation',()=>{
     expect(dataCell(0,{key:'quantity',label:'数量'})).toBe('0');
     expect(dataCell(null,{key:'customer',label:'客户'})).toBe('—');
   });
+  it('keeps numeric minus signs and quotes formula-like text on the current page', () => {
+    const page:DataPage = {
+      table: { id:'sample', name:'合成', description:'', scope:'demo', connection_id:'sample',
+        columns:[{key:'amount', label:'金额'}, {key:'refund', label:'退款（元）', format:'currency_cents'}, {key:'note', label:'备注'}] },
+      rows:[{amount:-12.375, refund:-12345, note:'-合成文本'}],
+      total_rows:1, matched_rows:1, offset:0, limit:50, duration_ms:0,
+    };
+    expect(dataPageCsv(page).split('\r\n')[1]).toBe(`"-12.375","-123.45","'-合成文本"`);
+  });
   it('exports only returned rows and prevents spreadsheet formula execution',()=>{
     const page:DataPage={table:{id:'orders',name:'订单',description:'演示订单',scope:'demo',connection_id:'demo',columns:[{key:'customer',label:'客户'},{key:'amount',label:'金额（元）',format:'currency_cents'}]},rows:[{customer:'=HYPERLINK("https://example.test")',amount:10001},{customer:'\t+CMD',amount:0}],total_rows:100000,matched_rows:2,offset:0,limit:50,duration_ms:1};
     const result=dataPageCsv(page);

@@ -7,6 +7,8 @@ provider adapter is not configured.
 """
 from __future__ import annotations
 
+import hashlib
+import logging
 import re
 import zipfile
 from io import BytesIO
@@ -18,6 +20,8 @@ from fastapi import APIRouter, Depends
 from .db import now, uid
 from .models import ImageGenerationRequest, XlsxArtifactRequest
 from .security import AppError, safe_name
+
+log = logging.getLogger(__name__)
 
 MAX_SHEETS = 10
 MAX_ROWS = 5000
@@ -45,7 +49,7 @@ def _safe_cell(value) -> tuple[str, str]:
         raise AppError(422, "ARTIFACT_CELL_TOO_LARGE", "Excel 单元格内容超过大小限制")
     # Never let a generated export turn user/model text into a spreadsheet
     # formula.  A leading apostrophe is rendered as ordinary text by Excel.
-    if FORMULA_PREFIX.match(text):
+    if not isinstance(value, (int, float)) and FORMULA_PREFIX.match(text):
         text = "'" + text
     return text, "inlineStr"
 
@@ -73,12 +77,12 @@ def _normalise_sheet(sheet: dict, index: int) -> tuple[str, list[str], list[list
     normalised: list[list[object]] = []
     if raw_rows and all(isinstance(row, dict) for row in raw_rows):
         if not columns:
-            keys: list[str] = []
             for row in raw_rows:
                 for key in row:
-                    if str(key) not in keys:
-                        keys.append(str(key))
-            columns = keys[:MAX_COLUMNS]
+                    if str(key) not in columns:
+                        if len(columns) == MAX_COLUMNS:
+                            raise AppError(422, "ARTIFACT_TOO_MANY_COLUMNS", "Excel 工作表列数超过限制")
+                        columns.append(str(key))
         for row in raw_rows:
             normalised.append([row.get(column, "") for column in columns])
     else:
@@ -213,6 +217,8 @@ def create_artifact_router(svc, authenticated):
         path = service.settings.data_dir / "files" / file_id
         path.write_bytes(payload)
         service.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,NULL)", (file_id, user["id"], name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(payload), str(path), now()))
+        log.info("xlsx_export_created file_id=%s owner_id=%s bytes=%d sheets=%d sha256=%s",
+                 file_id, user["id"], len(payload), len(data.sheets), hashlib.sha256(payload).hexdigest())
         return {"file": file_view(service.require("files", file_id, user)), "format": "xlsx", "download_path": f"/api/v1/files/{file_id}/content"}
 
     @router.post("/image", status_code=501)
