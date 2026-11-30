@@ -8,11 +8,27 @@ const chartStyles: Record<string, ComparisonStyle | 'auto'> = {
   图表: 'auto', 条形图: 'bar', 柱状图: 'column', 折线图: 'line',
 };
 
+// Match a complete display instruction so mentions of a table in a question,
+// field name or explanation cannot change the initial tab.
+function tablePreference(clause: string): boolean | undefined {
+  const instruction = clause.replace(/^(?:请|麻烦|帮我|为我|直接)+/, '').replace(/(?:即可|就好|吧)$/, '');
+  const negation = /^(?:不要|不用|无需|不必|不需要|不想|禁止|别|不)/;
+  const command = instruction.replace(negation, '')
+    .replace(/^(?:把|将)(?:本次|此次|这些)?(?:查询|返回|统计)?的?(?:结果|数据|明细)/, '');
+  const tableView = /^(?:改为|改成|改用|只要|只看|展示|显示|查看|打开|返回|整理成|列成)?(?:表格|原表|列表)$/.test(command);
+  if (tableView) return !negation.test(instruction);
+
+  const format = /^(?:仅|只)?(?:用|使用|采用|以|按)(?:表格|原表|列表)(?:的?(?:形式|方式))?(.*)$/.exec(command);
+  if (!format) return undefined;
+  const showResult = /^(?:来)?(?:展示|显示|呈现|列出|返回|输出)(?:出来)?(?:(?:本次|此次|这些)?(?:查询|返回|统计)?的?(?:结果|数据|明细))?$/;
+  if (!format[1] || showResult.test(format[1])) return !negation.test(instruction);
+}
+
 // Intent changes only the starting view. A manual selection remains available
 // for requests outside this deliberately narrow presentation vocabulary.
 export function requestedDisplay(question: string): DisplayRequest {
   const display: DisplayRequest = {dashboard: false};
-  const text = question.replace(/“[^”]*”|‘[^’]*’|「[^」]*」|《[^》]*》|"[^"]*"|`[^`]*`/g, '');
+  const text = question.replace(/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|《[^》]*》|'[^']*'|"[^"]*"|`[^`]*`/g, '…');
   for (const part of text.split(/[，,。；;！？!?\n]/)) {
     let clause = part.trim();
     if (/名为|名叫|名称(?:为|含)|字段名|标题(?:为|含)|叫作|叫做/.test(clause)) continue;
@@ -22,11 +38,15 @@ export function requestedDisplay(question: string): DisplayRequest {
       delete display.chart;
       return '';
     });
-    if (/^(?:改为|改成|改用|只要|只看)?(?:表格|原表|列表)(?:即可|就好)?$/.test(clause)) {
-      display.dashboard = false;
-      display.table = true;
-      delete display.chart;
-      display.suppressChart = true;
+    const table = tablePreference(clause);
+    if (table !== undefined) {
+      if (table) {
+        display.dashboard = false;
+        display.table = true;
+        delete display.chart;
+      } else {
+        delete display.table;
+      }
       continue;
     }
     const names = clause.match(viewNames);

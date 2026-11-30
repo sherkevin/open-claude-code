@@ -134,10 +134,36 @@ it.each(['库存量', 'stock'])('keeps a mixed-type metric named by label or wir
   expect(html).not.toContain('class="br-bar-row"');
 });
 
-it('starts on the original table when the user explicitly asks for it', () => {
-  const html = render([event(1)], '不要看板，只要表格');
-  expect(html).toMatch(/aria-pressed="true"[^>]*><svg[^]*?<\/svg>表格<\/button>/);
-  expect(html).toContain('<table>');
-  expect(html).not.toContain('aria-label="业务结果看板"');
-  expect(requestedDisplay('改成表格，改用折线图').table).toBeUndefined();
+describe('ordinary result card starting view', () => {
+  it.each([
+    ['不要看板，只要表格', '表格'],
+    ['请用表格展示结果，不要看板', '表格'],
+    ['不要看板，请用表格展示结果', '表格'],
+    ['请显示原表', '表格'],
+    ['麻烦把本次结果以表格的形式呈现', '表格'],
+    ['请按列表方式列出明细', '表格'],
+    ['请将结果整理成表格', '表格'],
+    ['请使用表格展示本次查询结果，不要看板', '表格'],
+    ['先解释“不要看板”，请用表格展示结果', '表格'],
+    ['“请用表格展示结果，不要看板”', '摘要'],
+    ["'请用表格展示结果，不要看板'", '摘要'],
+    ['如何用表格展示结果？', '摘要'],
+    ['请解释用表格展示结果的做法', '摘要'],
+    ['用表格展示结果是什么意思？', '摘要'],
+    ['请用表格解释结果', '摘要'],
+    ['查询名为『请用表格展示结果』的字段', '摘要'],
+    ['请不要用表格展示结果，不要看板', '摘要'],
+    ['不用表格，不要看板', '摘要'],
+    ['请用表格展示结果，别用表格', '摘要'],
+  ])('%s selects %s and renders the corresponding content', (question, tab) => {
+    const html = render([event(1)], question);
+    expect(html.match(/<button[^>]*aria-pressed="true"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)<\/button>/)?.[1]).toBe(tab);
+    expect(html.includes('<table>')).toBe(tab === '表格');
+    expect(html).not.toContain('aria-label="业务结果看板"');
+  });
+
+  it('honors a later explicit board or chart after a table request', () => {
+    expect(render([event(1)], '请用表格展示结果，改用看板')).toContain('class="br-bar-row"');
+    expect(requestedDisplay('改成表格，改用折线图').table).toBeUndefined();
+  });
 });
