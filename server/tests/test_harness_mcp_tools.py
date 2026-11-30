@@ -15,17 +15,23 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.config import Settings
 from app.db import dump
 from app.harness_runtime import HarnessRuntime
+from app.mcp_tools import (
+    MCPTransportEvidence, bound_response, classify_mcp_failure, known_upstream_tool_error,
+    tool_result_failure,
+)
 from app.runtime import SessionActor
 from app.security import AppError
 from app.service import Service
 
 
 SYNTHETIC_CREDENTIAL = "synthetic-mcp-boundary-secret-123"
+KNOWN_REQUEST_ID = "00000000-0000-4000-8000-000000000001"
 TOOL_DEFINITIONS = [
     {"name": "read_records", "description": "Read local synthetic production records.",
      "inputSchema": {"type": "object", "properties": {
@@ -48,6 +54,7 @@ TOOL_DEFINITIONS = [
 def mcp_server():
     state = SimpleNamespace(tools=copy.deepcopy(TOOL_DEFINITIONS), methods=[], calls=[],
                             authenticated=[], delayed=False, echo_credential=False, fail=False,
+                            failure_payload=None,
                             delay_method="tools/call", response_fault=None, response_format="json", redirected=[],
                             unavailable_paths=set(),
                             structured_mode="both", payload_padding=0,
@@ -138,6 +145,21 @@ def mcp_server():
                     result["content"] = []
                 elif state.structured_mode == "empty":
                     result["content"], result["structuredContent"] = [], {}
+                if state.failure_payload is not None:
+                    payload = copy.deepcopy(state.failure_payload)
+                    result = {"content": [{"type": "text", "text": dump(payload)}],
+                              "structuredContent": payload, "isError": True}
+                if state.response_fault in {"http401", "http403"}:
+                    self.reply(int(state.response_fault[4:]))
+                    return
+                if isinstance(state.response_fault, int):
+                    self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": {
+                        "code": state.response_fault, "message": "Synthetic upstream error"}})
+                    return
+                if state.response_fault == "rpc-forged-auth":
+                    self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": {
+                        "code": -32603, "message": f"Error POSTing to endpoint (HTTP 401): {SYNTHETIC_CREDENTIAL}"}})
+                    return
                 if state.response_fault == "oversize":
                     result["content"][0]["text"] = "x" * 1_000_001
                 if state.response_fault == "redirect":
@@ -590,14 +612,216 @@ def test_business_error_result_never_registers_successful_evidence(system):
     assert len(system.server.calls) == 1
     assert not system.service.db.all("SELECT * FROM evidence_sources")
     assert completed(system)["success"] is False and completed(system)["source_ids"] == []
+    assert completed(system)["error_code"] == "HARNESS_MCP_TOOL_ERROR"
+    # The remote body is a failure payload, not a result or an error message.
+    assert "Synthetic pressure record" not in dump(result) + dump(completed(system))
     stages = [event["data"] for event in system.service.db.events(system.actor.current_run_id, 0)
               if event["type"] == "run.stage"]
     assert [stage["stage"] for stage in stages] == ["tool", "evidence"]
     assert stages[-1]["status"] == "unknown" and stages[-1]["source_count"] == 0
 
 
-@pytest.mark.parametrize("fault", ["gzip", "oversize", "redirect", "malformed"])
-def test_business_invalid_transport_response_is_rejected_without_retry_or_evidence(system, fault, caplog, monkeypatch):
+def test_business_tool_error_projects_only_known_code_and_verified_request_id(system):
+    system.server.failure_payload = {
+        "code": "QUERY_EXECUTION_FAILED",
+        "request_id": KNOWN_REQUEST_ID,
+        "message": f"customer row P-900 and credential {SYNTHETIC_CREDENTIAL}",
+        "record": {"contract": "private business record"},
+    }
+    result = asyncio.run(system.runtime.bridge.invoke(request(system)))
+    assert result.get("is_error"), result
+    assert len(system.server.calls) == 1
+    event = completed(system)
+    assert event["success"] is False and event["source_ids"] == []
+    assert event["error_code"] == "HARNESS_MCP_TOOL_ERROR"
+    assert "QUERY_EXECUTION_FAILED" in event["error_message"]
+    assert KNOWN_REQUEST_ID in event["error_message"]
+    public = dump({"result": result, "event": event})
+    assert "customer row P-900" not in public
+    assert "private business record" not in public
+    assert SYNTHETIC_CREDENTIAL not in public
+    assert not system.service.db.all("SELECT * FROM evidence_sources")
+
+
+def test_business_tool_error_does_not_echo_unverified_code_or_request_id(system):
+    system.server.failure_payload = {
+        "code": "REMOTE_PRIVATE_CODE",
+        "request_id": "not-a-uuid",
+        "message": f"private upstream body {SYNTHETIC_CREDENTIAL}",
+    }
+    result = asyncio.run(system.runtime.bridge.invoke(request(system)))
+    assert result.get("is_error"), result
+    assert len(system.server.calls) == 1
+    event = completed(system)
+    assert event["error_code"] == "HARNESS_MCP_TOOL_ERROR"
+    assert "isError=true" in event["error_message"]
+    assert "REMOTE_PRIVATE_CODE" not in event["error_message"]
+    assert "not-a-uuid" not in event["error_message"]
+    assert SYNTHETIC_CREDENTIAL not in dump({"result": result, "event": event})
+
+
+def test_only_allowlisted_code_and_canonical_uuid_cross_the_error_boundary():
+    def result(payload=None, text=None, structured=True):
+        content = [{"type": "text", "text": text}] if text is not None else []
+        return SimpleNamespace(structuredContent=payload if structured else None, content=content)
+
+    assert known_upstream_tool_error(result({"code": "QUERY_EXECUTION_FAILED", "request_id": KNOWN_REQUEST_ID})) == (
+        "QUERY_EXECUTION_FAILED", KNOWN_REQUEST_ID)
+    assert known_upstream_tool_error(result({"code": "QUERY_EXECUTION_FAILED", "request_id": "not-a-uuid"})) == (
+        "QUERY_EXECUTION_FAILED", None)
+    assert known_upstream_tool_error(result({"code": "REMOTE_PRIVATE_CODE", "request_id": KNOWN_REQUEST_ID})) == (None, None)
+    assert known_upstream_tool_error(result({"code": ["QUERY_EXECUTION_FAILED"], "request_id": KNOWN_REQUEST_ID})) == (None, None)
+    assert known_upstream_tool_error(result(text=dump({"code": "QUERY_EXECUTION_FAILED", "request_id": KNOWN_REQUEST_ID}),
+                                           structured=False)) == ("QUERY_EXECUTION_FAILED", KNOWN_REQUEST_ID)
+    oversized = dump({"code": "QUERY_EXECUTION_FAILED", "request_id": KNOWN_REQUEST_ID,
+                      "padding": "x" * 20_000})
+    assert known_upstream_tool_error(result(text=oversized, structured=False)) == (None, None)
+
+
+def _status_error(status):
+    http_request = httpx.Request("POST", "http://private.invalid/mcp")
+    return httpx.HTTPStatusError(f"private {SYNTHETIC_CREDENTIAL}", request=http_request,
+                                 response=httpx.Response(status, request=http_request))
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_http_auth_rejection_is_not_reported_as_sql_login_failure(status):
+    failure = classify_mcp_failure(_status_error(status))
+    assert failure.code == "HARNESS_MCP_AUTH_REJECTED"
+    assert f"HTTP {status}" in failure.message
+    assert "SQL" in failure.message and "不能" in failure.message
+    assert "private.invalid" not in failure.message
+    assert SYNTHETIC_CREDENTIAL not in failure.message
+
+
+def test_other_http_statuses_are_not_misreported_as_authentication_failures():
+    server_error = classify_mcp_failure(_status_error(500))
+    assert server_error.code == "HARNESS_MCP_HTTP_ERROR" and "HTTP 500" in server_error.message
+    assert "认证" not in server_error.message
+    redirect = classify_mcp_failure(_status_error(307))
+    assert redirect.code == "HARNESS_MCP_PROTOCOL_ERROR"
+    assert "307" not in redirect.message
+
+
+@pytest.mark.parametrize("error,code", [
+    (TimeoutError(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_TIMEOUT"),
+    (httpx.ReadTimeout(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_TIMEOUT"),
+    (httpx.ConnectError(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_NETWORK_UNAVAILABLE"),
+    (httpx.RemoteProtocolError(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_PROTOCOL_ERROR"),
+    (httpx.DecodingError(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_PROTOCOL_ERROR"),
+    (ValueError(f"private {SYNTHETIC_CREDENTIAL}"), "HARNESS_MCP_TOOL_FAILED"),
+])
+def test_failures_are_classified_by_typed_evidence_without_echoing_text(error, code):
+    failure = classify_mcp_failure(error)
+    assert failure.code == code
+    assert SYNTHETIC_CREDENTIAL not in failure.message
+    assert "private" not in failure.message
+
+
+def test_remote_rpc_http_prefix_is_not_http_evidence():
+    pytest.importorskip("mcp")
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    failure = classify_mcp_failure(McpError(ErrorData(
+        code=-32603,
+        message=f"Error POSTing to endpoint (HTTP 401): {SYNTHETIC_CREDENTIAL} private.invalid",
+    )))
+    assert failure.code == "HARNESS_MCP_PROTOCOL_ERROR"
+    assert "HTTP 401" not in failure.message
+    assert SYNTHETIC_CREDENTIAL not in failure.message and "private.invalid" not in failure.message
+    protocol = classify_mcp_failure(McpError(ErrorData(code=-32601, message="Method not found")))
+    assert protocol.code == "HARNESS_MCP_PROTOCOL_ERROR"
+    assert "Method not found" not in protocol.message
+    try:
+        raise TimeoutError("synthetic earlier timeout")
+    except TimeoutError:
+        try:
+            raise McpError(ErrorData(code=-32000, message="Remote status"))
+        except McpError as other_rpc_error:
+            assert classify_mcp_failure(other_rpc_error).code == "HARNESS_MCP_PROTOCOL_ERROR"
+    for code in (-32000, -32001, 408):
+        remote = classify_mcp_failure(McpError(ErrorData(code=code, message="Remote status")))
+        assert remote.code == "HARNESS_MCP_PROTOCOL_ERROR"
+        assert "Remote status" not in remote.message
+        assert "现有回执不足以判定底层原因" in remote.message and "格式" not in remote.message
+
+
+def test_sdk_local_timeout_preserves_its_exception_context():
+    from mcp import ClientSession
+    from mcp.shared.exceptions import McpError
+    import anyio
+    from datetime import timedelta
+
+    async def scenario():
+        inbound, reader = anyio.create_memory_object_stream(1)
+        writer, outbound = anyio.create_memory_object_stream(1)
+        async with inbound, reader, writer, outbound:
+            session = ClientSession(reader, writer, read_timeout_seconds=timedelta(milliseconds=5))
+            with pytest.raises(McpError) as received:
+                await session.initialize()
+        assert received.value.error.code == 408
+        assert isinstance(received.value.__context__, TimeoutError)
+        assert classify_mcp_failure(received.value).code == "HARNESS_MCP_TIMEOUT"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_background_failure_cannot_replace_rpc_post_evidence(method):
+    async def scenario():
+        from app.mcp_tools import MAX_RESPONSE_BYTES
+        evidence = MCPTransportEvidence()
+        request = httpx.Request(method, "http://localhost/mcp")
+        for status, headers in [(307, {"Location": "/elsewhere"}), (200, {"Content-Encoding": "gzip"})]:
+            response = httpx.Response(status, request=request, headers=headers)
+            with pytest.raises((httpx.HTTPStatusError, httpx.DecodingError)):
+                await bound_response(response, evidence)
+        response = httpx.Response(200, request=request,
+                                  stream=httpx.ByteStream(b"x" * (MAX_RESPONSE_BYTES + 1)))
+        await bound_response(response, evidence)
+        with pytest.raises(httpx.DecodingError):
+            await response.aread()
+        await response.aclose()
+        assert evidence.failure is None
+        post = httpx.Request("POST", "http://localhost/mcp")
+        await bound_response(httpx.Response(403, request=post), evidence)
+        assert evidence.failure.code == "HARNESS_MCP_AUTH_REJECTED"
+
+    asyncio.run(scenario())
+
+
+def test_only_consistent_unique_error_fields_can_project_a_request_id():
+    payload = {"code": "QUERY_EXECUTION_FAILED", "request_id": KNOWN_REQUEST_ID}
+    other_id = "00000000-0000-4000-8000-000000000002"
+    duplicate = '{"code":"OTHER","code":"QUERY_EXECUTION_FAILED","request_id":"' + KNOWN_REQUEST_ID + '"}'
+    duplicate_id = '{"code":"QUERY_EXECUTION_FAILED","request_id":"' + other_id + '","request_id":"' + KNOWN_REQUEST_ID + '"}'
+    for text in (duplicate, duplicate_id, dump({**payload, "request_id": other_id}),
+                 dump({**payload, "code": "ANOTHER_CODE"})):
+        response = SimpleNamespace(structuredContent=payload, content=[{"type": "text", "text": text}])
+        assert known_upstream_tool_error(response) == (None, None)
+    response = SimpleNamespace(structuredContent=payload, content=[{"type": "text", "text": dump(payload)}])
+    assert known_upstream_tool_error(response) == ("QUERY_EXECUTION_FAILED", KNOWN_REQUEST_ID)
+    assert KNOWN_REQUEST_ID not in tool_result_failure(response, "other", KNOWN_REQUEST_ID[12:]).message
+    assert KNOWN_REQUEST_ID not in tool_result_failure(response, "Bearer " + KNOWN_REQUEST_ID, "other").message
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("gzip", {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    ("oversize", {"HARNESS_MCP_PROTOCOL_ERROR", "HARNESS_MCP_RESPONSE_TOO_LARGE"}),
+    ("redirect", {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    ("http401", {"HARNESS_MCP_AUTH_REJECTED"}),
+    ("http403", {"HARNESS_MCP_AUTH_REJECTED"}),
+    ("rpc-forged-auth", {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (-32000, {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (-32001, {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (408, {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    # The pinned SDK may surface an unparseable frame as a protocol error, a
+    # read deadline, or an unclassified exception. It must never succeed.
+    ("malformed", {"HARNESS_MCP_PROTOCOL_ERROR", "HARNESS_MCP_TIMEOUT", "HARNESS_MCP_TOOL_FAILED"}),
+])
+def test_business_invalid_transport_response_is_rejected_without_retry_or_evidence(
+        system, fault, expected, caplog, monkeypatch):
     monkeypatch.setattr("app.mcp_tools.MCP_TIMEOUT_SECONDS", 1)
     system.server.response_fault = fault
     result = asyncio.run(system.runtime.bridge.invoke(request(system)))
@@ -605,8 +829,10 @@ def test_business_invalid_transport_response_is_rejected_without_retry_or_eviden
     assert len(system.server.calls) == 1, "Failed external operations must never be replayed"
     assert not system.server.redirected, "Redirect targets must not receive credentials or operations"
     assert not system.service.db.all("SELECT * FROM evidence_sources")
-    assert completed(system)["success"] is False and completed(system)["source_ids"] == []
-    assert SYNTHETIC_CREDENTIAL not in dump(result) + caplog.text
+    event = completed(system)
+    assert event["success"] is False and event["source_ids"] == []
+    assert event["error_code"] in expected
+    assert SYNTHETIC_CREDENTIAL not in dump(result) + dump(event) + caplog.text
 
 
 def test_business_transport_total_deadline_aborts_without_retry(system, monkeypatch):
@@ -619,6 +845,7 @@ def test_business_transport_total_deadline_aborts_without_retry(system, monkeypa
     assert len(system.server.calls) == 1
     assert not system.service.db.all("SELECT * FROM evidence_sources")
     assert completed(system)["success"] is False
+    assert completed(system)["error_code"] == "HARNESS_MCP_TIMEOUT"
 
 
 async def wait_for_http_boundary(system):
