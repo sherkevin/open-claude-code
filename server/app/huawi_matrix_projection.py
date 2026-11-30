@@ -551,7 +551,7 @@ def matrix_receipt_metadata(query, result, source_ids=()):
         return None
     receipt = {k: p[k] for k in (
         "classification", "dataset", "returned_rows", "page", "page_size",
-        "has_more", "total_basis", "grouped", "filtered", "scope_verified",
+        "has_more", "total_basis", "grouped", "group_by", "filtered", "scope_verified",
         "aggregate_value_verified", "pagination_completeness", "select_column_binding"
     )}
     return {"matrix_receipt": receipt, "business_result": card}
