@@ -30,38 +30,57 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)", re.MULTILINE)
 # The local extractor only understands plain, numbered Markdown procedures.
 _COMPLEX = re.compile(r"^(?: {4}|\t|[ \t]*(?:`{3}|~{3}|<|=+[ \t]*\r?$|-+[ \t]*\r?$))", re.MULTILINE)
 _PRIVATE = re.compile(
-    r"[\[\]<>`#]|https?://|/api/|(?:来源|手册|页码|检索|引用|数据库字段|工具参数|错误栈)"
+    r"[《》〈〉\[\]<>`#]|https?://|/api/|(?:来源|手册|页码|检索|引用|参见|参阅|详见|数据库字段|工具参数|错误栈)"
     r"|第\s*[一二三四五六七八九十百零〇\d]+\s*[页頁]|\b(?:pp?\.|pages?)\s*\d+"
     r"|\b(?:source|manual_search|top_k|traceback|sha256)\b"
     r"|\b\w+_\w+\b|\.(?:pdf|md|docx?)\b", re.IGNORECASE,
 )
+_NUMBERED = re.compile(r"([1-9][0-9]{0,2})[.)、][ \t]*(\S.*)")
+_SHARED_HEADING = re.compile(
+    r"通用|共通|公共|全局|前提|前置|先决|须知|必读|总则|注意事项|适用范围|统一要求|"
+    r"\b(?:global|prerequisites?|general requirements)\b", re.IGNORECASE,
+)
+_SHARED_SCOPE = re.compile(r"(?:所有|全部|任[一何]|各项|每[个项次])(?:的)?(?:操作|流程|模块|步骤)")
+_UNFINISHED = re.compile(
+    r"(?:待|尚待|有待)(?:补充|补全|完善|编写)|(?:步骤|流程|操作)(?:待填写|待确认|暂缺|省略|未定|未提供)"
+    r"|占位(?:符)?|\b(?:TODO|TBD|FIXME|placeholder)\b|\.{3}|…", re.IGNORECASE,
+)
 
 
 def _sections(text, query):
-    if _COMPLEX.search(text):
-        return
     headings = list(_HEADING.finditer(text))
-    # Mixed levels or introductory prose may put required conditions outside
-    # the matching entry. Do not answer from an isolated part of that manual.
-    if not headings or text[:headings[0].start()].strip():
+    if not headings:
         return
-    if any(len(h[1]) != len(headings[0][1]) for h in headings):
-        return
+    matches = []
+    standalone = not _COMPLEX.search(text) and not text[:headings[0].start()].strip()
     for index, heading in enumerate(headings):
         title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2]).strip()
-        if _key(title) != query:
-            continue
-        boundary = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        body = text[heading.end():boundary]
-        start = heading.end() + len(body) - len(body.lstrip())
-        yield title, start, body.strip()
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        body = text[heading.end():end]
+        if len(heading[1]) != len(headings[0][1]):
+            standalone = False
+        if _key(title) == query:
+            start = heading.end() + len(body) - len(body.lstrip())
+            matches.append((title, start, body.strip()))
+        elif (_SHARED_HEADING.search(title) or _SHARED_SCOPE.search(body)
+              or (not title.endswith(("？", "?")) and any(
+                  not _NUMBERED.fullmatch(line.strip()) for line in body.splitlines() if line.strip()
+              ))):
+            # A sibling may qualify the whole procedure. Its content would
+            # fall outside the single contiguous span recorded for this answer.
+            standalone = False
+    # Include every exact heading in disambiguation, even when its surrounding
+    # document cannot safely supply steps. Never emit such an entry as an answer.
+    for title, start, body in matches:
+        yield title, start, body if standalone else None
 
 
 def _procedure(system, title, body, filename):
     # Only emit a complete, consecutive sequence. Do not discard unmatched
     # lines: a discarded condition could change the meaning of a procedure.
     visible = f"{system}\n{title}\n{body}"
-    if len(body) > 24000 or _PRIVATE.search(visible) or filename.casefold() in visible.casefold():
+    if (len(body) > 24000 or _PRIVATE.search(visible) or _UNFINISHED.search(body)
+            or Path(filename).stem.casefold() in visible.casefold()):
         return None
     lines = []
     steps = 0
@@ -69,10 +88,13 @@ def _procedure(system, title, body, filename):
         line = line.strip()
         if not line:
             continue
-        numbered = re.fullmatch(r"([1-9][0-9]{0,2})[.)、][ \t]*(\S.*)", line)
+        numbered = _NUMBERED.fullmatch(line)
         if numbered and int(numbered[1]) == steps + 1:
+            instruction = numbered[2]
+            if not any(c.isalnum() for c in instruction) or instruction.strip("。.!！ ") in {"略", "同上", "待定"}:
+                return None
             steps += 1
-            lines.append(f"{steps}. {numbered[2]}")
+            lines.append(f"{steps}. {instruction}")
         elif re.fullmatch(r"(?:注意(?:事项)?|前置条件|必填项)[：:][ \t]*\S.*", line):
             lines.append(line)
         else:
@@ -126,6 +148,8 @@ def lookup_manual(knowledge, user, run_id, question, approved_manuals, *, record
         if match is None:
             return insufficient
         manual, title, start, body, filename, original_text = match
+        if body is None:
+            return insufficient
         message = _procedure(manual.system, title, body, filename)
         if not message:
             return insufficient

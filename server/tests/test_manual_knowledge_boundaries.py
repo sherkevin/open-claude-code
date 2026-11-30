@@ -92,3 +92,42 @@ def test_original_must_match_the_approved_digest(system, tmp_path, monkeypatch):
         lookup_manual(service.knowledge, owner, run_id, QUESTION, [manual], record_evidence=records.append)
     assert error.value.code == "MANUAL_SOURCE_CHANGED"
     assert not records
+
+
+@pytest.mark.parametrize(
+    "chapter",
+    [
+        f"## {QUESTION}\n1. 打开样卡。\n\n## 通用要求\n1. 每项操作前须复核颜色。",
+        f"## {QUESTION}\n1. 选择样卡。\n2. 操作流程待补充。",
+        f"## {QUESTION}\n1. TODO",
+        f"## {QUESTION}\n1. 选择样卡（《合成操作指南》第二章）。",
+    ],
+    ids=["following-prerequisite", "unfinished-second-step", "todo", "printed-book-title"],
+)
+def test_incomplete_or_private_procedure_returns_no_steps_or_locator(system, chapter):
+    _, service, users = system
+    owner = users["owner"]
+    binding = approved_document(service, owner, chapter.encode())
+    _, run_id = prepare(service, owner, [binding.kb_id])
+    audit = []
+    answer = lookup_manual(service.knowledge, owner, run_id, QUESTION, [binding], record_evidence=audit.append)
+    assert_insufficient(answer, audit)
+    assert "选择样卡" not in answer["message"] and "合成操作指南" not in answer["message"]
+
+
+def test_nested_heading_still_counts_towards_system_ambiguity(system):
+    _, service, users = system
+    owner = users["owner"]
+    chapter = f"## {QUESTION}\n1. 打开状态为待确认的样卡。"
+    flat = approved_document(service, owner, chapter.encode(), "甲")
+    nested = approved_document(service, owner, f"# 复核流程\n\n{chapter}".encode(), "乙")
+    _, run_id = prepare(service, owner, [flat.kb_id, nested.kb_id])
+    audit = []
+    for bindings in ([flat, nested], [nested, flat]):
+        answer = lookup_manual(service.knowledge, owner, run_id, QUESTION, bindings, record_evidence=audit.append)
+        assert_insufficient(answer, audit)
+        assert "系统" in answer["message"]
+    reply = lookup_manual(service.knowledge, owner, run_id, QUESTION, [flat, nested],
+                          system="甲", record_evidence=audit.append)
+    assert "打开状态为待确认的样卡" in reply["message"]
+    assert [entry["document_id"] for entry in audit] == [flat.document_id]
