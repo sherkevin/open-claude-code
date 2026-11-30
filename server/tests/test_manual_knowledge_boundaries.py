@@ -1,0 +1,94 @@
+"""Synthetic procedures must retain their conditions and survive a final access check."""
+
+import pytest
+
+from app.manual_knowledge import lookup_manual
+from app.security import AppError
+from test_knowledge_evidence import system
+from test_manual_knowledge import ANSWER, QUESTION, approved_document, assert_insufficient, prepare
+
+
+@pytest.mark.parametrize("heading", ["", "# 合成样卡流程\n"], ids=["file-preamble", "parent-section"])
+def test_never_release_steps_without_their_prerequisite(system, heading):
+    _, service, users = system
+    owner = users["owner"]
+    condition = "前置条件：仅限已完成合成复核的样卡。"
+    content = f"{heading}{condition}\n\n## {QUESTION}\n\n{ANSWER}\n"
+    manual = approved_document(service, owner, content.encode())
+    _, run_id = prepare(service, owner, [manual.kb_id])
+    records = []
+
+    result = lookup_manual(service.knowledge, owner, run_id, QUESTION, [manual], record_evidence=records.append)
+
+    if result["status"] == "found":
+        assert condition in result["message"] and ANSWER in result["message"]
+        assert records
+    else:
+        assert_insufficient(result, records)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["1. 打开合成样卡（见 P. 27）。", "    1. 这是缩进的合成代码示例。"],
+    ids=["printed-page-reference", "indented-code-block"],
+)
+def test_never_release_unapproved_display_forms(system, body):
+    _, service, users = system
+    owner = users["owner"]
+    manual = approved_document(service, owner, f"## {QUESTION}\n\n{body}\n".encode())
+    _, run_id = prepare(service, owner, [manual.kb_id])
+    records = []
+
+    result = lookup_manual(service.knowledge, owner, run_id, QUESTION, [manual], record_evidence=records.append)
+
+    assert_insufficient(result, records)
+    assert body.strip() not in result["message"]
+    assert "P. 27" not in result["message"]
+
+
+@pytest.mark.parametrize("change", ["remove-run-pin", "reindex-version"])
+def test_recheck_the_pinned_ready_version_after_audit(system, change):
+    _, service, users = system
+    owner = users["owner"]
+    manual = approved_document(service, owner)
+    _, run_id = prepare(service, owner, [manual.kb_id])
+    audited = []
+
+    def record_then_change(record):
+        audited.append(record["document_id"])
+        if change == "remove-run-pin":
+            cursor = service.db.execute(
+                "DELETE FROM knowledge_run_documents WHERE run_id=? AND document_id=?",
+                (run_id, manual.document_id),
+            )
+        else:
+            cursor = service.db.execute(
+                "UPDATE knowledge_versions SET status='processing' WHERE document_id=? AND version=?",
+                (manual.document_id, manual.version),
+            )
+        assert cursor.rowcount == 1
+
+    try:
+        result = lookup_manual(service.knowledge, owner, run_id, QUESTION, [manual], record_evidence=record_then_change)
+    except AppError as error:
+        assert error.status in {403, 404, 409}
+        assert ANSWER not in error.message
+    else:
+        assert result["status"] == "insufficient_evidence"
+        assert ANSWER not in result["message"]
+    assert audited == [manual.document_id]
+
+
+def test_original_must_match_the_approved_digest(system, tmp_path, monkeypatch):
+    _, service, users = system
+    owner = users["owner"]
+    manual = approved_document(service, owner)
+    _, run_id = prepare(service, owner, [manual.kb_id])
+    different = tmp_path / "different-original.md"
+    different.write_text(f"## {QUESTION}\n\n1. 不同版本的合成步骤。", encoding="utf-8")
+    monkeypatch.setattr(service.knowledge, "content_path", lambda version: different)
+    records = []
+    with pytest.raises(AppError) as error:
+        lookup_manual(service.knowledge, owner, run_id, QUESTION, [manual], record_evidence=records.append)
+    assert error.value.code == "MANUAL_SOURCE_CHANGED"
+    assert not records
