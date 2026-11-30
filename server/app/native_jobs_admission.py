@@ -255,6 +255,14 @@ def _require_schema(db) -> None:
             "as its only primary key")
 
 
+# Public aliases reused by the deployment-mode migration contract.  The
+# admission schema remains defined only here; the deployment-mode slice reads
+# the same table and validates it with the same fail-closed checks instead of
+# copying the DDL or the column rules.
+SCHEMA_STATEMENTS = _SCHEMA_STATEMENTS
+require_schema = _require_schema
+
+
 def initialize_schema(db) -> None:
     """Explicitly create the isolated admission table.
 

@@ -289,3 +289,11 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 基于 ff6ba79 新增默认关闭、未接产品的隔离组件 `server/app/native_jobs_admission.py`：每个会话一条 `conversation_id` 主键的 owner/generation 记录，活动行无过期、PID、心跳、空注册表、重启或父回收清除路径。`admit` 在宿主既有 `Database.transaction()`（`BEGIN IMMEDIATE`）内完成读取、插入/代次 CAS 和事务内回读，提交成功后返回；两个独立连接只有一个赢家。释放只接受成功准入返回的精确 `WriterClaim`（generation + owner_token + host_instance），释放后保留行；下一次准入再按代次 CAS 递增。快照不暴露 token。缺表、残表、无会话主键、写入失败或回读不一致均 fail closed，显式 `initialize_schema` 只建表/索引且不修复残表。未修改 `runtime.py`/`config.py`/`db.py`，未创建 job、PTY、shell、子进程、模型或工具权限，未新增依赖或外部调用。原始27项及新增1项真实 SQLite 确定性测试，覆盖默认关闭零访问、两连接竞争、释放后代次 CAS、foreign/stale 身份、重启、时间老化、故障回滚、残表与无恢复面；原始27/27、修订联合82通过及固定Harness补验1/1、独立重启探针通过，未上线。证据见 [持久写入准入](../evidence/KAIWU_JOBS_DURABLE_ADMISSION_2026-12-01.md)。
 
 产品接入前置已逐条记录：先做显式迁移、再加默认关闭开关、准入必须在 `ensure_runtime` 的 `runtime_factory`/`connect` 之前、释放只能在 P2-003y/z 的同一精确进程退出证明之后；首次连接失败且无 `owned_process` 时保留活动行，重启/空注册表/父回收/超时均不释放。混合模式（部分 host 关闭或旧版本）不被本切片保护；若需支持，先落部署模式标记。回滚只停新准入，不删表、不删行。
+
+## P2-003ab 原生 Jobs 部署模式标记与显式迁移（2026-12-01）
+
+基于 `805d2d0` 新增默认关闭、未接产品的隔离合同 `server/app/native_jobs_deployment_mode.py`。SQLite 中只有一条 `id=1` 的权威 `legacy/durable` 记录；显式 `initialize_schema` 在一个 `BEGIN IMMEDIATE` 事务内创建标记表，并按 `native_jobs_admission.SCHEMA_STATEMENTS` 幂等创建/校验既有 admission 表。`bootstrap_legacy`、`migrate_to_durable`、`rollback_to_legacy` 均要求操作员 `operator/evidence`、revision CAS 和单调 fence：每次真实转换 revision/fence 各 +1，同 revision 重跑为 `unchanged`；过期 revision 为 `MODE_STALE`；两个独立连接只有一个转换赢家。
+
+存在任何 `active` admission 行时，bootstrap、激活和回滚都拒绝，活动行不会被本模块释放、重置、过期、删除或按 PID/重启/空注册表/父回收清除；已释放行保留为证据。`require_mode(expected_mode, fence=...)` 提供混合模式与陈旧 fence 拒绝：本地配置与权威标记不一致的 host 必须 fail closed。组件不修改 `runtime.py`/`config.py`/`db.py`，未创建 job、PTY、shell、子进程，无模型/工具权限、新依赖或网络调用，未接产品、未上线。
+
+产品接入前必须：(1) 先在所有能创建旧 runtime 的 host 的 spawn 前调用 `require_mode("legacy", fence=<observed>)`；(2) 停止或禁用旧创建路径后，操作员才能声明 `legacy_runtime_creation_fenced=true`；(3) 显式 `initialize_schema` 并 `bootstrap_legacy`；(4) 确认 `unresolved_count()==0` 后 `migrate_to_durable`；(5) host 切到 durable，仍未切的 legacy host 必须 fail closed。回滚同理要求 `durable_writer_creation_fenced=true` 且无活动行，之后只改标记，不删 admission 表/行。该 fence 不杀死已 spawn 的旧 runtime，也不能关闭“最后一次检查后、spawn 前”的竞争窗口；不声称旧二进制会遵守标记，操作员 evidence 也不证明旧进程或后代退出。见 [证据](../evidence/KAIWU_JOBS_DEPLOYMENT_MODE_2026-12-01.md)。工人未执行测试；总控独立固定上游联合166/166，零跳过；修复计数与历史转换不一致的非法标记，并通过双OS进程竞争与重启探针。
