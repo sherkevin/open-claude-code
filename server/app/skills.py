@@ -25,6 +25,7 @@ class SkillCreate(InputModel):
 
 
 class SkillPatch(InputModel):
+    expected_revision: int | None = Field(default=None, ge=1, strict=True)
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
     instructions: str | None = Field(default=None, min_length=1, max_length=50000)
@@ -45,18 +46,20 @@ def skill_view(row, user=None):
 
 
 def save_skill(service, data, user, item_id=None):
-    old = service.require_resource("skills", item_id, user, edit=True) if item_id else None
-    scope, owner = choose_scope(data, old, user)
-    if old:
-        service.validate_resource_scope_change("skills", item_id, scope, owner)
-    merged = {**(skill_view(old) if old else {"description": "", "enabled": True, "required_tools": [], "resources": {}}), **{k: v for k, v in data.items() if v is not None}}
-    if any(not isinstance(name, str) or not name or len(name) > 256 for name in merged["required_tools"]) or any(not key or len(key) > 100 or len(value) > 20000 for key, value in merged["resources"].items()) or sum(len(v) for v in merged["resources"].values()) > 50000:
-        raise AppError(422, "INVALID_SKILL", "Skill 工具声明或参考内容格式无效")
-    if not merged["instructions"].strip():
-        raise AppError(422, "INVALID_SKILL", "请填写 Skill 的使用说明")
-    item_id, stamp = item_id or uid(), now()
-    values = (merged["name"].strip(), merged["description"], merged["instructions"], dump(list(dict.fromkeys(merged["required_tools"]))), dump(merged["resources"]), owner, scope, merged["enabled"], stamp)
     with service.db.transaction():
+        old = service.require_resource("skills", item_id, user, edit=True) if item_id else None
+        if old and data.get("expected_revision") is not None and data["expected_revision"] != old["revision"]:
+            raise AppError(409, "SKILL_REVISION_CONFLICT", "Skill 已更新。请复制需要保留的修改，刷新页面后再编辑。")
+        scope, owner = choose_scope(data, old, user)
+        if old:
+            service.validate_resource_scope_change("skills", item_id, scope, owner)
+        merged = {**(skill_view(old) if old else {"description": "", "enabled": True, "required_tools": [], "resources": {}}), **{k: v for k, v in data.items() if v is not None}}
+        if any(not isinstance(name, str) or not name or len(name) > 256 for name in merged["required_tools"]) or any(not key or len(key) > 100 or len(value) > 20000 for key, value in merged["resources"].items()) or sum(len(v) for v in merged["resources"].values()) > 50000:
+            raise AppError(422, "INVALID_SKILL", "Skill 工具声明或参考内容格式无效")
+        if not merged["instructions"].strip():
+            raise AppError(422, "INVALID_SKILL", "请填写 Skill 的使用说明")
+        item_id, stamp = item_id or uid(), now()
+        values = (merged["name"].strip(), merged["description"], merged["instructions"], dump(list(dict.fromkeys(merged["required_tools"]))), dump(merged["resources"]), owner, scope, merged["enabled"], stamp)
         if old:
             service.db.execute("UPDATE skills SET name=?,description=?,instructions=?,required_tools=?,resources=?,owner_id=?,scope=?,enabled=?,updated_at=?,revision=revision+1 WHERE id=?", (*values, item_id))
         else:
