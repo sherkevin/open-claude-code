@@ -48,13 +48,17 @@ _UNFINISHED = re.compile(
 
 # A negative statement about procedure information is not itself a step.
 # Match the two concepts within a clause, irrespective of modifier or word order.
-_GUIDANCE = re.compile(r"步骤|说明|流程|指引|指南|方法|细则|指示|指导")
+_GUIDANCE = re.compile(r"步骤|说明|流程|指引|指南|方法|细则|指示|指导|资料|细节|详情|内容|正文|教程|操作路径|操作文档")
 _ABSENCE = re.compile(
     r"没有|缺少|缺乏|欠缺|缺失|暂缺|空缺|不详|不完整|未明确|未定|不足以|"
-    r"无(?!须|需|误|关|论|线|效)|"
+    r"无(?!须|需|误|关|论|线|效)|(?:正在|尚在|仍在)(?:编写|编制|拟定|制定|整理)|"
     r"(?:未|暂不)(?:曾|能|予以)?(?:给出|提供|列出|记录|编写|载明|描述|制定|确定|公布|整理|编制|说明|补充)"
 )
-_ACTION = re.compile(r"点击|单击|选择|选中|填写|输入|保存|提交|打开|新建|新增|创建|核对|确认|复核|检查|登记|联系|上传|记录到")
+_EMPTY_STEP = re.compile(
+    r"(?:(?:目前|当前|暂时|仍然|此处|本项)\s*)?(?:暂无|尚无|未有|没有|无|略|同上|待定|暂缺|不详|"
+    r"待补|待续|未提供|未给出|待更新|后续更新|敬请期待|N/?A|TBA)[\s。.!！]*", re.IGNORECASE,
+)
+_ACTION = re.compile(r"点击|单击|选择|选中|填写|输入|保存|提交|打开|新建|新增|创建|查看|核对|确认|复核|检查|登记|联系|上传|记录到")
 
 
 def _sections(text, query):
@@ -129,7 +133,7 @@ def _procedure(system, title, body, filename):
         numbered = _NUMBERED.fullmatch(line)
         if numbered and int(numbered[1]) == steps + 1:
             instruction = numbered[2]
-            if not any(c.isalnum() for c in instruction) or instruction.strip("。.!！ ") in {"略", "同上", "待定"}:
+            if not any(c.isalnum() for c in instruction) or _EMPTY_STEP.fullmatch(instruction):
                 return None
             steps += 1
             lines.append(f"{steps}. {instruction}")

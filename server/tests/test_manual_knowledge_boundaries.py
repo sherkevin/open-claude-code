@@ -140,6 +140,7 @@ def test_nested_heading_still_counts_towards_system_ambiguity(system):
         "未给出可执行的流程。", "暂时没有提供相关操作指引。", "本页并无进一步说明。",
         "具体步骤尚未列出。", "操作说明目前不完整。", "操作步骤未明确。",
         "暂未提供这一环节的具体步骤。", "此处尚未整理出操作步骤。", "暂无有效的步骤可供使用。",
+        "暂无。", "暂无办理详情。", "目前尚无资料。", "此步骤正在编制中。",
     ],
 )
 def test_explicitly_missing_guidance_invalidates_the_whole_procedure(gap):
@@ -151,7 +152,7 @@ def test_explicitly_missing_guidance_invalidates_the_whole_procedure(gap):
 @pytest.mark.parametrize(
     "step",
     ["没有记录时，点击新建。", "如缺少必填字段，填写后保存。", "选择暂无说明的样卡。",
-     "暂无库存时打开补货页。", "如没有具体说明，请点击帮助。"],
+     "暂无库存时打开补货页。", "如没有具体说明，请点击帮助。", "查看缺少资料的样卡。"],
 )
 def test_missing_business_data_can_be_a_condition_for_an_explicit_action(step):
     from app.manual_knowledge import _procedure
