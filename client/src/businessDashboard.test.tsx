@@ -113,3 +113,31 @@ it('uses zero as a numeric group label without offering the dimension as a measu
   expect(html).toContain('title="1"');
   expect(html).not.toContain('<option value="quarter"');
 });
+
+it('keeps unbound numeric dimensions and duplicate labels in the canonical table', () => {
+  const data = {...card, rows: [{region:'甲', quarter:0, stock:7}, {region:'甲', quarter:1, stock:12}]};
+  for (const question of ['请生成看板', '请生成季度看板']) {
+    const html = render([event(1, {business_result:data, matrix_receipt:undefined})], question);
+    expect(html).toContain('<table>');
+    expect(html).not.toContain('class="br-bar-row"');
+  }
+  const distinct = {...data, rows:[data.rows[0], {...data.rows[1], region:'乙'}]};
+  expect(render([event(1, {business_result:distinct, matrix_receipt:undefined})], '请生成看板')).toContain('<table>');
+});
+
+it.each(['库存量', 'stock'])('keeps a mixed-type metric named by label or wire key (%s) in the table', field => {
+  const data = {...card, columns:[...card.columns, {key:'n', label:'记录数'}],
+    rows:[{region:'甲', quarter:1, stock:6, n:7}, {region:'乙', quarter:2, stock:'待核', n:12}]};
+  const html = render([event(1, {business_result:data})], '请生成'+field+'看板');
+  expect(html).toContain('<table>');
+  expect(html).toContain('待核');
+  expect(html).not.toContain('class="br-bar-row"');
+});
+
+it('starts on the original table when the user explicitly asks for it', () => {
+  const html = render([event(1)], '不要看板，只要表格');
+  expect(html).toMatch(/aria-pressed="true"[^>]*><svg[^]*?<\/svg>表格<\/button>/);
+  expect(html).toContain('<table>');
+  expect(html).not.toContain('aria-label="业务结果看板"');
+  expect(requestedDisplay('改成表格，改用折线图').table).toBeUndefined();
+});

@@ -1,7 +1,7 @@
 import type { BusinessResult, ResultColumn } from './BusinessResult';
 
 export type ComparisonStyle = 'bar' | 'column' | 'line';
-type DisplayRequest = { dashboard: boolean; chart?: ComparisonStyle | 'auto'; suppressChart?: boolean };
+type DisplayRequest = { dashboard: boolean; chart?: ComparisonStyle | 'auto'; suppressChart?: boolean; table?: boolean };
 
 const viewNames = /报表看板|看板|仪表盘|\bdashboard\b|柱状图|条形图|折线图|图表/gi;
 const chartStyles: Record<string, ComparisonStyle | 'auto'> = {
@@ -24,6 +24,7 @@ export function requestedDisplay(question: string): DisplayRequest {
     });
     if (/^(?:改为|改成|改用|只要|只看)?(?:表格|原表|列表)(?:即可|就好)?$/.test(clause)) {
       display.dashboard = false;
+      display.table = true;
       delete display.chart;
       display.suppressChart = true;
       continue;
@@ -41,6 +42,7 @@ export function requestedDisplay(question: string): DisplayRequest {
         || /^(?:please\s+)?(?:show|build|create|make|open)\b.{0,50}◇$/i.test(form);
       if (!explicit) continue;
     }
+    if (!negative) delete display.table;
     for (const name of names) {
       if (name in chartStyles) {
         display.chart = negative ? undefined : chartStyles[name];

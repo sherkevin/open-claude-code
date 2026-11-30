@@ -87,11 +87,13 @@ export function objectPreview(result: BusinessResult, row: Record<string, Cell>,
     fields: result.columns.filter(column => column.key !== identity?.key) };
 }
 /** A presentation preference only: never changes the result, aggregation, or export. */
-export function preferredChartMetric(columns: ResultColumn[], question = '') {
+function requestedMetricKey(columns: ResultColumn[], question: string): string | undefined {
+  // Undefined means no field was named; an empty key means several fields matched.
   const normalize = (text: string) => text.toLocaleLowerCase().replace(/\s+/g, '');
   const text = normalize(question);
-  const mentions = (label: string) => label.length > 1 && text.split(/[，,。；;！？!?]/).some(clause => {
+  const mentions = (label: string) => (label.length > 1 || /^[a-z]$/.test(label)) && text.split(/[，,。；;！？!?]/).some(clause => {
     for (let index=clause.indexOf(label);index>=0;index=clause.indexOf(label,index+label.length)) {
+      if (/^[a-z0-9_]+$/.test(label) && (/[a-z0-9_]/.test(clause[index-1] || '') || /[a-z0-9_]/.test(clause[index+label.length] || ''))) continue;
       const before=clause.slice(0,index).split(/只看|只查|只要|而是|改为|改看|请看/).at(-1) || '';
       const after=clause.slice(index+label.length);
       if (/不需要|无需|不要|不用|不看|不查|不显示|不展示|不统计|忽略|排除|别看|别查/.test(before)) continue;
@@ -107,18 +109,24 @@ export function preferredChartMetric(columns: ResultColumn[], question = '') {
   const exactUnitPhrases=unitPhrases.filter(phrase=>!unitPhrases.some(other=>other!==phrase&&other.startsWith(phrase)));
   const unitCandidates=columns.filter(column=>column.unit?.trim()&&['多少','几'].some(prefix=>exactUnitPhrases.includes(prefix+normalize(column.unit!))));
   const labeled = columns.map(column => ({ column, label: normalize(column.label).replace(/[（(][^）)]*[）)]/g, '') }));
-  const matches = labeled.filter(({ label }) => mentions(label));
+  const matches = labeled.flatMap(({column, label}) =>
+    [...new Set([label, normalize(column.key)])].filter(mentions).map(name => ({column, label: name})));
   const specific = matches.filter(item => !matches.some(other => other !== item && other.label.length > item.label.length && other.label.includes(item.label)));
   if (specific.length) {
-    const selected=specific.length===1?specific[0].column:undefined;
+    const unique = [...new Set(specific.map(item => item.column))];
+    const selected = unique.length === 1 ? unique[0] : undefined;
     const asksOtherUnit=selected&&unitCandidates.some(column=>normalize(column.unit||'')!==normalize(selected.unit||''));
-    return (selected&&!asksOtherUnit?selected:columns[0])?.key || '';
+    return selected && !asksOtherUnit ? selected.key : '';
   }
   // A shorter, explicit metric term may identify a longer returned label, but
   // never choose between two monetary/quantity fields on the user's behalf.
   const terms=['金额','数量','记录数'].filter(mentions);
   const candidates=[...new Set([...labeled.filter(({label})=>terms.some(term=>label.includes(term))).map(({column})=>column),...unitCandidates])];
-  return (candidates.length===1?candidates[0]:columns[0])?.key || '';
+  if (!candidates.length) return undefined;
+  return candidates.length === 1 ? candidates[0].key : '';
+}
+export function preferredChartMetric(columns: ResultColumn[], question = '') {
+  return requestedMetricKey(columns, question) || columns[0]?.key || '';
 }
 export function questionForRun(messages: Message[], runId: string) {
   for (let index=messages.length-1;index>=0;index--) {
@@ -204,16 +212,18 @@ export function BusinessResultChart({result, metric, label, style = 'bar'}: {
   }
   return <><p className="br-chart-caption">{caption}</p>{plot}</>;
 }
-export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, dashboard = false, groupBy, requestedChart, suppressChart = false}: {
+export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, dashboard = false, groupBy, requestedChart, suppressChart = false, preferTable = false}: {
   result: BusinessResult; runId: string; eventId: number; question?: string; answerIncomplete?: boolean;
-  dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; suppressChart?: boolean;
+  dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; suppressChart?: boolean; preferTable?: boolean;
 }) {
   const measureColumns = result.columns.filter(column => !identifierColumn(column.key) && !groupBy?.includes(column.key));
   const numeric = measureColumns.filter(column => (column.type === 'number' || result.rows.some(row => typeof row[column.key] === 'number'))
     && result.rows.every(row => row[column.key] === null || typeof row[column.key] === 'number'));
-  // Native matrix cards can omit column types. An explicitly named all-null
-  // field still owns the request and must never be replaced with another metric.
-  const untypedEmpty = measureColumns.filter(column => !column.type && result.rows.length > 0 && result.rows.every(row => row[column.key] === null));
+  // A canonical card has no host-bound group keys. Its numeric columns may
+  // include dimensions (e.g. quarter); scalar type alone cannot define a measure.
+  const chartMetrics = groupBy ? numeric : numeric.filter(column =>
+    column.unit?.trim() || unitContext(result, column).labels.length > 0);
+  const requestedMetric = requestedMetricKey(measureColumns, question);
   const labels=result.columns.filter(c=>result.rows.some(r=>typeof r[c.key]==='string'));
   const [selectedView, setView] = useState<'objects' | 'table' | 'chart'>();
   const [chosenStyle, setChartStyle] = useState<ComparisonStyle>();
@@ -221,22 +231,29 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
   const [visibleObjects,setVisibleObjects]=useState(6);const [visibleTableRows,setVisibleTableRows]=useState(20);
   const [selectedMetric, setMetric] = useState<string>();
   const [selectedLabel, setLabel] = useState<string>();
-  const metric = selectedMetric ?? preferredChartMetric([...numeric, ...untypedEmpty], question);
-  const metricOptions = [...numeric, ...untypedEmpty.filter(column => column.key === metric)];
+  const metric = selectedMetric ?? requestedMetric ?? chartMetrics[0]?.key ?? numeric[0]?.key ?? '';
+  const selectedColumn = result.columns.find(column => column.key === metric);
+  const emptyMetric = !!selectedColumn && result.rows.every(row => row[metric] === null);
+  const metricOptions = selectedColumn && !chartMetrics.includes(selectedColumn)
+    ? [selectedColumn, ...chartMetrics] : chartMetrics;
   const label = selectedLabel ?? labels[0]?.key ?? '';
   const [source,setSource]=useState<string|null>(null);const [notice,setNotice]=useState('');
   // Do not silently replace the requested metric when it has sparse values.
   // Keep the chart selector available if another returned metric can be plotted.
   const grouping = groupBy ?? label;
-  const selectedColumn = result.columns.find(column => column.key === metric);
   const units = unitContext(result, selectedColumn);
-  const canChart = numeric.some(column => unitContext(result, column).comparable && chartSeries(result, column.key, grouping).usable >= 2);
+  const completeLabel = !!groupBy || new Set(result.rows.map(row => row[label])).size === result.rows.length;
+  const canChart = completeLabel && chartMetrics.some(column => unitContext(result, column).comparable && chartSeries(result, column.key, grouping).usable >= 2);
   const dimensionKeys = typeof grouping === 'string' ? [grouping] : grouping;
   const canTrend = canChart && canShowDateTrend(result, dimensionKeys, chartSeries(result, metric, grouping));
   const compactView = result.rows.length === 1 ? 'objects' : 'table';
-  const readyToPlot = !suppressChart && units.comparable && canChart && (chartStyle !== 'line' || canTrend);
-  const defaultView = dashboard || requestedChart ? (readyToPlot ? 'chart' : compactView) : 'objects';
-  const view = selectedView === 'chart' && !canChart ? 'table' : selectedView ?? defaultView;
+  const onlyOneMeasure = chartMetrics.length === 1 && numeric.length === 1;
+  const namedOrUnambiguous = !!groupBy || !!requestedMetric || !!selectedMetric || onlyOneMeasure;
+  const safeMetric = !!selectedColumn && (emptyMetric || chartMetrics.includes(selectedColumn));
+  const mayPlot = safeMetric && namedOrUnambiguous && units.comparable && canChart;
+  const readyToPlot = !suppressChart && mayPlot && (chartStyle !== 'line' || canTrend);
+  const defaultView = preferTable ? 'table' : dashboard || requestedChart ? (readyToPlot ? 'chart' : compactView) : 'objects';
+  const view = selectedView === 'chart' && !mayPlot ? 'table' : selectedView ?? defaultView;
   const scope=Object.entries(result.scope||{});
   const timeScope=scope.filter(([key])=>['date','date_from','date_to','time_range'].includes(key));
   const objectScope=['organization','region','customer','status','factory'].flatMap(key=>scope.filter(([field])=>field===key)).slice(0,2);
@@ -251,13 +268,14 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
     {result.summary&&<p className="br-summary">{result.summary}</p>}
     <p className="br-coverage">已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
     {!!result.warnings.length&&<div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>}
-    {!suppressChart && (dashboard || requestedChart) && (!units.comparable || !canChart || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
+    {!suppressChart && (dashboard || requestedChart) && (!mayPlot || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
       selectedColumn && !units.comparable ? '返回行的币种或计量单位不一致或未提供，请按原表核对。'
-      : groupBy?.length === 0 ? '这份分组回执未提供完整分组列，显示原表。'
+      : groupBy?.length === 0 || !completeLabel || !namedOrUnambiguous ? '这份回执未提供完整分组列，显示原表。'
+      : requestedMetric && !safeMetric ? `所选字段 ${selectedColumn?.label || requestedMetric} 无法作为可比较的数值指标，显示原表。`
       : chartStyle === 'line' && !canTrend ? '折线图需要按日期递增的单一分组和至少两个有效数值，请核对原表。'
       : '当前结果缺少可比较的分组或数值，显示原表。'
     }</p>}
-    <div className="br-toolbar"><div className="br-tabs" aria-label="结果视图"><button type="button" aria-pressed={view==='objects'} onClick={()=>setView('objects')}><LayoutList size={15}/>摘要</button><button type="button" aria-pressed={view==='table'} onClick={()=>setView('table')}><Table2 size={15}/>表格</button>{canChart&&<button type="button" aria-pressed={view==='chart'} onClick={()=>setView('chart')}><BarChart3 size={15}/>图表</button>}</div><button type="button" className="br-export" title="下载当前结果CSV，编号类字段请按文本导入" onClick={download}><Download size={15}/>导出当前结果 CSV</button></div>
+    <div className="br-toolbar"><div className="br-tabs" aria-label="结果视图"><button type="button" aria-pressed={view==='objects'} onClick={()=>setView('objects')}><LayoutList size={15}/>摘要</button><button type="button" aria-pressed={view==='table'} onClick={()=>setView('table')}><Table2 size={15}/>表格</button>{mayPlot&&<button type="button" aria-pressed={view==='chart'} onClick={()=>setView('chart')}><BarChart3 size={15}/>图表</button>}</div><button type="button" className="br-export" title="下载当前结果CSV，编号类字段请按文本导入" onClick={download}><Download size={15}/>导出当前结果 CSV</button></div>
     {!result.rows.length?<p className="br-empty">本次查询未返回记录。请核对下方查询范围与依据，调整条件后重新查询。</p>:view==='objects'?<>
       <div className={`br-objects${result.rows.length===1?' br-single-object':''}`}>{result.rows.slice(0,visibleObjects).map((row,index)=>{
         const preview=objectPreview(result,row,index);
@@ -291,7 +309,7 @@ function RunResultViews({runId, results, question, answerIncomplete}: {
   const dashboard = selectedDashboard ?? display.dashboard;
   const cards = results.map(({event, result}) => <BusinessResultCard key={event.id}
     result={result} runId={runId} eventId={event.id} question={question} answerIncomplete={answerIncomplete}
-    dashboard={dashboard} requestedChart={display.chart} suppressChart={display.suppressChart} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
+    dashboard={dashboard} requestedChart={display.chart} suppressChart={display.suppressChart} preferTable={display.table} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
   return <>
     <div className="br-view-controls">
       {dashboard && <h3>业务结果看板</h3>}

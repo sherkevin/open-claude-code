@@ -19,7 +19,7 @@ const independentUnits = new Set([
 function sourceFields(columns: ResultColumn[]): SourceField[] {
   return columns.flatMap((column): SourceField[] => {
     const names = [column.key, column.label].map(name => name.toLowerCase().replace(/[\s_-]+/g, ''));
-    if (names.some(name => /^(currency(code|name)?|币种(代码|编码|名称)?|币别(代码|名称)?|货币(代码|名称)?)$/.test(name))) {
+    if (names.some(name => /^((?:[a-z0-9]*ccy|currency)(code|name)?|币种(代码|编码|名称)?|币别(代码|编码|名称)?|货币(代码|编码|名称)?)$/.test(name))) {
       return [{column, kind: 'currency'}];
     }
     if (names.some(name => /^(unit(code|name)?|uom(code|name)?|unitofmeasure(ment)?|计量单位(代码|编码|名称)?|单位(代码|编码|名称)?)$/.test(name))) {
@@ -43,7 +43,13 @@ export function unitContext(result: BusinessResult, metric: ResultColumn | undef
   const declared = selected.unit?.trim();
   const fields = sourceFields(result.columns).filter(field =>
     !(field.kind === 'currency' && declared && independentUnits.has(declared)));
-  if (!fields.length) return {comparable: true, labels: []};
+  const name = (selected.label || selected.key).toLowerCase().replace(/[\s_-]+/g, '');
+  const amount = /^(金额|销售金额|采购金额|订单金额|含税金额|未税金额|单价|总价|销售额|amount|price|cost|salesamount|orderamount|totalamount|unitprice|totalprice)$/.test(name);
+  if (!fields.length) {
+    // Amounts with actual values need an identified currency before sharing an axis.
+    if (amount && !declared && result.rows.some(row => row[selected.key] != null)) return blocked;
+    return {comparable: true, labels: []};
+  }
 
   // A generic row unit does not bind itself to an undeclared metric. The sole
   // explicit amount with a named currency field can show the row's currency
@@ -52,8 +58,6 @@ export function unitContext(result: BusinessResult, metric: ResultColumn | undef
     const otherMeasure = result.columns.some(column => column.key !== selected.key
       && !fields.some(field => field.column.key === column.key)
       && (column.type === 'number' || result.rows.some(row => typeof row[column.key] === 'number')));
-    const name = (selected.label || selected.key).toLowerCase().replace(/[\s_-]+/g, '');
-    const amount = /^(金额|销售金额|采购金额|订单金额|含税金额|未税金额|单价|总价|销售额|amount|price|cost|salesamount|orderamount|totalamount|unitprice|totalprice)$/.test(name);
     if (otherMeasure || !amount || fields.some(field => field.kind !== 'currency')) return blocked;
   }
 

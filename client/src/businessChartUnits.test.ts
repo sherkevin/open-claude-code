@@ -85,3 +85,14 @@ describe('per-metric units from the same receipt', () => {
     expect(unitContext(data, amount)).toEqual(blocked);
   });
 });
+
+it('requires a common currency for returned monetary values', () => {
+  const selected = {key:'amount', label:'金额'};
+  for (const ccy of [{key:'bill_ccy', label:'结算字段'}, {key:'opaque', label:'货币编码'}]) {
+    const data = result([ccy, selected], [{[ccy.key]:'CNY', amount:100}, {[ccy.key]:'USD', amount:100}]);
+    expect(unitContext(data, selected)).toEqual(blocked);
+    data.rows[1][ccy.key] = 'RMB';
+    expect(unitContext(data, selected).comparable).toBe(true);
+  }
+  expect(unitContext(result([selected], [{amount:100}, {amount:200}]), selected)).toEqual(blocked);
+});
