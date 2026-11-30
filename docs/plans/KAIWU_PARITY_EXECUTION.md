@@ -271,3 +271,9 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 ## P2-003w 原生 Jobs/Terminal 只读产品路径（2026-11-30）
 
 基于已独立验收的主线只读 seam 531f986，新增默认关闭的本人空闲会话 GET `/api/v1/conversations/{conversation_id}/native-state`。复用 `app/harness_native_state.py` 的 Strict 回执契约、`profile.py` 的仅服务装配和 Team 只读状态所用的 actor `goal_requests` 维护保留；读取前后重核归属、原生会话、归档、活动任务、记忆变更和助手可用性。宿主独立校验两份回执的会话、30 秒时效、可用性和结构：功能关闭返回 404，注册表/服务不可用返回 503，外部、过期或畸形回执返回 502，绝不降级为空注册表。响应明确 `live_only=true`、`completion_evidence="none"`；空列表不证明进程退出或持久工作完成。未新增 job producer、PTY、shell、工具、写接口、租约、supervisor 或迁移。隔离测试已编写，结果待总控独立执行，未上线。
+
+## P2-003y 原生状态回收栅栏（2026-12-01）
+
+基于 P2-003x 冻结候选，为原生状态读取增加同一宿主进程内的回收栅栏。native-state 读取关闭运行时后，必须由同一 runtime 的 `require_process_reaped` 证明原进程已退出；关闭抛错或证明失败时，管理器保留该 runtime 及捕获到的 `owned_process` 精确身份，不再把 `runtime=None` 当作可以重开。后续 actor 构造、`connect`、普通 run、context/fork/Goal/Team 等维护路径在进入前统一复核栅栏；`harness_native_state_enabled` 等开关的关闭或恢复都不解除栅栏。释放条件仅为同一 runtime 仍持有同一进程对象且其 `require_process_reaped` 明确通过；等待时间、空注册表、功能开关变化或新建 runtime 均不作为退出证明，没有证明时保持阻断。健康路径仍按原流程关闭并继续，真实固定 dsh 的无模型用例保留。未新增依赖、持久生命周期迁移、job producer、PTY、shell、工具或模型权限，生产未变更。
+
+限制：该栅栏只在当前宿主进程内有效。宿主重启后内存中的 runtime/process 身份与证明一并消失，本实现不做持久化生命周期迁移，也不能据空状态或经过时间推断旧子进程已退出；跨宿主或重启后的旧进程处置必须由宿主/进程监管另行提供证据。

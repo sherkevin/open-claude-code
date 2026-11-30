@@ -224,6 +224,8 @@ D3 默认关闭的产品 API 已独立验收：复用 Mem0 2.2.1 adapter、Mem0H
 
 普通工程会话草稿沿用工作台按用户与会话分隔的键、退出清理和浏览器 IndexedDB 打开逻辑。新增本地草稿版本及提交编号快照，明确发送仍经原文本权限及幂等接口。没有新增依赖或模型计费动作。见[冷开、换账号与提交写盘故障证据](../evidence/KAIWU_ENGINEERING_UNSENT_DRAFT_2026-11-28.md)。
 
+2026-12-01 原生 Jobs/Terminal 只读产品路径的回收栅栏候选：在宿主当前进程内保留未证实退出的精确 runtime/进程对象，阻断后续 actor 构造、connect、普通 run 及 context/fork/Goal/Team 维护路径；只有同一进程对象的显式回收证明可释放，空状态、时间和开关变化均不作为证明。未新增依赖、持久生命周期迁移、job producer、PTY、shell 或工具权限，未上线。该栅栏仅限同一宿主进程，重启后的旧进程处置不由本机制证明。见 docs/plans/KAIWU_PARITY_EXECUTION.md 的 P2-003y。
+
 普通成员首次工程入口已复用原 Codex 工程确认窗、作用域草稿和固定 0.165.0 App Server。选择时只创建或打开会话，显式提交仍走既有文本接口。回环实测 1 次工程提交、1 个原生轮次和 1 次工程模型收件。入口与原生对照见[首次交付工程任务](../evidence/KAIWU_ENGINEERING_FIRST_ENTRY_2026-11-28.md)。
 
 Goal 父会话继续复用固定 DeepSeek Harness 的原生父子运行、开物原有共享名额及经本人权限校验的运行回执。用户提问和父答读取同一份子任务快照；历史分页仅有已确认的混合结局父答时，再读它自己的快照。未引入执行服务。见[父会话部分成果验收](../evidence/KAIWU_GOAL_PARTIAL_RESULTS_2026-11-28.md)。

@@ -918,6 +918,51 @@ class SDKRuntime(WorkspaceRuntime):
             self.client = None
 
 
+class NativeRuntimeFence:
+    """Same-host proof gate for one runtime whose process exit is unproven.
+
+    ``runtime`` and ``process`` are the exact objects observed when the actor
+    failed to close or reap.  Recovery is allowed only when that same runtime
+    still owns that same process object *and* its own
+    ``require_process_reaped`` check passes.  Elapsed time, an empty live
+    registry, a new runtime or ``owned_process is None`` are not proof.
+
+    The fence is intentionally in-process only.  A host restart destroys it
+    and the exact identity together; a restarted host cannot prove that the
+    previous child exited and must not infer it from empty state.  Cross-host
+    restart recovery is therefore out of scope (no durable lifecycle
+    migration is added here).
+    """
+
+    __slots__ = ("runtime", "process")
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.process = getattr(runtime, "owned_process", None)
+
+    def proven_exited(self) -> bool:
+        if self.runtime is None:
+            return False
+        # A replacement process object is a different process, even if its own
+        # reap check would pass.  Never transfer proof to it.
+        if getattr(self.runtime, "owned_process", None) is not self.process:
+            return False
+        check = getattr(self.runtime, "require_process_reaped", None)
+        if not callable(check):
+            # No trustworthy exit proof exists; remain blocked.
+            return False
+        try:
+            result = check()
+        except Exception:
+            return False
+        if asyncio.iscoroutine(result):
+            # An async check cannot be awaited from synchronous admission
+            # paths; close it and treat the exit as unproven.
+            result.close()
+            return False
+        return True
+
+
 class SessionActor:
     def __init__(self, manager, conversation_id):
         self.manager, self.service, self.conversation_id = manager, manager.service, conversation_id
@@ -954,6 +999,9 @@ class SessionActor:
         self.queue.put_nowait(item)
 
     async def ensure_runtime(self):
+        # A fenced conversation must not construct or connect a second native
+        # process until the exact fenced process has a trustworthy exit proof.
+        self.manager.require_native_runtime_clear(self.conversation_id)
         # Configuration validation rereads conversations, runs, connections,
         # assistants and skills.  Off-loop keeps that burst of SQLite reads
         # from stalling SSE and other sessions.
@@ -962,8 +1010,7 @@ class SessionActor:
         config = await offload(self.service.runtime_config, self.conversation_id)
         inventory = config.get("mcp_inventory", [])
         if self.runtime and (config["fingerprint"] != self.fingerprint or inventory != self.mcp_inventory):
-            await self.runtime.close()
-            self.runtime = None
+            await self._close_runtime(require_reaped=False)
         if self.runtime is None:
             self.runtime = self.manager.runtime_factory(self.service, self.conversation_id, config, self.approve, self.emit)
             self.fingerprint = config["fingerprint"]
@@ -972,6 +1019,33 @@ class SessionActor:
         if self.current_run_id:
             for source in config.get("mcp_unavailable", []):
                 await self.emit("mcp.unavailable", source)
+
+    async def _close_runtime(self, *, require_reaped: bool):
+        """Close this actor's runtime and fence an unproven process exit.
+
+        The exact runtime and process objects are retained by the manager, so
+        dropping the actor reference cannot admit a replacement process.  A
+        close error is fenced too: the host cannot tell whether the child is
+        still running.  ``require_reaped`` preserves the existing paths that
+        already demand an explicit exit receipt before releasing work.
+        """
+        runtime, self.runtime = self.runtime, None
+        if runtime is None:
+            return
+        try:
+            await runtime.close()
+            if require_reaped:
+                check = getattr(runtime, "require_process_reaped", None)
+                if callable(check):
+                    check()
+        except BaseException:
+            # Only runtimes that can eventually prove process identity are
+            # fenced.  Legacy SDK sessions keep their previous retry behavior
+            # because this host has no exact process object to prove.
+            if (require_reaped
+                    or callable(getattr(runtime, "require_process_reaped", None))):
+                self.manager.fence_native_runtime(self.conversation_id, runtime)
+            raise
 
     async def context_command(self, future):
         kind = (await offload(self.service.require, "conversations", self.conversation_id)).get("runtime_type")
@@ -982,16 +1056,14 @@ class SessionActor:
             await self.ensure_runtime()
             value = await self.runtime.context_usage()
             if getattr(self.runtime, "close_after_run", False):
-                await self.runtime.close()
-                self.runtime = None
+                await self._close_runtime(require_reaped=False)
         except Exception:
             value = await offload_write(save_context, self.service, self.conversation_id, context_snapshot(error="当前模型服务未提供可用的原生上下文统计，可稍后手动刷新", runtime_type=kind))
             if self.runtime:
                 try:
-                    await self.runtime.close()
+                    await self._close_runtime(require_reaped=False)
                 except Exception:
                     pass
-                self.runtime = None
         finally:
             self.manager.context_requests.pop(self.conversation_id, None)
             if not future.done():
@@ -1022,12 +1094,7 @@ class SessionActor:
         finally:
             try:
                 if self.runtime:
-                    try:
-                        await self.runtime.close()
-                        if callable(getattr(self.runtime,"require_process_reaped",None)):
-                            self.runtime.require_process_reaped()
-                    finally:
-                        self.runtime=None
+                    await self._close_runtime(require_reaped=True)
                 if failure is None:
                     await offload(require_session,self.service,self.conversation_id,user,session_id)
                     if not team and authorization is not None:
@@ -1083,12 +1150,10 @@ class SessionActor:
         finally:
             try:
                 if self.runtime:
-                    try:
-                        await self.runtime.close()
-                        if callable(getattr(self.runtime, "require_process_reaped", None)):
-                            self.runtime.require_process_reaped()
-                    finally:
-                        self.runtime = None
+                    # A close or reap failure installs a manager-level fence
+                    # before the reservation is released, so a later GET, run
+                    # or maintenance path cannot construct a second runtime.
+                    await self._close_runtime(require_reaped=True)
                 if failure is None:
                     # Archive, ownership or session changes during the read
                     # still invalidate this observation.
@@ -1156,15 +1221,11 @@ class SessionActor:
             close_failed = False
             if self.runtime:
                 try:
-                    await self.runtime.close()
-                    if callable(getattr(self.runtime, "require_process_reaped", None)):
-                        self.runtime.require_process_reaped()
+                    await self._close_runtime(require_reaped=True)
                 except Exception:
                     close_failed = True
                     log.warning("Team task runtime close failed for %s",
                                 self.conversation_id)
-                finally:
-                    self.runtime = None
             if not confirmed and failure is not None:
                 try:
                     if native_attempted and not is_controlled_rejection(failure):
@@ -1225,8 +1286,7 @@ class SessionActor:
             await offload(clear_fork_home, self.service, child_id)
             await self.ensure_runtime()
             await self.runtime.fork_session(child_id, boundary)
-            await self.runtime.close()
-            self.runtime = None
+            await self._close_runtime(require_reaped=False)
             value = await offload_write(save_fork, self.service, self.conversation_id, child_id, body, user)
             attempted = False
             future.set_result(value)
@@ -1238,9 +1298,9 @@ class SessionActor:
         finally:
             if self.runtime:
                 try:
-                    await self.runtime.close()
-                finally:
-                    self.runtime = None
+                    await self._close_runtime(require_reaped=False)
+                except Exception:
+                    pass
             if attempted:
                 await offload(clear_fork_home, self.service, child_id)
             self.manager.fork_requests.pop(self.conversation_id, None)
@@ -1598,10 +1658,9 @@ class SessionActor:
                         # reuse that interrupted runtime for the next run.
                         if self.runtime:
                             try:
-                                await self.runtime.close()
+                                await self._close_runtime(require_reaped=False)
                             except Exception:
                                 log.warning("Canceled run runtime close failed: %s", run_id)
-                            self.runtime = None
                         continue
                     await offload_write(self.service.db.execute, "UPDATE runs SET status='running' WHERE id=?", (run_id,))
                     await self.emit("run.started", {})
@@ -1611,8 +1670,7 @@ class SessionActor:
                     if getattr(completed_runtime, "config", {}).get("runtime_type") == "harness":
                         await self.service.subagents.settle_harness_plan(run_id, cancel=self.cancelled)
                     if getattr(self.runtime, "close_after_run", False):
-                        await self.runtime.close()
-                        self.runtime = None
+                        await self._close_runtime(require_reaped=False)
                     if self.cancelled:
                         status = "cancelled"
                     if status == "succeeded":
@@ -1642,10 +1700,9 @@ class SessionActor:
                     log.warning("Run failed: %s (%s)", run_id, type(exc).__name__)
                     if self.runtime:
                         try:
-                            await self.runtime.close()
+                            await self._close_runtime(require_reaped=False)
                         except Exception:
                             pass
-                        self.runtime = None
                 finally:
                     if status != "succeeded":
                         await self.service.subagents.settle_harness_plan(run_id, cancel=True)
@@ -1669,7 +1726,7 @@ class SessionActor:
                 fork.set_exception(AppError(503, "EXECUTION_STOPPED", "执行服务停止，稍后可重新创建分支"))
             if self.runtime:
                 try:
-                    await self.runtime.close()
+                    await self._close_runtime(require_reaped=False)
                 except Exception:
                     pass
             if self.manager.actors.get(self.conversation_id) is self:
@@ -1738,6 +1795,37 @@ class RunManager:
         # previous one is still closing.
         self.retiring: set[asyncio.Task] = set()
         self.retiring_by_conversation: dict[str, asyncio.Task] = {}
+        # Same-host fences for conversations whose exact native process could
+        # not be proven exited.  These outlive the actor and are never cleared
+        # by time, empty live state, a flag change or a replacement runtime.
+        self.native_runtime_fences: dict[str, NativeRuntimeFence] = {}
+
+    def fence_native_runtime(self, conversation_id, runtime):
+        """Retain the first exact runtime/process whose exit is unproven."""
+        if conversation_id not in self.native_runtime_fences:
+            self.native_runtime_fences[conversation_id] = NativeRuntimeFence(runtime)
+            log.warning("Native runtime exit unproven for conversation %s; "
+                        "conversation fenced", conversation_id)
+
+    def require_native_runtime_clear(self, conversation_id):
+        """Admit a runtime path only after the exact fenced process exits.
+
+        This is deliberately synchronous so actor construction and
+        ``ensure_runtime`` share one gate.  A passing check is not enough to
+        forget identity: the process object must still be the one captured at
+        fence time.  No proof means every later run/maintenance path is
+        rejected; the fence never expires.
+        """
+        fence = self.native_runtime_fences.get(conversation_id)
+        if fence is None:
+            return
+        if fence.proven_exited():
+            self.native_runtime_fences.pop(conversation_id, None)
+            log.info("Native runtime exit proven for conversation %s; "
+                     "fence released", conversation_id)
+            return
+        raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                       "上一执行进程尚未确认退出，会话暂时不可用")
 
     def _retire(self, actor):
         task = actor.task
@@ -1823,6 +1911,10 @@ class RunManager:
             await asyncio.sleep(1)
 
     def actor_for(self, conversation_id):
+        # Check the fence before idle eviction or actor construction: both a
+        # retiring actor and a brand-new one must be unable to reopen this
+        # conversation while the prior exact process is unproven.
+        self.require_native_runtime_clear(conversation_id)
         retiring = self.retiring_by_conversation.get(conversation_id)
         if retiring is not None and not retiring.done():
             # The previous actor for this exact conversation is still closing
@@ -1978,6 +2070,8 @@ class RunManager:
         return await asyncio.shield(future)
 
     async def context(self, conversation_id):
+        # A cached snapshot must not bypass an unproven native process exit.
+        self.require_native_runtime_clear(conversation_id)
         conversation = await offload(self.service.require, "conversations", conversation_id)
         if conversation_id in self.fork_requests or conversation_id in self.goal_requests:
             raise AppError(409, "CONTEXT_BUSY", "会话正在处理其他操作，请稍后刷新")

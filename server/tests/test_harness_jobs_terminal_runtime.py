@@ -26,7 +26,7 @@ from app.harness_runtime import HarnessRuntime
 from app.main import create_app
 from app.security import AppError
 from test_api import (  # noqa: F401  (pytest fixtures)
-    PASSWORD, FakeRuntime, client, configured, conversation, login,
+    PASSWORD, FakeRuntime, client, configured, conversation, login, poll, send,
 )
 from test_harness_native_state_child import _seed_balanced_session
 from test_harness_real_runtime import image_fixture_settings, model_server
@@ -224,6 +224,13 @@ class NativeStateRuntime(FakeRuntime):
     mutator = None
     # Simulates a process that client.close() could not prove exited.
     reap_failure = None
+    # Scope a simulated failure to one conversation when other runtimes must
+    # stay healthy (for example during idle-actor eviction).
+    failure_conversation = None
+    # Simulates a close that raises before the process can be handed back.
+    close_failure = None
+    # Only an explicitly exited exact process may release a host fence.
+    process_exited = True
     constructed = 0
     value = {
         "schema": "harness-native-state/v1", "source_commit": PINNED_COMMIT,
@@ -237,6 +244,13 @@ class NativeStateRuntime(FakeRuntime):
         type(self).constructed += 1
         super().__init__(service, conversation_id, config, approve, emit)
         self.session_id = type(self).session_override or config.get("native_session_id")
+        # Exact process identity captured by the host fence.  Each runtime gets
+        # a distinct token so a replacement cannot inherit an exit proof.
+        self.owned_process = object()
+
+    async def close(self):
+        if type(self).close_failure is not None:
+            raise type(self).close_failure
 
     async def native_state(self):
         if type(self).failure is not None:
@@ -248,6 +262,12 @@ class NativeStateRuntime(FakeRuntime):
     def require_process_reaped(self):
         # A live executor must surface as an explicit unavailability; the actor
         # must never convert an unproven close into a successful state read.
+        scoped = type(self).failure_conversation
+        if scoped is not None and scoped != self.conversation_id:
+            return
+        if not type(self).process_exited:
+            raise AppError(409, "MEMORY_EXECUTOR_STILL_RUNNING",
+                           "执行进程尚未确认退出，记忆未提交")
         if type(self).reap_failure is not None:
             raise type(self).reap_failure
 
@@ -266,6 +286,9 @@ def native_env(tmp_path):
     NativeStateRuntime.session_override = None
     NativeStateRuntime.mutator = None
     NativeStateRuntime.reap_failure = None
+    NativeStateRuntime.failure_conversation = None
+    NativeStateRuntime.close_failure = None
+    NativeStateRuntime.process_exited = True
     NativeStateRuntime.constructed = 0
     app = create_app(_settings(tmp_path), runtime_factory=NativeStateRuntime)
     with TestClient(app) as client:
@@ -323,6 +346,8 @@ def test_native_state_requires_owner_exact_session_and_idle_conversation(native_
     assert body["completion_evidence"] == "none"
     assert body["live_jobs"] == 1 and body["live_terminals"] == 0
     assert response.headers["cache-control"] == "no-store"
+    # A healthy close/reap leaves no host-level fence behind.
+    assert cid not in service.manager.native_runtime_fences
 
     service.create_user({"username": "other", "display_name": "other",
                          "password": PASSWORD, "role": "member"})
@@ -489,3 +514,120 @@ def test_controller_native_state_unproven_reap_blocks_reentry(native_env):
     second = client.get(_path(cid))
     assert second.status_code == 409
     assert NativeStateRuntime.constructed == 1, 'A second runtime was constructed before prior exit was proven'
+
+
+# ---------------------------------------------------------------------------
+# Same-host reaping fence: no replacement process until exact exit proof.
+# ---------------------------------------------------------------------------
+
+def _install_unproven_fence(client, service) -> str:
+    cid = _seed_session(client, service)
+    NativeStateRuntime.reap_failure = AppError(
+        409, "MEMORY_EXECUTOR_STILL_RUNNING", "unproven close")
+    NativeStateRuntime.failure_conversation = cid
+    first = client.get(_path(cid))
+    assert first.status_code == 409
+    assert NativeStateRuntime.constructed == 1
+    assert cid in service.manager.native_runtime_fences
+    return cid
+
+
+def test_fence_blocks_normal_run_and_survives_flag_transition(native_env):
+    client, service = native_env
+    cid = _install_unproven_fence(client, service)
+
+    # The read-only feature flag is not the fence. Disabling it must not admit
+    # a normal run into a replacement native process.
+    service.settings.harness_native_state_enabled = False
+    started = send(client, cid, "after fence", request_id="fence-run-1")
+    run = poll(client, started["run_id"])
+    assert run["status"] == "failed"
+    assert run["error_code"] == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 1
+
+    service.settings.harness_native_state_enabled = True
+    repeated = client.get(_path(cid))
+    assert repeated.status_code == 409
+    assert _error(repeated) == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 1
+
+
+def test_fence_blocks_context_maintenance_path(native_env):
+    client, service = native_env
+    cid = _install_unproven_fence(client, service)
+    response = client.post(f"/api/v1/conversations/{cid}/context/refresh")
+    assert response.status_code == 409
+    assert _error(response) == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 1
+
+
+def test_fence_survives_idle_actor_removal(native_env):
+    client, service = native_env
+    cid = _install_unproven_fence(client, service)
+    service.settings.max_active_sessions = 1
+
+    # A second conversation forces capacity eviction of the idle actor that
+    # used to own the fenced runtime; the manager-level fence must survive.
+    other = _seed_session(client, service)
+    assert client.get(_path(other)).status_code == 200
+    assert NativeStateRuntime.constructed == 2
+    assert cid not in service.manager.actors
+    assert cid in service.manager.native_runtime_fences
+
+    blocked = client.get(_path(cid))
+    assert blocked.status_code == 409
+    assert _error(blocked) == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 2
+
+
+def test_fence_retained_when_close_failure_cannot_prove_exit(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    NativeStateRuntime.close_failure = RuntimeError("synthetic close failure")
+    NativeStateRuntime.process_exited = False
+
+    first = client.get(_path(cid))
+    # A close that raises is not exit evidence; the first response stays the
+    # existing explicit unavailability instead of an empty registry.
+    assert first.status_code == 503
+    assert _error(first) == "NATIVE_STATE_UNAVAILABLE"
+    assert NativeStateRuntime.constructed == 1
+    assert cid in service.manager.native_runtime_fences
+
+    blocked = client.get(_path(cid))
+    assert blocked.status_code == 409
+    assert _error(blocked) == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 1
+
+    # Only an explicit proof for the exact process releases the fence.
+    NativeStateRuntime.close_failure = None
+    NativeStateRuntime.process_exited = True
+    cleaned = client.get(_path(cid))
+    assert cleaned.status_code == 200, cleaned.text
+    assert NativeStateRuntime.constructed == 2
+    assert cid not in service.manager.native_runtime_fences
+
+
+def test_fence_releases_only_for_the_exact_fenced_process(native_env):
+    client, service = native_env
+    cid = _install_unproven_fence(client, service)
+    fence = service.manager.native_runtime_fences[cid]
+    original = fence.runtime
+
+    # The runtime's own reap check now passes, but a different process object
+    # must not inherit that proof.
+    NativeStateRuntime.reap_failure = None
+    NativeStateRuntime.failure_conversation = None
+    original.owned_process = object()
+    changed = client.get(_path(cid))
+    assert changed.status_code == 409
+    assert _error(changed) == "EXECUTION_RUNTIME_UNCLEAN"
+    assert NativeStateRuntime.constructed == 1
+
+    # Restoring the exact captured process object lets the proof succeed and
+    # admits a fresh runtime for the next read.
+    original.owned_process = fence.process
+    cleaned = client.get(_path(cid))
+    assert cleaned.status_code == 200, cleaned.text
+    assert NativeStateRuntime.constructed == 2
+    assert cid not in service.manager.native_runtime_fences
