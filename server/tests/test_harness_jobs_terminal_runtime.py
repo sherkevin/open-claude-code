@@ -25,7 +25,9 @@ from app.harness_native_state import PINNED_COMMIT, JobsStateReceipt, TerminalSt
 from app.harness_runtime import HarnessRuntime
 from app.main import create_app
 from app.security import AppError
-from test_api import PASSWORD, FakeRuntime, client, conversation, login  # noqa: F401
+from test_api import (  # noqa: F401  (pytest fixtures)
+    PASSWORD, FakeRuntime, client, configured, conversation, login,
+)
 from test_harness_native_state_child import _seed_balanced_session
 from test_harness_real_runtime import image_fixture_settings, model_server
 
@@ -218,6 +220,11 @@ class NativeStateRuntime(FakeRuntime):
 
     failure = None
     session_override = None
+    # Runs inside the native read, like a concurrent archive/session rotation.
+    mutator = None
+    # Simulates a process that client.close() could not prove exited.
+    reap_failure = None
+    constructed = 0
     value = {
         "schema": "harness-native-state/v1", "source_commit": PINNED_COMMIT,
         "session_id": SESSION, "observed_at": NOW, "available": True,
@@ -227,13 +234,22 @@ class NativeStateRuntime(FakeRuntime):
     }
 
     def __init__(self, service, conversation_id, config, approve, emit):
+        type(self).constructed += 1
         super().__init__(service, conversation_id, config, approve, emit)
         self.session_id = type(self).session_override or config.get("native_session_id")
 
     async def native_state(self):
         if type(self).failure is not None:
             raise type(self).failure
+        if type(self).mutator is not None:
+            type(self).mutator(self.service, self.conversation_id)
         return dict(type(self).value)
+
+    def require_process_reaped(self):
+        # A live executor must surface as an explicit unavailability; the actor
+        # must never convert an unproven close into a successful state read.
+        if type(self).reap_failure is not None:
+            raise type(self).reap_failure
 
 
 def _settings(tmp_path):
@@ -248,6 +264,9 @@ def _settings(tmp_path):
 def native_env(tmp_path):
     NativeStateRuntime.failure = None
     NativeStateRuntime.session_override = None
+    NativeStateRuntime.mutator = None
+    NativeStateRuntime.reap_failure = None
+    NativeStateRuntime.constructed = 0
     app = create_app(_settings(tmp_path), runtime_factory=NativeStateRuntime)
     with TestClient(app) as client:
         service = app.state.service
@@ -257,10 +276,26 @@ def native_env(tmp_path):
         yield client, service
 
 
-def _seed_session(client, service) -> str:
-    cid = conversation(client)["id"]
+def _bind_session(service, cid) -> None:
+    """Bind a seeded native session the way every product path does.
+
+    A resumable session id only exists after a successful Harness turn, and the
+    conversation's persistent memory snapshot is initialized before that turn
+    (``conversation_fork`` does the same before binding a forked session). The
+    legacy snapshot migration deliberately rotates and clears any older native
+    session, so seeding the id onto an uninitialized scope would make the first
+    runtime configuration mutate the conversation and invalidate the very
+    session the caller seeded -- a state the product never produces.
+    """
+    owner = service.require("conversations", cid)["user_id"]
+    service.memory.initialize(owner, cid)
     service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
                        (SESSION, cid))
+
+
+def _seed_session(client, service) -> str:
+    cid = conversation(client)["id"]
+    _bind_session(service, cid)
     return cid
 
 
@@ -280,8 +315,7 @@ def test_native_state_requires_owner_exact_session_and_idle_conversation(native_
     assert not_ready.status_code == 409
     assert _error(not_ready) == "NATIVE_STATE_SESSION_NOT_READY"
 
-    service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
-                       (SESSION, cid))
+    _bind_session(service, cid)
     response = client.get(_path(cid))
     assert response.status_code == 200, response.text
     body = response.json()
@@ -340,6 +374,63 @@ def test_native_state_reports_unavailable_and_runtime_mismatch(native_env):
     NativeStateRuntime.session_override = None
 
 
+def test_native_state_requires_usable_memory_and_assistant(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    assistant_id = service.require("conversations", cid)["assistant_id"]
+    # A pending memory mutation fences the read before any runtime is opened.
+    service.db.execute(
+        "UPDATE conversation_memory_scopes SET mutation_id='mutation-1' "
+        "WHERE conversation_id=?", (cid,))
+    try:
+        memory_busy = client.get(_path(cid))
+        assert memory_busy.status_code == 409
+        assert _error(memory_busy) == "MEMORY_BUSY"
+    finally:
+        service.db.execute(
+            "UPDATE conversation_memory_scopes SET mutation_id=NULL "
+            "WHERE conversation_id=?", (cid,))
+    # A revoked assistant is explicitly unavailable, not an empty registry.
+    service.db.execute("UPDATE assistants SET enabled=0 WHERE id=?", (assistant_id,))
+    revoked = client.get(_path(cid))
+    assert revoked.status_code == 403
+    assert _error(revoked) == "ASSISTANT_UNAVAILABLE"
+    assert "jobs" not in revoked.json()
+    assert NativeStateRuntime.constructed == 0
+    service.db.execute("UPDATE assistants SET enabled=1 WHERE id=?", (assistant_id,))
+    assert client.get(_path(cid)).status_code == 200
+
+
+def test_native_state_rejects_exact_session_change_during_read(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+
+    def rotate_session(service, conversation_id):
+        # Another maintenance write changes the exact native session while the
+        # read is in flight; the observation must not be returned as current.
+        service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
+                           ("workspace-other", conversation_id))
+
+    NativeStateRuntime.mutator = rotate_session
+    changed = client.get(_path(cid))
+    assert changed.status_code == 409
+    assert _error(changed) == "NATIVE_STATE_SESSION_CHANGED"
+    assert service.require("conversations", cid)["harness_session_id"] == "workspace-other"
+
+
+def test_native_state_keeps_unproven_process_exit_explicitly_unavailable(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    NativeStateRuntime.reap_failure = AppError(
+        409, "MEMORY_EXECUTOR_STILL_RUNNING", "执行进程尚未确认退出，记忆未提交")
+    response = client.get(_path(cid))
+    # A close/reap the host cannot prove must fail closed; it must never be
+    # reported as a successful empty registry.
+    assert response.status_code == 409
+    assert _error(response) == "MEMORY_EXECUTOR_STILL_RUNNING"
+    assert "jobs" not in response.json() and "terminals" not in response.json()
+
+
 # ---------------------------------------------------------------------------
 # Actual pinned dsh profile and child: no model request.
 # ---------------------------------------------------------------------------
@@ -365,8 +456,7 @@ def test_real_product_native_state_reads_empty_live_registries_without_model(
         # Seed the same resumable official session the product reconnect path
         # expects; the host resumes it without sending a prompt.
         seeded = _seed_balanced_session(private / "sessions", SESSION, workspace)
-        service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?",
-                           (SESSION, cid))
+        _bind_session(service, cid)
 
         response = client.get(_path(cid))
         assert response.status_code == 200, response.text
@@ -388,3 +478,14 @@ def test_real_product_native_state_reads_empty_live_registries_without_model(
         assert response.json()["session_id"] == SESSION
         assert response.json()["jobs"] == [] and response.json()["terminals"] == []
         assert len(requests) == 0
+
+def test_controller_native_state_unproven_reap_blocks_reentry(native_env):
+    client, service = native_env
+    cid = _seed_session(client, service)
+    NativeStateRuntime.reap_failure = AppError(409, 'MEMORY_EXECUTOR_STILL_RUNNING', 'unproven close')
+    first = client.get(_path(cid))
+    assert first.status_code == 409
+    assert NativeStateRuntime.constructed == 1
+    second = client.get(_path(cid))
+    assert second.status_code == 409
+    assert NativeStateRuntime.constructed == 1, 'A second runtime was constructed before prior exit was proven'
