@@ -744,6 +744,7 @@ def test_remote_rpc_http_prefix_is_not_http_evidence():
         remote = classify_mcp_failure(McpError(ErrorData(code=code, message="Remote status")))
         assert remote.code == "HARNESS_MCP_PROTOCOL_ERROR"
         assert "Remote status" not in remote.message
+        assert "现有回执不足以判定底层原因" in remote.message and "格式" not in remote.message
 
 
 def test_sdk_local_timeout_preserves_its_exception_context():

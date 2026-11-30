@@ -390,7 +390,12 @@ def classify_mcp_failure(exc):
             "业务工具调用超时，未取得可核验结果；上游可能仍在执行，本平台未自动重试，"
             "请核对业务状态后再决定是否重发。",
         )
-    if _is_mcp_error(exc) or isinstance(exc, (
+    if _is_mcp_error(exc):
+        return AppError(
+            502, "HARNESS_MCP_PROTOCOL_ERROR",
+            "MCP 会话报告请求失败，未取得业务结果；现有回执不足以判定底层原因，本次未自动重试。",
+        )
+    if isinstance(exc, (
             httpx.ProtocolError, httpx.DecodingError, json.JSONDecodeError, ValidationError,
             UnicodeError, RecursionError)):
         return AppError(
