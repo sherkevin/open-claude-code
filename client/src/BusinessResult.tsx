@@ -2,7 +2,12 @@ import { memo, useMemo, useState } from 'react';
 import { BarChart3, ChevronDown, Database, Download, LayoutList, Table2 } from 'lucide-react';
 import type { Message, RunStatus, StreamEvent } from './types';
 import { SourceDialog } from './Sources';
+import { displayBusinessCell, identifierColumn, receiptGrouping, requestedDisplay, type ComparisonStyle } from './businessChartDisplay';
+export { displayBusinessCell } from './businessChartDisplay';
 import './business-result.css';
+import './business-dashboard.css';
+import { unitContext } from './businessChartUnits';
+import { BusinessTrendChart, canShowDateTrend } from './BusinessTrendChart';
 
 type Cell = string | number | boolean | null;
 export type ResultColumn = { key: string; label: string; type?: string; unit?: string };
@@ -74,18 +79,6 @@ export function resultCSV(result: BusinessResult, runId: string, eventId: number
   const meta:unknown[][]=[['结果',result.title],['任务编号',runId],['结果事件',eventId],...(answerIncomplete?[['回答状态','业务数据已返回，回答未完成']]:[]),['数据性质',result.synthetic===true?'非生产数据':result.synthetic===false?'数据源标记为非合成':'工具未说明'],['数据时间',result.data_time||'未提供'],['导出范围','仅当前已返回的结果，不代表未取回的明细'],['已返回行数',result.rows.length],['数据源报告总行数',result.total_rows??'未提供'],['覆盖情况',result.truncated?'已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'],...Object.entries(result.scope||{}).map(([k,v])=>[scopeLabel[k]||k,v]),...result.warnings.map(w=>['提示',w]),...(result.source_ids||[]).map(id=>['来源 ID',id]),[],result.columns.map(c=>c.label+(c.unit?`（${c.unit}）`:'')),...result.rows.map(row=>result.columns.map(c=>row[c.key]))];
   return '\uFEFF'+meta.map(row=>row.map(csvCell).join(',')).join('\r\n');
 }
-// Display known monetary units consistently, without converting cents or rounding
-// away a source's finer precision. CSV retains the exact returned scalar values.
-const moneyNumberFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:20});
-const preciseNumberFormat=new Intl.NumberFormat('zh-CN',{maximumSignificantDigits:21});
-export const displayBusinessCell=(v:Cell,column?:ResultColumn)=>{
-  if(v===null)return '—';
-  if(typeof v==='boolean')return v?'是':'否';
-  if(typeof v!=='number')return v;
-  if(v!==0&&Math.abs(v)<0.000001)return String(v);
-  const monetary=/^(CNY|RMB|USD|EUR|GBP|HKD|人民币|元|美元|欧元|英镑|港元|港币|¥|￥|\$|€|£)$/i.test(column?.unit?.trim()||'');
-  return (monetary?moneyNumberFormat:preciseNumberFormat).format(v);
-};
 /** Preview returned fields only; never calculate a total from a partial result. */
 export function objectPreview(result: BusinessResult, row: Record<string, Cell>, index: number) {
   const identity = result.columns.find(column => typeof row[column.key] === 'string' && row[column.key] !== '')
@@ -140,46 +133,110 @@ const chartGroupLabel=(value: Cell | undefined, column: ResultColumn | undefined
   return displayBusinessCell(value,column);
 };
 /** Chart only the selected metric's actual numeric cells, in returned row order. */
-export function chartSeries(result: BusinessResult, metricKey: string, labelKey: string) {
+export function chartSeries(result: BusinessResult, metricKey: string, grouping: string | readonly string[]) {
   const metricColumn=result.columns.find(column=>column.key===metricKey);
-  const labelColumn=result.columns.find(column=>column.key===labelKey);
-  if(!metricColumn||!labelColumn||metricKey===labelKey||/^(id|.*_id|code|.*编号)$/i.test(metricKey)||result.rows.some(row=>row[metricKey]!==null&&row[metricKey]!==undefined&&(typeof row[metricKey]!=='number'||!Number.isFinite(row[metricKey])||Number(row[metricKey])<0))) return {points:[] as {index:number;label:string;value:number}[],usable:0,missing:0,omitted:0,zero:0,max:0,cap:chartRowLimit};
+  const keys = typeof grouping === 'string' ? [grouping] : grouping;
+  const dimensions = keys.flatMap(key => result.columns.filter(column => column.key === key));
+  const invalidValue = result.rows.some(row => {
+    const value = row[metricKey];
+    return value != null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0);
+  });
+  if (!metricColumn || !keys.length || dimensions.length !== keys.length || keys.includes(metricKey)
+    || identifierColumn(metricKey) || invalidValue) {
+    return {points: [] as {index: number; label: string; value: number}[], usable: 0, missing: 0,
+      omitted: 0, zero: 0, max: 0, cap: chartRowLimit};
+  }
   const usable:{index:number;value:number}[]=[];let missing=0;
   result.rows.forEach((row,index)=>{
     const value=row[metricKey];
     if(typeof value==='number'&&Number.isFinite(value)) usable.push({index,value}); else missing+=1;
   });
-  const points=usable.slice(0,chartRowLimit).map(({index,value})=>({index,label:chartGroupLabel(result.rows[index][labelKey],labelColumn),value}));
+  const points = usable.slice(0, chartRowLimit).map(({index, value}) => {
+    const label = dimensions.map(column => {
+      const cell = chartGroupLabel(result.rows[index][column.key], column);
+      return dimensions.length === 1 ? cell : `${column.label}：${cell}`;
+    }).join(' · ');
+    return {index, label, value};
+  });
   return {points,usable:usable.length,missing,omitted:usable.length-points.length,zero:usable.filter(item=>item.value===0).length,max:Math.max(0,...points.map(point=>point.value)),cap:chartRowLimit};
 }
 /** Present only already-returned values; nulls stay missing instead of becoming zero. */
-export function BusinessResultChart({result,metric,label}:{result:BusinessResult;metric:string;label:string}) {
+export function BusinessResultChart({result, metric, label, style = 'bar'}: {
+  result: BusinessResult; metric: string; label: string | readonly string[]; style?: ComparisonStyle;
+}) {
+  const metricColumn = result.columns.find(column => column.key === metric);
+  const units = unitContext(result, metricColumn);
+  if (result.rows.some(row => typeof row[metric] === 'number' && Number(row[metric]) < 0)) {
+    return <p className="br-empty" role="status">该指标包含负值，请在原表核对数值。</p>;
+  }
+  if (!units.comparable) return <p className="br-empty" role="status">返回行的币种或计量单位不一致或未提供，请按原表核对。</p>;
   const series=chartSeries(result,metric,label);
-  const metricColumn=result.columns.find(column=>column.key===metric);
+  const groupKeys = typeof label === 'string' ? [label] : label;
+  if (style === 'line' && series.points.length >= 2 && !canShowDateTrend(result, groupKeys, series)) {
+    return <p className="br-empty" role="status">当前分组无法绘制日期折线图，请选择其他图形或核对原表。</p>;
+  }
   const coverage=result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明';
   const countText=series.points.length<2
     ? `可用数值 ${series.usable} 条，不足 2 条，未绘制图表`
     : series.omitted>0
       ? `可用数值 ${series.usable} 条，仅显示前 ${series.points.length} 条（显示上限 ${series.cap} 条），另有 ${series.omitted} 条可用数值未显示`
       : `可用数值 ${series.usable} 条，全部显示`;
-  const caption=[`${metricColumn?.label||'指标'}${metricColumn?.unit?`（${metricColumn.unit}）`:''}`,'零起点','仅按当前已返回结果绘制，按返回顺序，不重新聚合，不代表业务总量',countText,series.missing>0?`${series.missing} 行该指标为空或未提供数值，未按零绘制`:'',series.zero>0?`可用数值中零值 ${series.zero} 条`:'',`覆盖状态：${coverage}`].filter(Boolean).join(' · ');
-  return <>
-    <p className="br-chart-caption">{caption}</p>
-    {series.points.length<2
-      ? <p className="br-empty" role="status">当前指标可用数值不足 2 条，未绘制图表。请选择其他指标或在表格中查看。</p>
-      : series.points.map(point=><div className="br-bar-row" key={point.index}><span title={point.label}>{point.label}</span><div className="br-bar-track"><div style={{width:`${series.max>0?point.value/series.max*100:0}%`}}/></div><strong>{displayBusinessCell(point.value,metricColumn)}</strong></div>)}
-  </>;
+  const caption=[`${metricColumn?.label||'指标'}${metricColumn?.unit?`（${metricColumn.unit}）`:''}`,...units.labels,'零起点','仅按当前已返回结果绘制，按返回顺序，不重新聚合，不代表业务总量',countText,series.missing>0?`${series.missing} 行该指标为空或未提供数值，未按零绘制`:'',series.zero>0?`可用数值中零值 ${series.zero} 条`:'',`覆盖状态：${coverage}`].filter(Boolean).join(' · ');
+  let plot;
+  if (series.points.length < 2) {
+    plot = <p className="br-empty" role="status">当前指标可用数值不足 2 条，未绘制图表。请选择其他指标或在表格中查看。</p>;
+  } else if (style === 'line' && metricColumn) {
+    plot = <BusinessTrendChart result={result} groupKeys={groupKeys} series={series} metricColumn={metricColumn}/>;
+  } else if (style === 'column') {
+    plot = <div className="br-columns-scroll" aria-label="柱状图，可横向滚动" tabIndex={0}>
+      <ol className="br-columns">{series.points.map(point => <li key={point.index}>
+        <strong>{displayBusinessCell(point.value, metricColumn)}</strong>
+        <div className="br-column-track" aria-hidden="true"><span style={{height: `${series.max ? point.value / series.max * 100 : 0}%`}}/></div>
+        <span className="br-column-label" title={point.label}>{point.label}</span>
+      </li>)}</ol>
+    </div>;
+  } else {
+    plot = series.points.map(point => <div className="br-bar-row" key={point.index}>
+      <span title={point.label}>{point.label}</span>
+      <div className="br-bar-track"><div style={{width: `${series.max ? point.value / series.max * 100 : 0}%`}}/></div>
+      <strong>{displayBusinessCell(point.value, metricColumn)}</strong>
+    </div>);
+  }
+  return <><p className="br-chart-caption">{caption}</p>{plot}</>;
 }
-export function BusinessResultCard({result,runId,eventId,question='',answerIncomplete=false}:{result:BusinessResult;runId:string;eventId:number;question?:string;answerIncomplete?:boolean}) {
-  const numeric=result.columns.filter(c=>!/^(id|.*_id|code|.*编号)$/i.test(c.key)&&result.rows.some(r=>typeof r[c.key]==='number')&&result.rows.every(r=>r[c.key]===null||(typeof r[c.key]==='number'&&Number(r[c.key])>=0)));
+export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, dashboard = false, groupBy, requestedChart, suppressChart = false}: {
+  result: BusinessResult; runId: string; eventId: number; question?: string; answerIncomplete?: boolean;
+  dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; suppressChart?: boolean;
+}) {
+  const measureColumns = result.columns.filter(column => !identifierColumn(column.key) && !groupBy?.includes(column.key));
+  const numeric = measureColumns.filter(column => (column.type === 'number' || result.rows.some(row => typeof row[column.key] === 'number'))
+    && result.rows.every(row => row[column.key] === null || typeof row[column.key] === 'number'));
+  // Native matrix cards can omit column types. An explicitly named all-null
+  // field still owns the request and must never be replaced with another metric.
+  const untypedEmpty = measureColumns.filter(column => !column.type && result.rows.length > 0 && result.rows.every(row => row[column.key] === null));
   const labels=result.columns.filter(c=>result.rows.some(r=>typeof r[c.key]==='string'));
-  const [view,setView]=useState<'objects'|'table'|'chart'>('objects');
+  const [selectedView, setView] = useState<'objects' | 'table' | 'chart'>();
+  const [chosenStyle, setChartStyle] = useState<ComparisonStyle>();
+  const chartStyle = chosenStyle ?? (requestedChart === 'auto' ? 'bar' : requestedChart) ?? 'bar';
   const [visibleObjects,setVisibleObjects]=useState(6);const [visibleTableRows,setVisibleTableRows]=useState(20);
-  const [metric,setMetric]=useState(()=>preferredChartMetric(numeric,question));const [label,setLabel]=useState(labels[0]?.key||'');
+  const [selectedMetric, setMetric] = useState<string>();
+  const [selectedLabel, setLabel] = useState<string>();
+  const metric = selectedMetric ?? preferredChartMetric([...numeric, ...untypedEmpty], question);
+  const metricOptions = [...numeric, ...untypedEmpty.filter(column => column.key === metric)];
+  const label = selectedLabel ?? labels[0]?.key ?? '';
   const [source,setSource]=useState<string|null>(null);const [notice,setNotice]=useState('');
   // Do not silently replace the requested metric when it has sparse values.
   // Keep the chart selector available if another returned metric can be plotted.
-  const canChart=labels.length>0&&numeric.some(column=>chartSeries(result,column.key,label).usable>=2);
+  const grouping = groupBy ?? label;
+  const selectedColumn = result.columns.find(column => column.key === metric);
+  const units = unitContext(result, selectedColumn);
+  const canChart = numeric.some(column => unitContext(result, column).comparable && chartSeries(result, column.key, grouping).usable >= 2);
+  const dimensionKeys = typeof grouping === 'string' ? [grouping] : grouping;
+  const canTrend = canChart && canShowDateTrend(result, dimensionKeys, chartSeries(result, metric, grouping));
+  const compactView = result.rows.length === 1 ? 'objects' : 'table';
+  const readyToPlot = !suppressChart && units.comparable && canChart && (chartStyle !== 'line' || canTrend);
+  const defaultView = dashboard || requestedChart ? (readyToPlot ? 'chart' : compactView) : 'objects';
+  const view = selectedView === 'chart' && !canChart ? 'table' : selectedView ?? defaultView;
   const scope=Object.entries(result.scope||{});
   const timeScope=scope.filter(([key])=>['date','date_from','date_to','time_range'].includes(key));
   const objectScope=['organization','region','customer','status','factory'].flatMap(key=>scope.filter(([field])=>field===key)).slice(0,2);
@@ -194,6 +251,12 @@ export function BusinessResultCard({result,runId,eventId,question='',answerIncom
     {result.summary&&<p className="br-summary">{result.summary}</p>}
     <p className="br-coverage">已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
     {!!result.warnings.length&&<div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>}
+    {!suppressChart && (dashboard || requestedChart) && (!units.comparable || !canChart || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
+      selectedColumn && !units.comparable ? '返回行的币种或计量单位不一致或未提供，请按原表核对。'
+      : groupBy?.length === 0 ? '这份分组回执未提供完整分组列，显示原表。'
+      : chartStyle === 'line' && !canTrend ? '折线图需要按日期递增的单一分组和至少两个有效数值，请核对原表。'
+      : '当前结果缺少可比较的分组或数值，显示原表。'
+    }</p>}
     <div className="br-toolbar"><div className="br-tabs" aria-label="结果视图"><button type="button" aria-pressed={view==='objects'} onClick={()=>setView('objects')}><LayoutList size={15}/>摘要</button><button type="button" aria-pressed={view==='table'} onClick={()=>setView('table')}><Table2 size={15}/>表格</button>{canChart&&<button type="button" aria-pressed={view==='chart'} onClick={()=>setView('chart')}><BarChart3 size={15}/>图表</button>}</div><button type="button" className="br-export" title="下载当前结果CSV，编号类字段请按文本导入" onClick={download}><Download size={15}/>导出当前结果 CSV</button></div>
     {!result.rows.length?<p className="br-empty">本次查询未返回记录。请核对下方查询范围与依据，调整条件后重新查询。</p>:view==='objects'?<>
       <div className={`br-objects${result.rows.length===1?' br-single-object':''}`}>{result.rows.slice(0,visibleObjects).map((row,index)=>{
@@ -201,7 +264,12 @@ export function BusinessResultCard({result,runId,eventId,question='',answerIncom
         return <article className="br-object" key={index}><h4>{preview.title}</h4><dl className="br-object-fields">{preview.fields.slice(0,3).map(column=>field(column,row))}</dl>{preview.fields.length>3&&<details className="br-field-details"><summary>查看全部 {result.columns.length} 个字段<ChevronDown size={14}/></summary><dl className="br-object-fields">{result.columns.map(column=>field(column,row))}</dl></details>}</article>;
       })}</div>
       {result.rows.length>visibleObjects&&<div className="br-more"><span>已显示 {visibleObjects} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleObjects(count=>count+6)}>再显示 {Math.min(6,result.rows.length-visibleObjects)} 行<ChevronDown size={14}/></button></div>}
-    </>:view==='table'?<><div className="br-table-scroll" tabIndex={0} aria-label="业务结果表格，可横向滚动"><table><thead><tr>{result.columns.map(c=><th key={c.key} scope="col">{c.label}{c.unit&&<small>（{c.unit}）</small>}</th>)}</tr></thead><tbody>{result.rows.slice(0,visibleTableRows).map((row,i)=><tr key={i}>{result.columns.map(c=><td key={c.key} className={typeof row[c.key]==='number'?'br-number':''}>{displayBusinessCell(row[c.key],c)}</td>)}</tr>)}</tbody></table></div>{result.rows.length>visibleTableRows&&<div className="br-more"><span>已显示 {visibleTableRows} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleTableRows(count=>count+20)}>再显示 {Math.min(20,result.rows.length-visibleTableRows)} 行<ChevronDown size={14}/></button></div>}</>:<div className="br-chart"><div className="br-chart-options"><label>分组<select aria-label="图表分组" value={label} onChange={e=>setLabel(e.target.value)}>{labels.map(c=><option value={c.key} key={c.key}>{c.label}</option>)}</select></label><label>指标<select aria-label="图表指标" value={metric} onChange={e=>setMetric(e.target.value)}>{numeric.map(c=><option value={c.key} key={c.key}>{c.label}{c.unit?`（${c.unit}）`:''}</option>)}</select></label></div><BusinessResultChart result={result} metric={metric} label={label}/></div>}
+    </>:view==='table'?<><div className="br-table-scroll" tabIndex={0} aria-label="业务结果表格，可横向滚动"><table><thead><tr>{result.columns.map(c=><th key={c.key} scope="col">{c.label}{c.unit&&<small>（{c.unit}）</small>}</th>)}</tr></thead><tbody>{result.rows.slice(0,visibleTableRows).map((row,i)=><tr key={i}>{result.columns.map(c=><td key={c.key} className={typeof row[c.key]==='number'?'br-number':''}>{displayBusinessCell(row[c.key],c)}</td>)}</tr>)}</tbody></table></div>{result.rows.length>visibleTableRows&&<div className="br-more"><span>已显示 {visibleTableRows} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleTableRows(count=>count+20)}>再显示 {Math.min(20,result.rows.length-visibleTableRows)} 行<ChevronDown size={14}/></button></div>}</>:<div className="br-chart"><div className="br-chart-options">{groupBy ? <span className="br-fixed-group">分组 · {groupBy.map(key => result.columns.find(column => column.key === key)?.label).join(' / ')}</span> : <label>分组<select aria-label="图表分组" value={label} onChange={e=>setLabel(e.target.value)}>{labels.map(c=><option value={c.key} key={c.key}>{c.label}</option>)}</select></label>}<label>指标<select aria-label="图表指标" value={metric} onChange={e=>setMetric(e.target.value)}>{metricOptions.map(c=><option value={c.key} key={c.key}>{c.label}{c.unit?`（${c.unit}）`:''}</option>)}</select></label>
+      <label>图形<select aria-label="图表类型" value={chartStyle} onChange={e => setChartStyle(e.target.value as ComparisonStyle)}>
+        <option value="bar">条形图</option><option value="column">柱状图</option>
+        {(canTrend || chartStyle === 'line') && <option value="line" disabled={!canTrend}>日期折线图</option>}
+      </select></label>
+    </div><BusinessResultChart result={result} metric={metric} label={grouping} style={chartStyle}/></div>}
     <details className="br-evidence" open={!result.rows.length || undefined}><summary><span><Database size={15}/>查询范围与依据{result.source_ids?.length?` · ${result.source_ids.length}`:''}</span><ChevronDown size={15}/></summary><div className="br-evidence-body"><dl className="br-evidence-scope">{scope.map(([key,value])=><div key={key}><dt>{scopeLabel[key]||key}</dt><dd>{scopeText(value)}</dd></div>)}<div><dt>数据时间</dt><dd title={result.data_time||undefined}>{displayBusinessTime(result.data_time)}</dd></div></dl><div className="br-source-actions">{result.source_ids?.length?result.source_ids.map((id,i)=><button type="button" key={id} onClick={()=>setSource(id)}><Database size={14}/>查看依据 {i+1}</button>):<span>本次结果未提供来源详情。</span>}</div><p>仅展示本次返回的数据。摘要、表格、图表和导出使用同一份结果。</p></div></details>
     <footer className="br-footer"><span>结果编号 {eventId} · 当前结果版本</span><span title={result.data_time||undefined}>数据时间：{displayBusinessTime(result.data_time)}</span></footer>
     {notice&&<p className="br-coverage" role="status">{notice}</p>}{source&&<SourceDialog id={source} onClose={()=>setSource(null)}/>}
@@ -211,6 +279,27 @@ export function BusinessResultCard({result,runId,eventId,question='',answerIncom
 function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[];runId:string;status:RunStatus;question?:string}) {
   const results=useMemo(()=>resultsFromEvents(events,runId,status),[events,runId,status]);
   const answerIncomplete=status==='failed'||events.some(event=>event.run_id===runId&&event.type==='run.completed'&&event.data.status==='failed');
-  return <>{results.map(({event,result})=><BusinessResultCard key={`${runId}-${event.id}`} result={result} runId={runId} eventId={event.id} question={question} answerIncomplete={answerIncomplete}/>)}</>;
+  if (!results.length) return null;
+  return <RunResultViews key={runId} runId={runId} results={results} question={question} answerIncomplete={answerIncomplete}/>;
+}
+
+function RunResultViews({runId, results, question, answerIncomplete}: {
+  runId: string; results: ReturnType<typeof resultsFromEvents>; question: string; answerIncomplete: boolean;
+}) {
+  const [selectedDashboard, setDashboard] = useState<boolean>();
+  const display = requestedDisplay(question);
+  const dashboard = selectedDashboard ?? display.dashboard;
+  const cards = results.map(({event, result}) => <BusinessResultCard key={event.id}
+    result={result} runId={runId} eventId={event.id} question={question} answerIncomplete={answerIncomplete}
+    dashboard={dashboard} requestedChart={display.chart} suppressChart={display.suppressChart} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
+  return <>
+    <div className="br-view-controls">
+      {dashboard && <h3>业务结果看板</h3>}
+      <button type="button" aria-pressed={dashboard} onClick={() => setDashboard(!dashboard)}>
+        {dashboard ? '返回结果列表' : '查看看板'}
+      </button>
+    </div>
+    {dashboard ? <section className="br-dashboard" aria-label="业务结果看板">{cards}</section> : cards}
+  </>;
 }
 export default memo(BusinessResults);

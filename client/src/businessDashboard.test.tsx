@@ -1,0 +1,115 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import BusinessResults, { BusinessResultChart, parseBusinessResult } from './BusinessResult';
+import { requestedDisplay, receiptGrouping } from './businessChartDisplay';
+import { unitContext } from './businessChartUnits';
+import type { StreamEvent } from './types';
+
+const card = {
+  schema_version: 'business-result/v1', title: '测试分组', synthetic: true,
+  columns: [{key: 'quarter', label: '季度'}, {key: 'region', label: '区域'}, {key: 'stock', label: '库存量', unit: '件'}],
+  rows: [{quarter: 1, region: '甲', stock: 0}, {quarter: 2, region: null, stock: 12}],
+  warnings: ['仅本页分组'], complete: false,
+};
+function event(id: number, data: Record<string, unknown> = {}): StreamEvent {
+  return {id, run_id: 'current', type: 'tool.completed', created_at: '2026-01-01', data: {
+    success: true, business_result: card,
+    matrix_receipt: {grouped: true, group_by: ['region', 'quarter']}, ...data,
+  }};
+}
+function render(events: StreamEvent[], question: string) {
+  return renderToStaticMarkup(<BusinessResults events={events} runId="current" status="succeeded" question={question}/>);
+}
+
+describe('requested result presentations', () => {
+  it.each(['请生成库存看板', '请用看板展示各组数量', '分别做成看板', '请给我一个报表看板', '请把本次结果整理成看板', 'Show a dashboard'])('opens an explicitly requested board: %s', question => {
+    expect(requestedDisplay(question).dashboard).toBe(true);
+  });
+  it.each(['库存有多少？', '不要看板，只要表格', '解释如何制作看板', '查询名称含“看板”的数据', '是否支持看板？', '先生成看板，改成表格', 'without a dashboard', '禁止生成看板', '不要改成看板', '哪些人生成看板', '如果可以生成看板', '查看系统中名为看板'])('keeps the list for %s', question => {
+    expect(requestedDisplay(question).dashboard).toBe(false);
+  });
+  it.each([['请用柱状图展示库存', 'column'], ['生成条形图', 'bar'], ['绘制折线图', 'line'], ['无需图表', undefined]])('reads a chart request in %s', (question, style) => {
+    expect(requestedDisplay(question!).chart).toBe(style);
+  });
+});
+
+it('uses the normal event boundary and retains separate receipt units, warnings and evidence', () => {
+  const events = [event(7), event(8, {business_result: {...card, title: '单值回执', columns: [{key: 'n', label: '已确认数'}], rows: [{n: 0}]}}),
+    event(9, {success: false, business_result: {...card, title: '失败回执'}}),
+    {...event(10, {business_result: {...card, title: '其他运行'}}), run_id: 'other'}];
+  const html = render(events, '请生成报表看板');
+  expect(html).toContain('aria-label="业务结果看板"');
+  expect(html).toContain('title="区域：甲 · 季度：1"');
+  expect(html).toContain('title="区域：未提供 · 季度：2"');
+  expect(html).toContain('库存量（件）');
+  expect(html).toContain('仅本页分组');
+  expect(html).toContain('单值回执');
+  expect(html.match(/class="business-result br-object-result"/g)).toHaveLength(2);
+  expect(html).not.toMatch(/失败回执|其他运行/);
+  expect(render(events, '查看数据')).not.toContain('aria-label="业务结果看板"');
+  expect(render(events, '请用柱状图展示库存')).toContain('class="br-columns"');
+  expect(render([], '生成看板')).toBe('');
+});
+
+it('keeps legacy or incomplete composite group receipts readable without picking a guessed dimension', () => {
+  for (const group_by of [undefined, ['region', 'wrong'], ['quarter', 'quarter'], [1], []]) {
+    const html = render([event(1, {matrix_receipt: {grouped: true, group_by}})], '生成看板');
+    expect(html).toContain('未提供完整分组列');
+    expect(html).toContain('<table>');
+    expect(html).not.toContain('class="br-bar-row"');
+  }
+  expect(receiptGrouping({grouped: false, group_by: []}, card.columns)).toBeUndefined();
+});
+
+it('does not compare mixed monetary units or give empty currency cells a default', () => {
+  const data = {...card, columns: [...card.columns.map(c => c.key === 'stock' ? {...c, unit: undefined} : c), {key:'currency_code', label:'币种'}]};
+  for (const currency of ['USD', null]) {
+    const mixed = {...data, rows: [{...card.rows[0], currency_code:'CNY'}, {...card.rows[1], currency_code:currency}]};
+    const html = render([event(1, {business_result: mixed})], '生成看板');
+    expect(html).toContain('请按原表核对');
+    expect(html).not.toContain('class="br-bar-row"');
+    expect(html).toContain('<table>');
+  }
+  const stable = parseBusinessResult({...card, columns: [
+    {key:'region', label:'区域'}, {key:'amount', label:'金额'}, {key:'currency_code', label:'币种'}
+  ], rows:[{region:'甲', amount:0, currency_code:'CNY'}, {region:'乙', amount:12, currency_code:'CNY'}]})!;
+  expect(unitContext(stable, stable.columns[1])).toEqual({comparable:true, labels:['币种：CNY']});
+});
+
+it('does not substitute a count when the requested declared metric has no usable value', () => {
+  const data = {...card, columns: [...card.columns, {key:'cost', label:'成本金额', type:'number', unit:'元'}],
+    rows: card.rows.map(row => ({...row, cost: null}))};
+  const html = render([event(1, {business_result: data})], '请生成成本金额看板');
+  expect(html).toContain('成本金额（元）');
+  expect(html).toContain('不足 2 条');
+  expect(html).not.toContain('class="br-bar-row"');
+});
+
+it('explains an ineligible date selection without claiming all points were drawn', () => {
+  const html = renderToStaticMarkup(<BusinessResultChart result={parseBusinessResult(card)!} metric="stock" label="region" style="line"/>);
+  expect(html).toContain('当前分组无法绘制日期折线图');
+  expect(html).not.toContain('全部显示');
+});
+
+it.each(['请生成库存看板，不要图表', '请给我一个不含图表的看板'])('honors a chart-free board: %s', question => {
+  const html = render([event(1)], question);
+  expect(html).toContain('aria-label="业务结果看板"');
+  expect(html).toContain('<table>');
+  expect(html).not.toContain('class="br-bar-row"');
+});
+
+it('preserves an explicitly requested all-null metric in an untyped native card', () => {
+  const data = {...card, columns: [...card.columns, {key:'cost', label:'cost'}],
+    rows: card.rows.map(row => ({...row, cost: null}))};
+  const html = render([event(1, {business_result:data})], '请生成cost看板');
+  expect(html).toContain('可用数值 0 条');
+  expect(html).not.toContain('class="br-bar-row"');
+});
+
+it('uses zero as a numeric group label without offering the dimension as a measure', () => {
+  const data = {...card, rows: card.rows.map((row, i) => ({...row, quarter:i}))};
+  const html = render([event(1, {business_result:data, matrix_receipt:{grouped:true, group_by:['quarter']}})], '生成看板');
+  expect(html).toContain('title="0"');
+  expect(html).toContain('title="1"');
+  expect(html).not.toContain('<option value="quarter"');
+});

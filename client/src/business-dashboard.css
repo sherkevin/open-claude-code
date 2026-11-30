@@ -1,0 +1,107 @@
+.br-view-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: .75rem;
+  margin: 1rem 0 .5rem;
+}
+.br-view-controls h3 {
+  margin: 0 auto 0 0;
+  font-size: 1.1rem;
+}
+.br-view-controls button {
+  font: inherit;
+  font-size: .875rem;
+  padding: .4rem .7rem;
+  border: 1px solid var(--line, #dce3eb);
+  border-radius: 5px;
+  background: var(--white, #fff);
+  color: var(--brand, #0064d9);
+  cursor: pointer;
+}
+.br-dashboard {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr));
+  align-items: start;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+.br-dashboard .business-result {
+  min-width: 0;
+  margin: 0;
+}
+.br-fixed-group {
+  align-self: center;
+  overflow-wrap: anywhere;
+  font-size: .8rem;
+}
+.br-columns-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.br-columns {
+  display: flex;
+  gap: .75rem;
+  list-style: none;
+  padding: .25rem;
+  margin: 0;
+}
+.br-columns li {
+  flex: 1 0 5.5rem;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: auto 7rem auto;
+  align-content: start;
+  text-align: center;
+  font-size: .8rem;
+}
+.br-columns strong {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.br-column-track {
+  height: 7rem;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  border-bottom: 1px solid var(--line, #c9d7e5);
+}
+.br-column-track span {
+  width: 45%;
+  max-width: 3rem;
+  background: var(--brand, #0070f2);
+}
+.br-column-label {
+  padding-top: .35rem;
+  overflow-wrap: anywhere;
+}
+.br-chart-options select {
+  max-width: min(200px, 100%);
+}
+.br-chart-options label {
+  min-width: 0;
+}
+.br-date-trend {
+  margin: 1rem 0;
+  font-size: .85rem;
+}
+.br-date-trend figcaption,
+.br-date-trend details {
+  margin: .6rem 0;
+}
+.br-date-trend svg {
+  display: block;
+  color: var(--brand, #0070f2);
+}
+.br-trend-dates {
+  display: flex;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.br-trend-limit,
+.br-trend-zero,
+.br-trend-dates {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted, #596a7c);
+}
