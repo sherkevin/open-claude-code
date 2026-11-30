@@ -45,11 +45,6 @@ UPSTREAM_REQUEST_ID = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 MAX_UPSTREAM_ERROR_DETAIL_BYTES = 16 * 1024
-# MCP protocol-level transport error codes for a closed session or an expired
-# request deadline. They are fixed codes, not remote prose, so they may be
-# classified without reading message text.
-MCP_CONNECTION_CLOSED = -32000
-MCP_REQUEST_TIMEOUT = -32001
 _ANYIO_STREAM_ERRORS = tuple(
     cls for cls in (
         getattr(anyio, "BrokenResourceError", None),
@@ -99,6 +94,15 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True)
 
 
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON key")
+        value[key] = item
+    return value
+
+
 def include_structured_text(body):
     """Expose structured-only MCP results without repeating an existing copy.
 
@@ -110,14 +114,6 @@ def include_structured_text(body):
     structured = body.get("structuredContent")
     if not isinstance(structured, dict):
         return body
-    def unique_object(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("duplicate JSON key")
-            value[key] = item
-        return value
-
     def invalid_constant(_):
         raise ValueError("non-finite JSON value")
 
@@ -255,7 +251,7 @@ def _bounded_error_object(value):
         except UnicodeError:
             return None
         try:
-            value = json.loads(value)
+            value = json.loads(value, object_pairs_hook=unique_object)
         except (ValueError, RecursionError):
             return None
     if not isinstance(value, dict):
@@ -287,23 +283,38 @@ def known_upstream_tool_error(result):
         for item in content:
             text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
             candidates.append(text)
+    agreed = None
     for candidate in candidates:
+        if isinstance(candidate, str) and not candidate.lstrip().startswith("{"):
+            continue
         payload = _bounded_error_object(candidate)
         if payload is None:
+            return None, None
+        if "code" not in payload and "request_id" not in payload:
             continue
         code = payload.get("code")
-        if isinstance(code, str) and code in KNOWN_UPSTREAM_TOOL_ERROR_CODES:
-            request_id = payload.get("request_id")
-            verified = isinstance(request_id, str) and UPSTREAM_REQUEST_ID.fullmatch(request_id)
-            return code, request_id if verified else None
-    return None, None
+        if not isinstance(code, str) or code not in KNOWN_UPSTREAM_TOOL_ERROR_CODES:
+            return None, None
+        request_id = payload.get("request_id")
+        verified = isinstance(request_id, str) and UPSTREAM_REQUEST_ID.fullmatch(request_id)
+        current = (code, request_id if verified else None)
+        if agreed is not None and current != agreed:
+            return None, None
+        agreed = current
+    return agreed or (None, None)
 
 
-def tool_result_failure(result, credential=None):
+def tool_result_failure(result, *credentials):
     """Translate an explicit remote tool failure into a bounded public error."""
     code, request_id = known_upstream_tool_error(result)
-    if request_id and isinstance(credential, str) and request_id.lower() in credential.lower():
-        request_id = None
+    for secret in credentials:
+        if not isinstance(secret, str) or not secret:
+            continue
+        secret = secret.casefold()
+        if code and (secret in code.casefold() or code.casefold() in secret):
+            code = request_id = None
+        if request_id and (secret in request_id.casefold() or request_id.casefold() in secret):
+            request_id = None
     detail = f"错误码 {code}" if code else "isError=true"
     if request_id:
         detail += f"，请求号 {request_id}"
@@ -323,18 +334,26 @@ def _is_mcp_error(exc):
     return isinstance(exc, McpError)
 
 
-def _mcp_error_code(exc):
-    if not _is_mcp_error(exc):
-        return None
-    code = getattr(getattr(exc, "error", None), "code", None)
-    return code if isinstance(code, int) and not isinstance(code, bool) else None
+def _local_timeout(exc):
+    # The Python SDK wraps its local deadline in McpError(408) inside an
+    # except TimeoutError block. A remote JSON-RPC code alone has no such cause.
+    timeout_types = (TimeoutError, httpx.TimeoutException)
+    if isinstance(exc, timeout_types):
+        return True
+    if not _is_mcp_error(exc) or exc.error.code != httpx.codes.REQUEST_TIMEOUT:
+        return False
+    cause = exc.__cause__
+    if cause is None and not exc.__suppress_context__:
+        cause = exc.__context__
+    return isinstance(cause, timeout_types)
+
 
 
 def _http_status(exc):
     # Only a real HTTP response object is evidence of an HTTP status.
     # McpError.error.message can be entirely controlled by a remote JSON-RPC
     # peer, so never infer authentication or transport status from that text.
-    if isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx.HTTPStatusError) and exc.request.method == "POST":
         status = exc.response.status_code
         if type(status) is int and 100 <= status <= 599:
             return status
@@ -365,19 +384,11 @@ def classify_mcp_failure(exc):
             502, "HARNESS_MCP_HTTP_ERROR",
             f"上游 MCP 服务返回 HTTP {status}，未取得业务结果；本次未自动重试。",
         )
-    mcp_code = _mcp_error_code(exc)
-    timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException))
-    if timed_out or mcp_code == MCP_REQUEST_TIMEOUT:
+    if _local_timeout(exc):
         return AppError(
             504, "HARNESS_MCP_TIMEOUT",
             "业务工具调用超时，未取得可核验结果；上游可能仍在执行，本平台未自动重试，"
             "请核对业务状态后再决定是否重发。",
-        )
-    if mcp_code == MCP_CONNECTION_CLOSED:
-        return AppError(
-            502, "HARNESS_MCP_NETWORK_UNAVAILABLE",
-            "上游 MCP 会话已关闭或连接中断，未取得业务结果；本次未自动重试。"
-            "请检查连接器、内网中继和网络状态。",
         )
     if _is_mcp_error(exc) or isinstance(exc, (
             httpx.ProtocolError, httpx.DecodingError, json.JSONDecodeError, ValidationError,
@@ -471,8 +482,9 @@ class BoundedStream(httpx.AsyncByteStream):
 async def bound_response(response, evidence=None):
     # The official MCP transport can follow same-origin redirects itself even
     # when httpx.follow_redirects is false. Reject before it can replay a POST.
-    # DELETE is cleanup; do not let its status override request evidence.
-    receipt = evidence if response.request.method != "DELETE" else None
+    # Only the RPC POST carries the request. Background GET and cleanup
+    # DELETE still obey the same transport guards but cannot set its evidence.
+    receipt = evidence if response.request.method == "POST" else None
     if response.is_redirect:
         error = httpx.HTTPStatusError("MCP redirects are not supported", request=response.request, response=response)
         if receipt is not None:
@@ -488,7 +500,7 @@ async def bound_response(response, evidence=None):
     # The SDK's optional GET stream can legitimately return 405; only a
     # rejected POST is an HTTP failure receipt for a request step. Do not
     # change the SDK's handling, follow redirects, or replay an operation.
-    if receipt is not None and response.request.method == "POST" and response.is_error:
+    if receipt is not None and response.is_error:
         receipt.record(classify_mcp_failure(httpx.HTTPStatusError(
             "MCP request HTTP failure", request=response.request, response=response)))
     response.stream = BoundedStream(response.stream, receipt)
@@ -602,7 +614,7 @@ class MCPBusinessTool:
                                 transport_evidence.record(classify_mcp_failure(exc))
                                 raise
             if result.isError:
-                raise tool_result_failure(result, credential)
+                raise tool_result_failure(result, self.credential, credential)
             try:
                 body = result.model_dump(mode="json", exclude_none=True)
                 if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:

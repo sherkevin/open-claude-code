@@ -21,7 +21,10 @@ import pytest
 from app.config import Settings
 from app.db import dump
 from app.harness_runtime import HarnessRuntime
-from app.mcp_tools import classify_mcp_failure, known_upstream_tool_error
+from app.mcp_tools import (
+    MCPTransportEvidence, bound_response, classify_mcp_failure, known_upstream_tool_error,
+    tool_result_failure,
+)
 from app.runtime import SessionActor
 from app.security import AppError
 from app.service import Service
@@ -148,6 +151,10 @@ def mcp_server():
                               "structuredContent": payload, "isError": True}
                 if state.response_fault in {"http401", "http403"}:
                     self.reply(int(state.response_fault[4:]))
+                    return
+                if isinstance(state.response_fault, int):
+                    self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": {
+                        "code": state.response_fault, "message": "Synthetic upstream error"}})
                     return
                 if state.response_fault == "rpc-forged-auth":
                     self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": {
@@ -726,11 +733,76 @@ def test_remote_rpc_http_prefix_is_not_http_evidence():
     protocol = classify_mcp_failure(McpError(ErrorData(code=-32601, message="Method not found")))
     assert protocol.code == "HARNESS_MCP_PROTOCOL_ERROR"
     assert "Method not found" not in protocol.message
-    timeout = classify_mcp_failure(McpError(ErrorData(code=-32001, message="Request timed out")))
-    assert timeout.code == "HARNESS_MCP_TIMEOUT"
-    closed = classify_mcp_failure(McpError(ErrorData(code=-32000, message="Connection closed")))
-    assert closed.code == "HARNESS_MCP_NETWORK_UNAVAILABLE"
-    assert "Connection closed" not in closed.message
+    try:
+        raise TimeoutError("synthetic earlier timeout")
+    except TimeoutError:
+        try:
+            raise McpError(ErrorData(code=-32000, message="Remote status"))
+        except McpError as other_rpc_error:
+            assert classify_mcp_failure(other_rpc_error).code == "HARNESS_MCP_PROTOCOL_ERROR"
+    for code in (-32000, -32001, 408):
+        remote = classify_mcp_failure(McpError(ErrorData(code=code, message="Remote status")))
+        assert remote.code == "HARNESS_MCP_PROTOCOL_ERROR"
+        assert "Remote status" not in remote.message
+
+
+def test_sdk_local_timeout_preserves_its_exception_context():
+    from mcp import ClientSession
+    from mcp.shared.exceptions import McpError
+    import anyio
+    from datetime import timedelta
+
+    async def scenario():
+        inbound, reader = anyio.create_memory_object_stream(1)
+        writer, outbound = anyio.create_memory_object_stream(1)
+        async with inbound, reader, writer, outbound:
+            session = ClientSession(reader, writer, read_timeout_seconds=timedelta(milliseconds=5))
+            with pytest.raises(McpError) as received:
+                await session.initialize()
+        assert received.value.error.code == 408
+        assert isinstance(received.value.__context__, TimeoutError)
+        assert classify_mcp_failure(received.value).code == "HARNESS_MCP_TIMEOUT"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_background_failure_cannot_replace_rpc_post_evidence(method):
+    async def scenario():
+        from app.mcp_tools import MAX_RESPONSE_BYTES
+        evidence = MCPTransportEvidence()
+        request = httpx.Request(method, "http://localhost/mcp")
+        for status, headers in [(307, {"Location": "/elsewhere"}), (200, {"Content-Encoding": "gzip"})]:
+            response = httpx.Response(status, request=request, headers=headers)
+            with pytest.raises((httpx.HTTPStatusError, httpx.DecodingError)):
+                await bound_response(response, evidence)
+        response = httpx.Response(200, request=request,
+                                  stream=httpx.ByteStream(b"x" * (MAX_RESPONSE_BYTES + 1)))
+        await bound_response(response, evidence)
+        with pytest.raises(httpx.DecodingError):
+            await response.aread()
+        await response.aclose()
+        assert evidence.failure is None
+        post = httpx.Request("POST", "http://localhost/mcp")
+        await bound_response(httpx.Response(403, request=post), evidence)
+        assert evidence.failure.code == "HARNESS_MCP_AUTH_REJECTED"
+
+    asyncio.run(scenario())
+
+
+def test_only_consistent_unique_error_fields_can_project_a_request_id():
+    payload = {"code": "QUERY_EXECUTION_FAILED", "request_id": KNOWN_REQUEST_ID}
+    other_id = "00000000-0000-4000-8000-000000000002"
+    duplicate = '{"code":"OTHER","code":"QUERY_EXECUTION_FAILED","request_id":"' + KNOWN_REQUEST_ID + '"}'
+    duplicate_id = '{"code":"QUERY_EXECUTION_FAILED","request_id":"' + other_id + '","request_id":"' + KNOWN_REQUEST_ID + '"}'
+    for text in (duplicate, duplicate_id, dump({**payload, "request_id": other_id}),
+                 dump({**payload, "code": "ANOTHER_CODE"})):
+        response = SimpleNamespace(structuredContent=payload, content=[{"type": "text", "text": text}])
+        assert known_upstream_tool_error(response) == (None, None)
+    response = SimpleNamespace(structuredContent=payload, content=[{"type": "text", "text": dump(payload)}])
+    assert known_upstream_tool_error(response) == ("QUERY_EXECUTION_FAILED", KNOWN_REQUEST_ID)
+    assert KNOWN_REQUEST_ID not in tool_result_failure(response, "other", KNOWN_REQUEST_ID[12:]).message
+    assert KNOWN_REQUEST_ID not in tool_result_failure(response, "Bearer " + KNOWN_REQUEST_ID, "other").message
 
 
 @pytest.mark.parametrize("fault,expected", [
@@ -740,6 +812,9 @@ def test_remote_rpc_http_prefix_is_not_http_evidence():
     ("http401", {"HARNESS_MCP_AUTH_REJECTED"}),
     ("http403", {"HARNESS_MCP_AUTH_REJECTED"}),
     ("rpc-forged-auth", {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (-32000, {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (-32001, {"HARNESS_MCP_PROTOCOL_ERROR"}),
+    (408, {"HARNESS_MCP_PROTOCOL_ERROR"}),
     # The pinned SDK may surface an unparseable frame as a protocol error, a
     # read deadline, or an unclassified exception. It must never succeed.
     ("malformed", {"HARNESS_MCP_PROTOCOL_ERROR", "HARNESS_MCP_TIMEOUT", "HARNESS_MCP_TOOL_FAILED"}),
