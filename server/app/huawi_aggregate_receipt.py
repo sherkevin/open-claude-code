@@ -6,6 +6,9 @@ Only a real ``structuredContent`` result with the observed name/label/type
 columns and positional data matrix qualifies; model or tool text is never
 parsed into counts. The positional matrix is observed in the customer test
 trace; other representations remain synthetic compatibility hypotheses.
+Filtered, grouped and ordered counts have no call-bound proof that the
+provider executed the approved request. :func:`count_receipt_absence` reports
+that limitation with fixed reason codes; it never creates a card.
 This does not establish source completeness, business meaning or access scope.
 """
 import re
@@ -28,15 +31,18 @@ def _int(value, low, high):
     return type(value) is int and low <= value <= high and scalar(value)
 
 
-def project_count_receipt(query, result):
-    """Return an exact count projection or None; never infer missing values."""
+def _request(query):
+    """Normalize one exact count request or return None; never guess fields."""
     if not isinstance(query, dict) or set(query) - _REQUEST_KEYS:
         return None
     dataset = query.get("dataset")
     if not _name(dataset):
         return None
-    if any(query.get(key, []) != [] for key in ("filters", "group_by", "order_by")):
-        return None  # filtered/grouped counts require a separate verified contract
+    filters = query.get("filters", [])
+    group_by = query.get("group_by", [])
+    order_by = query.get("order_by", [])
+    if not all(isinstance(value, list) for value in (filters, group_by, order_by)):
+        return None
     if not _int(query.get("page", 1), 1, 1):
         return None
     if "rows" in query and not _int(query["rows"], 1, 1000):
@@ -58,6 +64,20 @@ def project_count_receipt(query, result):
         if alias in wanted or alias in {"__proto__", "constructor", "prototype"}:
             return None
         wanted[alias] = {"field": field, "aggregate": aggregate}
+    return {"dataset": dataset, "wanted": wanted, "filters": filters,
+            "group_by": group_by, "order_by": order_by}
+
+
+def project_count_receipt(query, result):
+    """Return an exact count projection or None; never infer missing values."""
+    request = _request(query)
+    if request is None:
+        return None
+    # Filtered/grouped/ordered counts have no call-bound execution evidence in
+    # the result envelope; the request alone must never be treated as proof.
+    if request["filters"] or request["group_by"] or request["order_by"]:
+        return None
+    dataset, wanted = request["dataset"], request["wanted"]
     if not isinstance(result, dict):
         return None
     if any(result.get(key, False) is not False for key in ("isError", "is_error")):
@@ -172,3 +192,50 @@ def count_receipt_metadata(query, result, source_ids=()):
     if card is None:
         return None
     return {"count_receipt": receipt, "business_result": card}
+
+
+def count_receipt_absence(query, result):
+    """Explain why a count-shaped query produced no exact receipt.
+
+    ``project_count_receipt`` remains the only projection authority. This
+    helper never returns a receipt or a result card, and it does not treat the
+    approved request arguments as evidence that the provider executed them.
+
+    It returns ``None`` when a receipt exists, a canonical business table is
+    present, the request is not a well-formed count query, or the result does
+    not carry a structured payload for the same dataset. Otherwise it returns
+    fixed reason codes and booleans only: dataset names, select aliases,
+    filter fields/values, row values and tool text are never copied. A
+    ``filtered_count_requires_call_bound_execution_evidence`` reason means the
+    host found no call-bound execution evidence for the exact filters.
+    """
+    if project_business_result(result) is not None:
+        return None
+    if project_count_receipt(query, result) is not None:
+        return None
+    request = _request(query)
+    if request is None or not isinstance(result, dict):
+        return None
+    if any(result.get(key, False) is not False for key in ("isError", "is_error")):
+        return None
+    payload = result.get("structuredContent")
+    if not isinstance(payload, dict) or payload.get("dataset") != request["dataset"]:
+        return None
+    if request["filters"]:
+        reason = "filtered_count_requires_call_bound_execution_evidence"
+    elif request["group_by"]:
+        reason = "grouped_count_requires_grouped_result_contract"
+    elif request["order_by"]:
+        reason = "ordered_count_not_bound_by_count_receipt"
+    else:
+        reason = "count_result_evidence_incomplete"
+    return {
+        "schema_version": "huawi-count-receipt-absence/v1",
+        "status": "unavailable",
+        "reason": reason,
+        "filters_present": bool(request["filters"]),
+        "group_by_present": bool(request["group_by"]),
+        "order_by_present": bool(request["order_by"]),
+        "executed_filter_evidence": False if request["filters"] else None,
+        "business_result_emitted": False,
+    }

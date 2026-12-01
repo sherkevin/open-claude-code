@@ -1,9 +1,11 @@
 """Synthetic contract tests only; do not use real customer result data."""
 import copy
+import json
 import unittest
 
 from app.huawi_aggregate_receipt import (
-    count_receipt_metadata, count_result_card, project_count_receipt)
+    count_receipt_absence, count_receipt_metadata, count_result_card,
+    project_count_receipt)
 from app.business_results import count_presentation_receipt, project_business_result
 
 
@@ -97,6 +99,11 @@ class CountReceiptTests(unittest.TestCase):
             ("dataset", "invalid table"),
             ("group_by", ["item"]),
             ("filters", [{"field": "item"}]),
+            ("filters", None),
+            ("filters", {}),
+            ("filters", ()),
+            ("group_by", None),
+            ("order_by", "item"),
             ("order_by", ["item"]),
             ("page", 2),
             ("page", True),
@@ -215,5 +222,143 @@ class CountReceiptTests(unittest.TestCase):
                 self.assertIsNone(count_result_card({**receipt, **change}))
 
 
+class CountReceiptAbsenceTests(unittest.TestCase):
+    def filtered(self):
+        q, r = example()
+        q["filters"] = [{"field": "synthetic_status", "op": "eq",
+                         "value": "SYNTH-STATUS-VALUE"}]
+        return q, r
+
+    def test_filtered_count_is_explicitly_unavailable_without_a_card(self):
+        q, r = self.filtered()
+        self.assertIsNone(project_count_receipt(q, r))
+        self.assertIsNone(count_receipt_metadata(q, r))
+        absence = count_receipt_absence(q, r)
+        self.assertEqual(absence["schema_version"], "huawi-count-receipt-absence/v1")
+        self.assertEqual(absence["status"], "unavailable")
+        self.assertEqual(
+            absence["reason"],
+            "filtered_count_requires_call_bound_execution_evidence")
+        self.assertIs(absence["filters_present"], True)
+        self.assertIs(absence["executed_filter_evidence"], False)
+        self.assertIs(absence["business_result_emitted"], False)
+        self.assertNotIn("business_result", absence)
+        self.assertNotIn("counts", absence)
+
+    def test_absence_does_not_copy_request_or_result_values(self):
+        q, r = self.filtered()
+        q["dataset"] = "synthetic_dataset_name"
+        q["select"] = [{"field": "*", "aggregate": "count", "alias": "sample_count"}]
+        r = {"structuredContent": {
+            "dataset": q["dataset"],
+            "columns": [{"name": "sample_count", "label": "Synthetic label", "type": "int"}],
+            "data": [[15]], "rows": 20, "page": 1, "has_more": False,
+        }}
+        self.assertIsNone(project_count_receipt(q, r))
+        rendered = json.dumps(count_receipt_absence(q, r), ensure_ascii=False)
+        for value in ("synthetic_dataset_name", "sample_count", "Synthetic label",
+                      "synthetic_status", "SYNTH-STATUS-VALUE", "15"):
+            self.assertNotIn(value, rendered)
+
+    def test_absence_is_none_when_a_receipt_or_canonical_card_exists(self):
+        q, r = example()
+        self.assertIsNotNone(project_count_receipt(q, r))
+        self.assertIsNone(count_receipt_absence(q, r))
+        canonical = {"structuredContent": {
+            "table": {"columns": [{"key": "cnt", "label": "Count"}],
+                      "rows": [{"cnt": 17}]},
+        }}
+        self.assertIsNone(count_receipt_absence(q, canonical))
+
+    def test_absence_distinguishes_grouping_and_ordering(self):
+        q, r = self.filtered()
+        q.pop("filters")
+        q["group_by"] = ["item"]
+        self.assertEqual(count_receipt_absence(q, r)["reason"],
+                         "grouped_count_requires_grouped_result_contract")
+        q.pop("group_by")
+        q["order_by"] = [{"field": "cnt", "direction": "asc"}]
+        self.assertEqual(count_receipt_absence(q, r)["reason"],
+                         "ordered_count_not_bound_by_count_receipt")
+
+    def test_absence_returns_none_for_unbound_or_malformed_inputs(self):
+        q, r = example()
+        plain = copy.deepcopy(q)
+        plain["select"] = [{"field": "item"}]
+        self.assertIsNone(count_receipt_absence(plain, r))
+        unknown = copy.deepcopy(q)
+        unknown["secret"] = "synthetic-only"
+        self.assertIsNone(count_receipt_absence(unknown, r))
+        self.assertIsNone(count_receipt_absence(q, {"content": []}))
+        self.assertIsNone(count_receipt_absence(q, {**r, "isError": True}))
+        wrong = copy.deepcopy(r)
+        wrong["structuredContent"]["dataset"] = "other"
+        self.assertIsNone(count_receipt_absence(q, wrong))
+        malformed_filters = copy.deepcopy(q)
+        malformed_filters["filters"] = "synthetic-only"
+        self.assertIsNone(count_receipt_absence(malformed_filters, r))
+
+    def test_unfiltered_non_projected_result_has_generic_incomplete_reason(self):
+        q, r = example()
+        r["structuredContent"]["data"] = []
+        self.assertIsNone(project_count_receipt(q, r))
+        self.assertEqual(count_receipt_absence(q, r)["reason"],
+                         "count_result_evidence_incomplete")
+
+    def test_observed_filtered_count_chain_emits_no_card(self):
+        # Reproduces the observed event chain with synthetic values: the
+        # canonical table, exact count and matrix paths all decline, so the
+        # completion event has no business_result/count_receipt/matrix_receipt.
+        from app.huawi_matrix_projection import matrix_receipt_metadata
+        q, r = self.filtered()
+        self.assertIsNone(project_business_result(r))
+        self.assertIsNone(count_receipt_metadata(q, r))
+        self.assertIsNone(matrix_receipt_metadata(q, r))
+        self.assertEqual(
+            count_receipt_absence(q, r)["reason"],
+            "filtered_count_requires_call_bound_execution_evidence")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def filtered_payload():
+    q = {
+        "dataset": "synthetic_table",
+        "select": [{"field": "*", "aggregate": "count", "alias": "cnt"}],
+        "filters": [{"field": "synthetic_status", "op": "eq",
+                     "value": "SYNTH-STATUS-VALUE"}],
+    }
+    r = {"structuredContent": {
+        "dataset": "synthetic_table", "columns": [{"name": "cnt", "type": "int"}],
+        "data": [[15]], "rows": 20, "page": 1, "has_more": False,
+    }}
+    return q, r
+
+
+class RuntimeAbsenceTests(unittest.TestCase):
+    def test_filtered_count_completion_has_absence_and_no_card(self):
+        from app.runtime import result_fact_metadata
+        q, r = filtered_payload()
+        data = result_fact_metadata(True, r, [], q)
+        self.assertNotIn("business_result", data)
+        self.assertNotIn("count_receipt", data)
+        self.assertNotIn("matrix_receipt", data)
+        self.assertEqual(
+            data["count_receipt_absence"]["reason"],
+            "filtered_count_requires_call_bound_execution_evidence")
+
+    def test_completed_card_never_carries_the_absence_field(self):
+        from app.runtime import result_fact_metadata
+        q, r = example()
+        data = result_fact_metadata(True, r, [], q)
+        self.assertIn("count_receipt", data)
+        self.assertNotIn("count_receipt_absence", data)
+
+    def test_absence_does_not_leak_request_or_result_values(self):
+        from app.runtime import result_fact_metadata
+        q, r = filtered_payload()
+        rendered = json.dumps(result_fact_metadata(True, r, [], q), ensure_ascii=False)
+        for value in ("synthetic_table", "synthetic_status", "SYNTH-STATUS-VALUE", "15"):
+            self.assertNotIn(value, rendered)

@@ -157,7 +157,15 @@ def result_fact_metadata(success, result, sources, arguments=None):
             if matrix is not None:
                 business_result = matrix["business_result"]
                 matrix_receipt = matrix["matrix_receipt"]
+    absence = None
+    if business_result is None and isinstance(arguments, dict):
+        # Explain a missing card only after both card paths declined; the
+        # matrix projection can set business_result, and an event that already
+        # shows a card must never carry an absence reason.
+        from .huawi_aggregate_receipt import count_receipt_absence
+        absence = count_receipt_absence(arguments, result)
     return {"source_ids": metadata["source_ids"], "result_facts": facts,
+            **({"count_receipt_absence": absence} if absence is not None else {}),
             **({"business_result": business_result} if business_result is not None else {}),
             **({"count_receipt": count_receipt} if count_receipt is not None else {}),
             **({"matrix_receipt": matrix_receipt} if matrix_receipt is not None else {})}

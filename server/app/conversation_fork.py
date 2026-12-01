@@ -44,6 +44,22 @@ def fork_boundary(service, conversation_id, body, user):
         return child_id, None, boundary["seq"]
 
 
+def _boundary_run_id(service, conversation_id, user_id, message_id, native_epoch):
+    """Return the exact completed native run the fork boundary stands on.
+
+    The same predicate and ordering as fork_boundary: both must name one run,
+    otherwise the child cannot prove which parent results it inherited.
+    """
+    row = service.db.one("""
+        SELECT r.id FROM runs r JOIN events e ON e.run_id=r.id
+        WHERE r.conversation_id=? AND r.user_id=? AND r.assistant_message_id=? AND r.status='succeeded'
+            AND r.kind='chat' AND e.type='harness.event' AND json_extract(e.data,'$.type')='turn/end'
+            AND json_extract(r.execution_meta,'$.native_epoch')=?
+        ORDER BY e.id DESC LIMIT 1
+    """, (conversation_id, user_id, message_id, native_epoch))
+    return row["id"] if row else None
+
+
 def fork_home(service, child_id):
     return service.settings.data_dir / "harness" / child_id
 
@@ -100,6 +116,9 @@ def save_fork(service, parent_id, child_id, body, user):
                 row = service.require("files", item["id"], user)
                 if row["conversation_id"] is not None or _binding(row) != item["binding"]:
                     raise AppError(409, "FORK_ATTACHMENT_CHANGED", "历史附件已变更或仅限源会话使用")
+            boundary_run_id = _boundary_run_id(service, parent_id, user["id"], body.message_id, parent["native_epoch"])
+            if boundary_run_id is None:
+                raise AppError(404, "FORK_BOUNDARY_NOT_FOUND", "该消息没有可分支的已完成原生轮次")
             settings = {"assistant_id": parent["assistant_id"], "title": parent["title"][:194] + " · 分支",
                         "category": parent["category"], "tags": json.loads(parent["tags"]),
                         "model_id": parent["model_id"], "reasoning_level": parent["reasoning_level"]}
@@ -126,7 +145,10 @@ def save_fork(service, parent_id, child_id, body, user):
                 service.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,created_at,skills,citations) VALUES(?,?,?,?,?,?,?,?)",
                                    (copied_id, child_id, row["role"], row["text"], dump(files), row["created_at"], row.get("skills") or "[]", dump(citations)))
                 if row["id"] == body.message_id:
-                    service.db.execute("INSERT INTO conversation_forks VALUES(?,?)", (child_id, copied_id))
+                    service.db.execute(
+                        "INSERT INTO conversation_forks(conversation_id,inherited_through_id,"
+                        "parent_conversation_id,boundary_run_id) VALUES(?,?,?,?)",
+                        (child_id, copied_id, parent_id, boundary_run_id))
             # Initialize the child's empty snapshot before binding its seeded
             # session. Legacy snapshot initialization resets existing bindings.
             service.memory.initialize(user["id"], child_id)

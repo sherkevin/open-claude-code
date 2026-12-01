@@ -113,41 +113,114 @@ def test_removing_only_query_from_the_assistant_revokes_the_bound_source(history
     assert_new_conversation_required(history)
 
 
-@pytest.mark.parametrize("case", [
-    "failed", "ordinary-card", "text", "different-event", "missing-card", "no-source",
-    "only-event-id", "only-card-id", "unregistered", "different-run",
-    "different-connection", "different-registered-tool", "different-event-tool",
-])
-def test_unproven_history_does_not_block_a_new_request(history, case):
+@pytest.mark.parametrize("case", ["failed", "text", "different-event"])
+def test_non_business_history_does_not_block_a_new_request(history, case):
     rid = completed_run(history)
-    source_rid = completed_run(history) if case == "different-run" else rid
-    source = registered(history, source_rid,
-                        history.second if case == "different-connection" else history.first,
-                        "describe" if case == "different-registered-tool" else "query")
+    source = registered(history, rid, history.first)
     data = host_event(history.first, [source])
     event_type = "tool.completed"
     if case == "failed":
         data["success"] = False
-    elif case == "ordinary-card":
-        del data["count_receipt"]
     elif case == "text":
         data = {"text": "synthetic count_receipt " + source["id"]}
         event_type = "message.updated"
     elif case == "different-event":
         event_type = "tool.started"
-    elif case == "missing-card":
-        del data["business_result"]
-    elif case == "no-source":
-        data = host_event(history.first, [])
-    elif case == "only-event-id":
+    history.service.db.event(rid, event_type, data)
+    revoke(history, history.first)
+    revoke(history, history.second)
+    assert check(history) is None
+
+
+@pytest.mark.parametrize("case", [
+    "source-less", "legacy-without-source-fields", "only-event-source",
+    "only-card-source", "unregistered", "foreign-run", "foreign-connection",
+    "foreign-registered-tool", "foreign-tool", "card-only", "receipt-only",
+])
+def test_legacy_business_result_without_complete_source_provenance_blocks(history, case):
+    rid = completed_run(history)
+    source = registered(
+        history, rid, history.second if case == "foreign-connection" else history.first,
+        "describe" if case == "foreign-registered-tool" else "query")
+    data = host_event(history.first, [source])
+    if case == "source-less":
+        data["source_ids"] = data["business_result"]["source_ids"] = []
+    elif case == "legacy-without-source-fields":
+        del data["source_ids"]
+        del data["business_result"]["source_ids"]
+    elif case == "only-event-source":
         data["business_result"]["source_ids"] = []
-    elif case == "only-card-id":
+    elif case == "only-card-source":
         data["source_ids"] = []
     elif case == "unregistered":
         data["source_ids"] = data["business_result"]["source_ids"] = [uid()]
-    elif case == "different-event-tool":
+    elif case == "foreign-run":
+        other = completed_run(history)
+        data["source_ids"] = data["business_result"]["source_ids"] = [
+            registered(history, other, history.first)["id"]]
+    elif case == "foreign-tool":
         data["tool_name"] = f"mcp__c{history.first}__describe"
-    history.service.db.event(rid, event_type, data)
+    elif case == "card-only":
+        del data["count_receipt"]
+    elif case == "receipt-only":
+        del data["business_result"]
+    history.service.db.event(rid, "tool.completed", data)
+    revoke(history, history.first)
+    revoke(history, history.second)
+    assert_new_conversation_required(history)
+
+
+def test_legacy_business_result_card_rechecks_its_known_source(history):
+    rid = completed_run(history)
+    source = registered(history, rid, history.first)
+    data = host_event(history.first, [source])
+    del data["count_receipt"]  # A structured card without an aggregate receipt.
+    history.service.db.event(rid, "tool.completed", data)
+    assert check(history) is None
+    revoke(history, history.first)
+    assert_new_conversation_required(history)
+
+
+def test_legacy_receipt_without_card_rechecks_its_known_source(history):
+    rid = completed_run(history)
+    source = registered(history, rid, history.first)
+    data = host_event(history.first, [source])
+    del data["business_result"]
+    history.service.db.event(rid, "tool.completed", data)
+    assert check(history) is None
+    revoke(history, history.first)
+    assert_new_conversation_required(history)
+
+
+def test_source_less_legacy_result_rechecks_the_recorded_connection(history):
+    rid = completed_run(history)
+    data = host_event(history.first, [])
+    history.service.db.event(rid, "tool.completed", data)
+    assert check(history) is None
+    revoke(history, history.second)
+    assert check(history) is None
+    revoke(history, history.first)
+    assert_new_conversation_required(history)
+
+
+def test_source_less_legacy_result_rechecks_the_assistant_query_grant(history):
+    rid = completed_run(history)
+    history.service.db.event(rid, "tool.completed", host_event(history.first, []))
+    changed = [dict(history.bindings[0], allowed_tools=["describe"]), history.bindings[1]]
+    history.service.save_assistant({"connections": changed}, history.assistant, user=history.owner)
+    assert_new_conversation_required(history)
+
+
+def test_ordinary_text_and_non_business_tool_history_is_not_blocked(history):
+    rid = completed_run(history)
+    history.service.db.event(rid, "message.updated", {
+        "text": "Synthetic note with a business-looking number 17.",
+        "count_receipt": {"counts": [{"alias": "cnt", "value": 17}]},
+    })
+    history.service.db.event(rid, "tool.completed", {
+        "tool_name": f"mcp__c{history.first}__describe", "tool_call_id": uid(),
+        "success": True, "source_ids": [], "result_facts": {},
+    })
     revoke(history, history.first)
     revoke(history, history.second)
     assert check(history) is None
@@ -223,8 +296,11 @@ def fork_message(history, cid, *, citations=(), role="assistant", run_id=None):
     return message_id
 
 
-def seed_fork(history, child, boundary):
-    history.service.db.execute("INSERT INTO conversation_forks VALUES(?,?)", (child, boundary))
+def seed_fork(history, child, boundary, *, parent=None, boundary_run=None):
+    history.service.db.execute(
+        "INSERT INTO conversation_forks(conversation_id,inherited_through_id,"
+        "parent_conversation_id,boundary_run_id) VALUES(?,?,?,?)",
+        (child, boundary, parent, boundary_run))
     history.service.db.execute(
         "UPDATE conversations SET runtime_type='harness',harness_session_id=? WHERE id=?",
         (f"workspace-{child}", child),
@@ -247,6 +323,44 @@ def test_seeded_fork_rechecks_the_copied_parent_receipt_until_session_replacemen
         "UPDATE conversations SET native_epoch=native_epoch+1,harness_session_id=? WHERE id=?",
         (uid(), child),
     )
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
+
+
+def test_seeded_fork_without_citation_cannot_recheck_a_source_less_parent_result(history):
+    rid = completed_run(history)
+    history.service.db.event(rid, "tool.completed", host_event(history.first, []))
+    child = conversation_for(history.service, history.owner["id"], history.assistant)
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=rid)
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
+    revoke(history, history.first)
+    with pytest.raises(AppError) as error:
+        require_readable_receipt_history(history.service, child, history.owner["id"])
+    assert (error.value.status, error.value.code) == (
+        409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")
+
+
+def test_linked_fork_after_reset_drops_the_parent_chain(history):
+    rid = completed_run(history)
+    history.service.db.event(rid, "tool.completed", host_event(history.first, []))
+    child = conversation_for(history.service, history.owner["id"], history.assistant)
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=rid)
+    revoke(history, history.first)
+    history.service.db.execute(
+        "UPDATE conversations SET native_epoch=native_epoch+1,harness_session_id=? WHERE id=?",
+        (uid(), child))
+    # A reset replaces the seeded session, so the inherited parent history is
+    # gone; refusing here would be a false denial, not a safety win.
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
+
+
+def test_linked_fork_inherits_parent_runs_up_to_the_boundary_only(history):
+    boundary_rid = completed_run(history)
+    history.service.db.event(boundary_rid, "tool.completed", host_event(history.first, []))
+    child = conversation_for(history.service, history.owner["id"], history.assistant)
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=boundary_rid)
+    later = completed_run(history)
+    history.service.db.event(later, "tool.completed", host_event(history.second, []))
+    revoke(history, history.second)
     assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
 
 
@@ -281,4 +395,26 @@ def test_fork_requires_a_copied_assistant_citation_to_the_proven_parent_source(h
         seed_fork(history, child, message)
     revoke(history, history.first)
     revoke(history, history.second)
-    assert require_readable_receipt_history(history.service, child, child_owner["id"]) is None
+    if case == "other-source-in-parent-event":
+        # The copied citation selects the parent run, whose structured result
+        # was actually bound to the other, now unreadable source.
+        with pytest.raises(AppError) as error:
+            require_readable_receipt_history(history.service, child, child_owner["id"])
+        assert (error.value.status, error.value.code) == (
+            409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")
+    else:
+        assert require_readable_receipt_history(history.service, child, child_owner["id"]) is None
+
+
+def test_missing_event_tool_name_falls_back_to_sibling_tool_started(history):
+    rid = completed_run(history)
+    data = host_event(history.first, [])
+    del data["tool_name"]
+    history.service.db.event(rid, "tool.started", {
+        "tool_call_id": data["tool_call_id"],
+        "tool_name": f"mcp__c{history.first}__query",
+    })
+    history.service.db.event(rid, "tool.completed", data)
+    assert check(history) is None
+    revoke(history, history.first)
+    assert_new_conversation_required(history)
