@@ -321,3 +321,44 @@ class CountReceiptAbsenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def filtered_payload():
+    q = {
+        "dataset": "synthetic_table",
+        "select": [{"field": "*", "aggregate": "count", "alias": "cnt"}],
+        "filters": [{"field": "synthetic_status", "op": "eq",
+                     "value": "SYNTH-STATUS-VALUE"}],
+    }
+    r = {"structuredContent": {
+        "dataset": "synthetic_table", "columns": [{"name": "cnt", "type": "int"}],
+        "data": [[15]], "rows": 20, "page": 1, "has_more": False,
+    }}
+    return q, r
+
+
+class RuntimeAbsenceTests(unittest.TestCase):
+    def test_filtered_count_completion_has_absence_and_no_card(self):
+        from app.runtime import result_fact_metadata
+        q, r = filtered_payload()
+        data = result_fact_metadata(True, r, [], q)
+        self.assertNotIn("business_result", data)
+        self.assertNotIn("count_receipt", data)
+        self.assertNotIn("matrix_receipt", data)
+        self.assertEqual(
+            data["count_receipt_absence"]["reason"],
+            "filtered_count_requires_call_bound_execution_evidence")
+
+    def test_completed_card_never_carries_the_absence_field(self):
+        from app.runtime import result_fact_metadata
+        q, r = example()
+        data = result_fact_metadata(True, r, [], q)
+        self.assertIn("count_receipt", data)
+        self.assertNotIn("count_receipt_absence", data)
+
+    def test_absence_does_not_leak_request_or_result_values(self):
+        from app.runtime import result_fact_metadata
+        q, r = filtered_payload()
+        rendered = json.dumps(result_fact_metadata(True, r, [], q), ensure_ascii=False)
+        for value in ("synthetic_table", "synthetic_status", "SYNTH-STATUS-VALUE", "15"):
+            self.assertNotIn(value, rendered)
