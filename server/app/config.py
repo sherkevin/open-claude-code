@@ -56,6 +56,14 @@ class Settings:
     # registry services only: no job producer, PTY backend, shell, tool or
     # model permission is added by this switch.
     harness_native_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_STATE_ENABLED", "false").lower() == "true")
+    # Separate, default-off native Jobs *start admission*. When on, the host
+    # records one owner-bound, canonical start intent against an already granted
+    # ``native_jobs_start`` approval. The intent is deliberately non-executing:
+    # no job, PTY, shell, process, provider or model request is started, and a
+    # dispatch attempt fails closed until every writer has an exact
+    # exit/containment proof and an authoritative producer exists (P2-003af).
+    # Enabling it requires AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable.
+    harness_native_jobs_start_admission_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED", "false").lower() == "true")
     # Separate, default-off task lifecycle (enable/create/claim/complete) on the
     # official Team board. It is metadata-only: no model turn, subagent spawn,
     # shell, provider or business write is mounted by this switch.
@@ -311,6 +319,13 @@ class Settings:
             raise ValueError(
                 "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE must be unset, legacy or durable")
         self.native_jobs_deployment_mode = native_mode.strip().lower()
+        # Start admission is a durable-only opt-in. A legacy or absent marker
+        # must never mount the admission seam, even though it is non-executing.
+        if (self.harness_native_jobs_start_admission_enabled
+                and self.native_jobs_deployment_mode != "durable"):
+            raise ValueError(
+                "AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED requires "
+                "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable")
         # The task lifecycle is a narrower opt-in on top of the native Team
         # projection. Never let it mount a mutation seam while the reviewed
         # read-only service is off.

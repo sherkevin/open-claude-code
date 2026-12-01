@@ -334,3 +334,17 @@ fixture 只调用官方 `ctx.jobs.attachController`/`start`/`get`/`list`/`kill`�
 负证明：产品关闭后宿主 Popen 已被 `require_process_reaped()` 精确回收，但同一 job 子进程仍 `ALIVE`；随后一个不挂 producer 的产品宿主返回空 job 列表时，该 child 仍 `ALIVE`，`StopProof` 明确 `STILL_LIVE:<pid>` 且未 proven。因此宿主退出、空列表和注册表状态都不能冒充子进程退出。durable 模式下 job 完成后 `native_jobs_writer_admission` 行仍 `active`，只在同一 runtime 的宿主进程退出证明通过后 `released`；job 状态不释放 claim，跨宿主自动释放继续 blocked。fixture 在宿主 teardown 路径有意留下 detached child，作为测试专用反例；Python 测试持有精确 identity 并最终终止、证明退出，child 另有硬生命周期上限。
 
 精确入口：`server/tests/test_harness_native_jobs_producer.py`。测试使用真实隔离 SQLite、真实产品 app/actor/runtime、固定上游 Harness；`HARNESS_TEST_NODE`/`HARNESS_TEST_SOURCE` 缺失时 skip，提供但损坏时 fail closed。证据边界：proof 仅覆盖本测试捕获的 owned fixture 进程（`covers_all_writers=false`），Linux `/proc` 限定，无 cgroup/namespace/subreaper 以外的强隔离；不做跨宿主/重启恢复；多步状态轮询绕过 `native_state_command` 的一次读取后关闭包装，HTTP 用例仍走完整产品授权/回执/关闭路径。未新增表、列、依赖、生产配置、模型/网络/客户/生产访问；未上线。测试已编写，本环境无 Bash，工人未运行，总控须独立执行。证据见 [真实官方 Jobs producer](../evidence/KAIWU_JOBS_ACTUAL_PRODUCER_2026-12-01.md)。
+
+## P2-003ag 绑定 owner 的 Jobs 启动准入（2026-12-01）
+
+基于 `61fb7bc`，实现最小的产品化“启动准入”切片，**不创建第二个调度器或生产 producer**。新增隔离合同 `server/app/native_jobs_start_admission.py` 与产品路由 `server/app/conversation_native_jobs_start.py`，尽可能复用既有权威来源：`conversations`（精确 owner 与已绑定 Harness 会话）、`users`（启用状态）、`runs`（既有请求账本）、`approvals`（已授予的 `native_jobs_start` 审批）和 `native_jobs_deployment_mode`（权威 `durable` 标记）。
+
+存储：表 `native_jobs_start_admission` 主键 `(conversation_id, client_request_id)`，`approval_id` 唯一索引（一个审批最多授权一个启动意图），行内 `state='admitted'`、`execution_enabled=0`、`dispatch='not_performed'`、`producer='unavailable'`、`containment='unproven'`、`completion_evidence='none'` 的 CHECK 约束保证“已准入但不可执行”。表不在 `app.db.SCHEMA`，只由显式 `initialize_schema` 创建；缺表/残表/缺主键/缺唯一审批索引一律 fail closed，`initialize_schema` 不修复残表。
+
+准入：`NativeJobsStartAdmission.admit()` 在一个宿主 `Database.transaction()`（`BEGIN IMMEDIATE`）内完成精确 owner/会话/run/approval 绑定校验、审批状态（`pending` 冲突、`denied/expired/cancelled/revoked` 拒绝、`allowed` 但过期拒绝、未知状态不可用）、规范化审批参数摘要（`json.dumps(..., sort_keys=True, separators=(",",":"), allow_nan=False)` 的 SHA-256）与 replay/insert。`authorize` 回调在同一事务内调用只读 `require_current_mode(db, "durable")`，模式转换与准入写被 SQLite 写锁串行化。相同 `(conversation, request, digest, approval, run, owner, session)` 幂等 replay 返回原记录；请求内容、审批或绑定变化为 `NATIVE_JOBS_START_CONFLICT`；同一审批被另一请求复用为冲突；异 owner/会话/run/approval 为 404，不泄露存在性。
+
+非执行合同：成功响应明确 `execution_enabled=false`、`dispatch="not_performed"`、`producer="unavailable"`、`containment="unproven"`、`completion_evidence="none"`；`require_dispatch_authorized()` 是未来 producer 必须调用的唯一放行点，当前恒以 `producer_unproven` 拒绝。P2-003af 的真实 detached child 反例证明宿主 Popen 回收、空注册表与 job 状态都不能冒充子进程退出，因此本切片**不执行任何后台进程、不允许实际 dispatch、不制造 running/success**。
+
+配置与挂载：`Settings` 新增默认关闭的 `harness_native_jobs_start_admission_enabled`（`AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED`），开启时强制要求 `AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable`，否则启动拒绝；`main.create_app` 仅在 `not policy.is_trial` 且开关开启时挂载 `POST /api/v1/conversations/{id}/native-jobs/start` 与只读 `GET .../start/{client_request_id}`。
+
+边界：不新增依赖、不写任意 shell/PTY、不做外部请求、不访问生产/客户数据、不保存密钥、不自动释放、不做跨宿主/重启恢复；不提供 `recover`/`expire`/`reset`/`takeover`/`force_release`。独立测试覆盖默认关闭零访问、显式迁移、并发同请求只准入一次、不同请求复用审批冲突、replay/conflict、pending/revoked/expired/未知状态、异 owner/run/approval、会话未绑定/已归档、模式非 durable、双人审批策略绑定、路由 422 校验、无副作用/无模型请求与静态执行面边界。测试使用真实隔离 SQLite 与注入 runtime；本环境无 Bash，工人未运行，总控须独立执行。证据见 [Jobs 启动准入](../evidence/KAIWU_JOBS_START_ADMISSION_2026-12-01.md)。未上线。
