@@ -107,3 +107,18 @@ def test_legacy_fork_without_business_results_is_not_refused(legacy):
     assert row["boundary_run_id"] == legacy.run_id
     legacy.service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (legacy.connection,))
     assert require_readable_receipt_history(legacy.service, legacy.child, legacy.owner["id"]) is None
+
+
+def test_legacy_event_without_tool_name_uses_the_sibling_started_event(legacy):
+    data = host_event(legacy.connection, [])
+    del data["tool_name"]
+    legacy.service.db.event(legacy.run_id, "tool.started", {
+        "tool_call_id": data["tool_call_id"],
+        "tool_name": f"mcp__c{legacy.connection}__query",
+    })
+    legacy.service.db.event(legacy.run_id, "tool.completed", data)
+    assert require_readable_receipt_history(legacy.service, legacy.child, legacy.owner["id"]) is None
+    legacy.service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (legacy.connection,))
+    with pytest.raises(AppError) as error:
+        require_readable_receipt_history(legacy.service, legacy.child, legacy.owner["id"])
+    assert (error.value.status, error.value.code) == (409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")

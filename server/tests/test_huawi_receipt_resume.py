@@ -404,3 +404,17 @@ def test_fork_requires_a_copied_assistant_citation_to_the_proven_parent_source(h
             409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")
     else:
         assert require_readable_receipt_history(history.service, child, child_owner["id"]) is None
+
+
+def test_missing_event_tool_name_falls_back_to_sibling_tool_started(history):
+    rid = completed_run(history)
+    data = host_event(history.first, [])
+    del data["tool_name"]
+    history.service.db.event(rid, "tool.started", {
+        "tool_call_id": data["tool_call_id"],
+        "tool_name": f"mcp__c{history.first}__query",
+    })
+    history.service.db.event(rid, "tool.completed", data)
+    assert check(history) is None
+    revoke(history, history.first)
+    assert_new_conversation_required(history)

@@ -100,7 +100,27 @@ def _connection_readable(service, conversation_id, user_id, tool_name):
     return bool(connection["enabled"] and bound and "query" in bound.get("allowed_tools", []))
 
 
+def _event_tool_name(service, run_id, data):
+    """Resolve the tool name, falling back to the sibling tool.started event."""
+    tool_name = data.get("tool_name")
+    if isinstance(tool_name, str) and tool_name:
+        return tool_name
+    tool_call_id = data.get("tool_call_id")
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return None
+    row = service.db.one("""
+        SELECT json_extract(data, '$.tool_name') AS tool_name
+        FROM events
+        WHERE run_id = ? AND type = 'tool.started'
+          AND json_extract(data, '$.tool_call_id') = ?
+          AND json_type(data, '$.tool_name') = 'text'
+        ORDER BY id DESC LIMIT 1
+    """, (run_id, tool_call_id))
+    return row["tool_name"] if row else None
+
+
 def _require_provenance(service, conversation_id, user_id, run_id, data, verified):
+    tool_name = _event_tool_name(service, run_id, data)
     event_ids = _identifiers(data.get("source_ids"))
     card = data.get("business_result")
     if card is not None and not isinstance(card, dict):
@@ -110,15 +130,14 @@ def _require_provenance(service, conversation_id, user_id, run_id, data, verifie
         if event_ids is None and card_ids is None:
             # Legacy card with no provenance at all: the host-recorded query
             # connection is the only remaining authorization boundary.
-            return _connection_readable(service, conversation_id, user_id, data.get("tool_name"))
+            return _connection_readable(service, conversation_id, user_id, tool_name)
         if event_ids is None or card_ids is None:
             return False  # One side declares IDs; incomplete binding is not proven.
         declared = (*event_ids, *card_ids)
     else:
         if event_ids is None:
-            return _connection_readable(service, conversation_id, user_id, data.get("tool_name"))
+            return _connection_readable(service, conversation_id, user_id, tool_name)
         declared = tuple(event_ids)
-    tool_name = data.get("tool_name")
     for source_id in dict.fromkeys(declared):
         source = service.db.one(
             "SELECT * FROM evidence_sources WHERE id=? AND run_id=?", (source_id, run_id))
