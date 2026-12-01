@@ -73,6 +73,7 @@ def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_
         print("PRODUCT_PROBE",json.dumps({"case":case,"status":settled["status"],"model_requests":len(local_model_server.requests),"mcp_calls":len(mcp_server.calls),"approval_count":len(pending["approvals"]),"started":len(started),"dispatched":len(dispatched),"completions":facts},ensure_ascii=False),flush=True)
         assert SYNTHETIC_CREDENTIAL not in trace.text
         assert SYNTHETIC_CREDENTIAL not in json.dumps(local_model_server.requests)
+        assert ("若结果卡提供图表选项" in json.dumps(local_model_server.requests,ensure_ascii=False)) == (case=="allow")
         if case=="deny":
             assert not mcp_server.calls and not any("matrix_receipt" in e or "business_result" in e for e in completions)
             return

@@ -304,6 +304,32 @@ def known_upstream_tool_error(result):
     return agreed or (None, None)
 
 
+class MCPUpstreamToolError(AppError):
+    """Host-authored failure with only allowlisted, credential-checked facts.
+
+    Its public message is constructed from fixed text, never from a remote
+    error body. SDK callbacks must not treat arbitrary AppError text as this
+    typed receipt.
+    """
+    def __init__(self, code, request_id):
+        self.upstream_code = code if isinstance(code, str) and code in KNOWN_UPSTREAM_TOOL_ERROR_CODES else None
+        self.upstream_request_id = (request_id if self.upstream_code and isinstance(request_id, str)
+                                    and UPSTREAM_REQUEST_ID.fullmatch(request_id) else None)
+        super().__init__(502, "HARNESS_MCP_TOOL_ERROR", self.public_message())
+
+    def public_message(self):
+        code, request_id = self.upstream_code, self.upstream_request_id
+        detail = f"错误码 {code}" if code else "isError=true"
+        if request_id:
+            detail += f"，请求号 {request_id}"
+        message = (f"上游业务工具明确报告执行失败（{detail}）；本次未取得可用业务结果，"
+                   "外部操作不会自动重试。该状态由上游 MCP 工具返回，不等同于开物登录、"
+                   "MCP 网络连接或业务数据库账号的结论。")
+        if request_id:
+            message += "可按请求号核对上游 MCP 及业务服务日志。"
+        return message
+
+
 def tool_result_failure(result, *credentials):
     """Translate an explicit remote tool failure into a bounded public error."""
     code, request_id = known_upstream_tool_error(result)
@@ -315,15 +341,7 @@ def tool_result_failure(result, *credentials):
             code = request_id = None
         if request_id and (secret in request_id.casefold() or request_id.casefold() in secret):
             request_id = None
-    detail = f"错误码 {code}" if code else "isError=true"
-    if request_id:
-        detail += f"，请求号 {request_id}"
-    message = (f"上游业务工具明确报告执行失败（{detail}）；本次未取得可用业务结果，"
-               "外部操作不会自动重试。该状态由上游 MCP 工具返回，不等同于开物登录、"
-               "MCP 网络连接或业务数据库账号的结论。")
-    if request_id:
-        message += "可按请求号核对上游 MCP 及业务服务日志。"
-    return AppError(502, "HARNESS_MCP_TOOL_ERROR", message)
+    return MCPUpstreamToolError(code, request_id)
 
 
 def _is_mcp_error(exc):

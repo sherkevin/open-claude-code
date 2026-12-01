@@ -1,5 +1,6 @@
 """Synthetic loopback, actual pinned Harness and real approval; no customer data."""
 import copy
+import json
 import pytest
 from app.runtime import result_fact_metadata
 from test_huawi_real_harness_aggregate import (
@@ -35,6 +36,7 @@ def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app):
             payload["columns"][0]["name"]="unselected"
         env.mcp.state.payload=payload
         before=len(env.mcp.calls)
+        model_before=len(env.model.requests)
         rid=env.run("MATRIX_RUNTIME_"+case.upper(),QUERY)
         pending=wait_run(env.client,rid,{"awaiting_approval","succeeded"})
         assert pending["status"]=="awaiting_approval"
@@ -58,6 +60,20 @@ def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app):
             assert "matrix_receipt" not in done[0]
             assert "business_result" not in done[0]
         assert "count_receipt" not in done[0]
+        # Inspect only the current call's tool_result, not earlier chart hints
+        # in the same resumed model conversation.
+        sent=env.model.requests[model_before:]
+        expected_tool_ids={f"mcp-call-{model_before+i+1}" for i,req in enumerate(sent)
+            if any(isinstance(b,dict) and b.get("type")=="text" and
+                   "MATRIX_RUNTIME_"+case.upper() in b.get("text", "")
+                   for b in (req["messages"][-1]["content"] if isinstance(req["messages"][-1]["content"],list)
+                             else [{"type":"text","text":req["messages"][-1]["content"]}]))}
+        current_results=[b for req in sent for b in
+            (req["messages"][-1]["content"] if isinstance(req["messages"][-1]["content"],list) else [])
+            if b.get("type")=="tool_result" and b.get("tool_use_id") in expected_tool_ids]
+        if case=="allow":
+            assert current_results, "current approved call never reached model"
+        assert ("若结果卡提供图表选项" in json.dumps(current_results,ensure_ascii=False)) == (case=="allow")
 
 
 def test_ordinary_page_and_empty_are_distinct_and_do_not_certify_total():
@@ -90,3 +106,22 @@ def test_existing_ungrouped_count_never_falls_back_to_matrix():
             assert "business_result" not in meta
         else:
             assert "count_receipt" in meta
+
+
+def test_group_chart_guidance_is_conditional_and_does_not_claim_rendering_or_copy_payload():
+    from app.huawi_matrix_projection import matrix_presentation_receipt
+    payload=copy.deepcopy(PAYLOAD)
+    payload["data"][0][0]="UNTRUSTED_DIMENSION_VALUE"
+    meta=result_fact_metadata(True,{"content":[],"structuredContent":payload},[],QUERY)
+    note=matrix_presentation_receipt(meta)
+    assert "若结果卡提供图表选项" in note
+    assert "切换图表" in note and "无需额外调用工具" in note
+    assert "不重新聚合" in note and "不跨单位" in note
+    assert "不得声称已渲染" in note
+    assert "分组及聚合值未经独立核验" in note
+    assert "UNTRUSTED_DIMENSION_VALUE" not in note
+    for size in (0,1):
+        limited=copy.deepcopy(payload);limited["data"]=limited["data"][:size];limited["has_more"]=False;limited["total"]=size
+        info=result_fact_metadata(True,{"content":[],"structuredContent":limited},[],QUERY)
+        assert "若结果卡提供图表选项" not in matrix_presentation_receipt(info)
+    assert matrix_presentation_receipt(None) is None

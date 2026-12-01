@@ -6,7 +6,7 @@ ticket, rather than interpreting flattened SDK callback text.
 import asyncio
 import json
 
-from .mcp_tools import MCPBusinessTool
+from .mcp_tools import MCPBusinessTool, MCPUpstreamToolError
 from .security import AppError
 
 
@@ -18,10 +18,15 @@ _SDK_BUSINESS_FAILURES = {
     "HARNESS_MCP_TOOL_ERROR": "上游业务工具明确报告执行失败；本次未取得可核验的业务结果。",
 }
 
-def sdk_business_failure_notice(code):
+def sdk_business_failure_notice(error):
+    code = error.code if isinstance(error, AppError) else None
     detail = _SDK_BUSINESS_FAILURES.get(code) if isinstance(code, str) else None
     if detail is None:
         return None
+    if isinstance(error, MCPUpstreamToolError) and code == "HARNESS_MCP_TOOL_ERROR":
+        # A typed host receipt has already checked the allowlist, UUID and
+        # credential overlap. Rebuild its fixed message, not arbitrary text.
+        return {"error_code": code, "error_message": error.public_message() + " 不得将失败解释为零。"}
     return {"error_code": code, "error_message": detail + " 本次未自动重试，不得将失败解释为零。"}
 
 
@@ -121,12 +126,12 @@ def create_servers(runtime, groups):
             except asyncio.CancelledError:
                 raise
             except AppError as e:
-                failure = sdk_business_failure_notice(e.code)
+                failure = sdk_business_failure_notice(e)
                 if failure is not None and len(runtime._sdk_business_results) < 32:
                     # Same one-time, run/call/tool/argument-bound storage as a
                     # successful receipt. The callback can consume it once,
                     # without trusting the remote result text.
-                    runtime._sdk_business_results[key] = (_arguments_digest(args), None, e.code)
+                    runtime._sdk_business_results[key] = (_arguments_digest(args), None, failure)
                     return ServerResult(CallToolResult(content=[{"type":"text","text":failure["error_message"]}], isError=True))
                 return ServerResult(CallToolResult(content=[{"type":"text","text":e.message}], isError=True))
             except Exception:
