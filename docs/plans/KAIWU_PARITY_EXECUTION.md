@@ -313,3 +313,14 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 `SessionActor.ensure_runtime` 仅在“显式 `AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable` + 标记 `durable`”时，于 `runtime_factory`/`connect` 之前 claim；claim 失败或模式/fence 变化时零 factory、零 connect。释放只发生在 `_close_runtime` 的 P2-003y/z 精确证明通过之后：捕获的同一 `owned_process` 对象未被替换/清空、`require_process_reaped()` 同步返回 `None`/`True`，且 actor 仍持有绑定到该 runtime 的精确 `WriterClaim`（generation/owner_token/host_instance 由 `release` 的 SQL 再比对）。未知进程、factory/connect 异常、取消、重启、时间、PID、空注册表、开关切换、关闭失败或证明缺失一律不释放；释放失败只告警，行保持 active 并阻断后续 claim。取消发生在 claim 提交后但 actor 尚未接管时，`holder` 证明已落库但不释放，重试在 factory 前失败。
 
 默认/legacy 配置、未迁移数据库、legacy 标记和 `claude`/SDK 路径行为不变；HarnessChild 和任何未显式授权的创建路径继续使用门默认值 `allow_durable=False`，在 durable 标记下拒绝，不能创建 durable 子进程；仓库中仍无真实 job/PTY/shell producer。未新增表/列、依赖、自动 DDL 或模式迁移。明确缺口：未证明退出、释放失败或取消后未接管会让行永久 active，本切片不提供 `recover`/`expire`/`reset`/`takeover`/`force_release`；同宿主栅栏后置证明不会补释放 claim；模式回滚会被遗留 active 行阻断；跨宿主/重启不释放；离线静默仍由操作员保证。新增测试使用真实隔离 SQLite 和注入 runtime，覆盖声明顺序、事务内 guard、双连接/双宿主、模式转换竞争、正常证明释放与重开、无证明、factory/connect 失败、取消、释放失败、默认/SDK/legacy、缺 schema 与 durable 子进程拒绝；工人无 Bash，测试待总控独立执行。证据见 [持久写入生命周期](../evidence/KAIWU_JOBS_WRITER_LIFECYCLE_2026-12-01.md)。未上线。
+
+## P2-003ae 同宿主延迟退出证明与精确 claim 释放（2026-12-01）
+
+补上 P2-003ad 明确记录的缺口：当时 `_close_runtime` 未证明退出时，`NativeRuntimeFence` 只保留精确 runtime/process，精确 `WriterClaim` 留在即将退役的 actor 内存里；后续 `require_native_runtime_clear` 即使证明旧进程已退出也不会补释放 claim，导致行永久 active。本切片复用既有 `NativeRuntimeFence` 与 `WriterClaim`，不新增 supervisor、调度器、表或依赖：
+
+- `NativeRuntimeFence` 增加 `claim` 槽；`SessionActor._close_runtime` 只在 claim 绑定到同一 runtime（`durable_runtime is runtime`）时把它交给管理器，管理器在 actor 退役后仍保留该精确关系。未知进程、未接管 claim、legacy/SDK runtime 的 `claim` 恒为 `None`。
+- `RunManager.require_native_runtime_clear` 对无 claim 栅栏保持原行为（证明通过即释放）；对带 claim 的栅栏，证明通过只返回该栅栏，不提前遗忘。
+- 新增 `RunManager.release_native_runtime_fence`：再次校验同一 runtime 的同一 `owned_process` 证明，然后只释放栅栏里那笔精确 claim。释放异常或 `stale`/`foreign`/`absent` 等非 `released` 结果一律保留栅栏并以 `NATIVE_JOBS_WRITER_UNRESOLVED` 拒绝创建；成功后才移除栅栏并返回该 claim。
+- `SessionActor.ensure_runtime` 在栅栏证明通过后调用上述释放；`_reconcile_fenced_claim` 只有在管理器释放的对象就是栅栏里的同一 claim 且绑定同一 runtime 时，才清空本 actor 的 `durable_claim`/`durable_runtime`。旧 claim 永远不会重新绑定到 SDK 或新 runtime；不同 claim 或不同 runtime 保持原状并 fail closed。
+
+不把 PID、时间、空注册表、宿主重启或开关变化当作退出证明；不做跨宿主自动恢复；不释放未知进程或取消后未接管的 claim；未新增表/列、依赖、自动 DDL/模式迁移、job/PTY/shell producer、模型/网络调用或生产访问，legacy/SDK 行为不变。新增确定性测试覆盖 actor 退役后的延迟证明、同 actor 重试、释放失败后精确重试、陈旧/伪造/异宿主 claim 拒绝、false/async/身份变化证明不释放、未知进程、跨宿主重启仍阻断、并发重试无重复代次或 factory、正常关闭与 SDK 切换回归；测试使用真实隔离 SQLite 与注入 runtime，待总控独立执行。证据见 [延迟精确释放](../evidence/KAIWU_JOBS_DELAYED_RELEASE_2026-12-01.md)。未上线。

@@ -929,6 +929,12 @@ class NativeRuntimeFence:
     ``require_process_reaped`` check passes.  Elapsed time, an empty live
     registry, a new runtime or ``owned_process is None`` are not proof.
 
+    ``claim`` is the exact durable writer claim bound to that same runtime, or
+    ``None`` for a legacy/no-claim runtime.  It is kept at the manager so it
+    survives actor retirement; the same proof that admits a later attempt also
+    authorizes releasing exactly this claim.  A claim is never rebound to a
+    replacement runtime.
+
     The fence is intentionally in-process only.  A host restart destroys it
     and the exact identity together; a restarted host cannot prove that the
     previous child exited and must not infer it from empty state.  Cross-host
@@ -936,11 +942,12 @@ class NativeRuntimeFence:
     migration is added here).
     """
 
-    __slots__ = ("runtime", "process")
+    __slots__ = ("runtime", "process", "claim")
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, claim=None):
         self.runtime = runtime
         self.process = getattr(runtime, "owned_process", None)
+        self.claim = claim
 
     def proven_exited(self) -> bool:
         if self.runtime is None or self.process is None:
@@ -997,7 +1004,14 @@ class SessionActor:
     async def ensure_runtime(self):
         # A fenced conversation must not construct or connect a second native
         # process until the exact fenced process has a trustworthy exit proof.
-        self.manager.require_native_runtime_clear(self.conversation_id)
+        # When that fence also holds this conversation's exact durable claim,
+        # the proof alone is not enough: the same claim must be released first.
+        # A failed or ambiguous release keeps the fence and refuses creation.
+        fence = self.manager.require_native_runtime_clear(self.conversation_id)
+        if fence is not None:
+            released = await self.manager.release_native_runtime_fence(
+                self.conversation_id, fence)
+            self._reconcile_fenced_claim(fence, released)
         # Configuration validation rereads conversations, runs, connections,
         # assistants and skills.  Off-loop keeps that burst of SQLite reads
         # from stalling SSE and other sessions.
@@ -1172,9 +1186,36 @@ class SessionActor:
             raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
                            "执行进程尚未确认退出，会话暂时不可用")
 
+    def _reconcile_fenced_claim(self, fence, released):
+        """Forget this actor's own claim only when the manager released it.
+
+        ``released`` is the exact object the manager released for this fence
+        after the same runtime's process proof passed.  A different claim, a
+        different runtime or a missing result leaves the actor's in-memory
+        state untouched, so an old claim can never authorize an SDK or a newly
+        constructed runtime.
+        """
+        if released is None:
+            return
+        claim = getattr(fence, "claim", None)
+        runtime = getattr(fence, "runtime", None)
+        if (released is claim and self.durable_claim is claim
+                and self.durable_runtime is runtime):
+            self.durable_claim = None
+            self.durable_runtime = None
+
     def _fence_native_runtime(self, runtime, process):
-        """Retain the exact runtime/process pair in the manager-level fence."""
-        self.manager.fence_native_runtime(self.conversation_id, runtime)
+        """Retain the exact runtime/process/claim pair at the manager."""
+        claim = None
+        if self.durable_claim is not None and self.durable_runtime is runtime:
+            # Only the claim bound to this exact runtime may travel with the
+            # fence; a prior claim is never rebound to another runtime.
+            claim = self.durable_claim
+        if claim is None:
+            self.manager.fence_native_runtime(self.conversation_id, runtime)
+        else:
+            self.manager.fence_native_runtime(
+                self.conversation_id, runtime, claim)
         fences = getattr(self.manager, "native_runtime_fences", None)
         fence = fences.get(self.conversation_id) if isinstance(fences, dict) else None
         current = getattr(runtime, "owned_process", None)
@@ -1938,12 +1979,24 @@ class RunManager:
         # by time, empty live state, a flag change or a replacement runtime.
         self.native_runtime_fences: dict[str, NativeRuntimeFence] = {}
 
-    def fence_native_runtime(self, conversation_id, runtime):
-        """Retain the first exact runtime/process whose exit is unproven."""
-        if conversation_id not in self.native_runtime_fences:
-            self.native_runtime_fences[conversation_id] = NativeRuntimeFence(runtime)
+    def fence_native_runtime(self, conversation_id, runtime, claim=None):
+        """Retain the first exact runtime/process/claim whose exit is unproven.
+
+        The claim is the exact durable writer claim bound to this runtime (or
+        ``None`` for a legacy/no-claim runtime).  An older fence keeps its
+        first runtime identity; a later call may attach a claim only to that
+        same runtime, never to a replacement.
+        """
+        fence = self.native_runtime_fences.get(conversation_id)
+        if fence is None:
+            self.native_runtime_fences[conversation_id] = NativeRuntimeFence(
+                runtime, claim)
             log.warning("Native runtime exit unproven for conversation %s; "
                         "conversation fenced", conversation_id)
+            return
+        if (claim is not None and getattr(fence, "claim", None) is None
+                and getattr(fence, "runtime", None) is runtime):
+            fence.claim = claim
 
     def require_native_runtime_clear(self, conversation_id):
         """Admit a runtime path only after the exact fenced process exits.
@@ -1953,17 +2006,87 @@ class RunManager:
         forget identity: the process object must still be the one captured at
         fence time.  No proof means every later run/maintenance path is
         rejected; the fence never expires.
+
+        A fence without a durable claim is forgotten as soon as the proof
+        passes (the previous behavior).  A fence that also holds an exact
+        durable claim returns that fence instead: the caller must release the
+        same claim off-loop via :meth:`release_native_runtime_fence` before the
+        fence may be forgotten or a runtime may be constructed.
         """
         fence = self.native_runtime_fences.get(conversation_id)
         if fence is None:
-            return
-        if fence.proven_exited():
+            return None
+        if not fence.proven_exited():
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "上一执行进程尚未确认退出，会话暂时不可用")
+        if getattr(fence, "claim", None) is None:
             self.native_runtime_fences.pop(conversation_id, None)
             log.info("Native runtime exit proven for conversation %s; "
                      "fence released", conversation_id)
-            return
-        raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                       "上一执行进程尚未确认退出，会话暂时不可用")
+            return None
+        # The exact process proof passed, but the manager still owes an exact
+        # release of the durable claim bound to the same runtime.  The caller
+        # performs that write off-loop and only then may forget the fence.
+        return fence
+
+    async def release_native_runtime_fence(self, conversation_id, fence):
+        """Release only the exact durable claim held by a proven-exited fence.
+
+        ``require_native_runtime_clear`` already proved that the exact process
+        captured at fence time exited.  This method re-checks the same identity
+        and then releases exactly the claim stored with that same runtime.  Any
+        error or a stale/foreign/absent outcome retains the fence, so creation
+        stays refused and a later attempt may retry once the same proof still
+        holds.  On success the fence is forgotten and the released claim is
+        returned so an actor that still owns it can clear only that exact
+        in-memory state.  Nothing here infers an exit from time, a PID, an
+        empty registry, a flag change or a host restart.
+        """
+        if self.native_runtime_fences.get(conversation_id) is not fence:
+            # A concurrent attempt already handled (or replaced) this fence.
+            # Never report a release this caller did not verify: an actor that
+            # still holds a claim keeps it and fails closed on re-admission.
+            return None
+        claim = getattr(fence, "claim", None)
+        if claim is None:
+            self.native_runtime_fences.pop(conversation_id, None)
+            return None
+        if not fence.proven_exited():
+            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
+                           "上一执行进程尚未确认退出，会话暂时不可用")
+        from .native_jobs_admission import WriterClaim
+        from .native_jobs_writer_lifecycle import (
+            ERROR_UNRESOLVED,
+            release_durable_claim,
+        )
+        if type(claim) is not WriterClaim or claim.conversation_id != conversation_id:
+            raise AppError(503, ERROR_UNRESOLVED,
+                           "此会话上一笔原生执行未能精确释放，执行器暂不可用")
+        try:
+            result = await offload_write(
+                release_durable_claim, self.service, claim)
+        except Exception as exc:
+            log.warning(
+                "Native Jobs claim release for a fenced runtime failed for "
+                "conversation %s; the fence and active admission are retained",
+                conversation_id)
+            raise AppError(
+                503, ERROR_UNRESOLVED,
+                "此会话上一笔原生执行未能精确释放，执行器暂不可用") from exc
+        if not result.released:
+            log.warning(
+                "Native Jobs claim release for a fenced runtime was not exact "
+                "for conversation %s (%s); the fence and admission are retained",
+                conversation_id, result.outcome)
+            raise AppError(
+                503, ERROR_UNRESOLVED,
+                "此会话上一笔原生执行未能精确释放，执行器暂不可用")
+        if self.native_runtime_fences.get(conversation_id) is fence:
+            self.native_runtime_fences.pop(conversation_id, None)
+            log.info("Native runtime exit proven and exact durable claim "
+                     "released for conversation %s; fence released",
+                     conversation_id)
+        return claim
 
     def _retire(self, actor):
         task = actor.task

@@ -25,6 +25,11 @@ Release is deliberately narrow:
 * the actor must also still own the exact runtime object whose captured
   ``owned_process`` object passed the P2-003y/z ``require_process_reaped``
   proof;
+* when that close failed before the proof, the same-host
+  :class:`app.runtime.NativeRuntimeFence` also keeps the exact claim at the
+  manager after the actor retires; a later attempt may release only that claim
+  after the *same runtime's* proof passes, and any failed or ambiguous release
+  keeps the fence and refuses runtime creation;
 * a factory/connect failure with an unknown process, cancellation, restart,
   elapsed time, PID inspection, an empty registry or a configuration switch
   never releases a row.
