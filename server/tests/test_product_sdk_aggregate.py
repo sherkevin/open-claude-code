@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings, PROVIDER_KEYS
 from app.main import create_app
 from test_api import PASSWORD, login
-from test_harness_mcp_tools import mcp_server, SYNTHETIC_CREDENTIAL
+from test_harness_mcp_tools import mcp_server, SYNTHETIC_CREDENTIAL, KNOWN_REQUEST_ID
 from harness_mcp_fixture import local_model_server
 from test_sdk_host_guard import QUERY, SCHEMA, PAYLOAD
 
@@ -21,7 +21,7 @@ def wait_for(client, run_id, statuses, timeout=40):
         time.sleep(.05)
     raise AssertionError("product run did not reach expected state")
 
-@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered","schema_changed","tool_error"])
+@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered","schema_changed","tool_error","known_tool_error","unknown_tool_error"])
 def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,case):
     for k in PROVIDER_KEYS:monkeypatch.delenv(k,raising=False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
@@ -64,8 +64,10 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
         assert row["tool_name"]==name
         if case=="schema_changed":
             mcp_server.tools[0]["inputSchema"]["properties"]["new_field"]={"type":"string"}
-        if case=="tool_error":
-            mcp_server.failure_payload={"message":"UNTRUSTED_REMOTE_FAILURE_PAYLOAD", "secret":"synthetic-only"}
+        if case in {"tool_error","known_tool_error","unknown_tool_error"}:
+            mcp_server.failure_payload={"message":"UNTRUSTED_REMOTE_FAILURE_PAYLOAD", "secret":SYNTHETIC_CREDENTIAL}
+            if case in {"known_tool_error","unknown_tool_error"}:
+                mcp_server.failure_payload.update(code="QUERY_EXECUTION_FAILED" if case=="known_tool_error" else "REMOTE_PRIVATE_CODE",request_id=KNOWN_REQUEST_ID)
         response=client.post(f"/api/v1/approvals/{row['id']}/decision",json={"decision":"deny" if case=="deny" else "allow"})
         assert response.status_code==200,response.text
         settled=wait_for(client,rid,{"succeeded"})
@@ -83,7 +85,7 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert not mcp_server.calls and not any("count_receipt" in e for e in completions)
             return
         assert settled["status"]=="succeeded",settled
-        if case in {"schema_changed", "tool_error"}:
+        if case in {"schema_changed", "tool_error", "known_tool_error", "unknown_tool_error"}:
             assert len(completions)==1, completions
             result=completions[0]
             assert result["success"] is False
@@ -97,6 +99,12 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             requests=json.dumps(local_model_server.requests,ensure_ascii=False)
             assert "UNTRUSTED_REMOTE_FAILURE_PAYLOAD" not in requests
             assert ("目录或定义校验未通过" if case=="schema_changed" else "上游业务工具明确报告执行失败") in requests
+            if case=="known_tool_error":
+                assert "QUERY_EXECUTION_FAILED" in result["error_message"] and KNOWN_REQUEST_ID in result["error_message"], result
+                assert "QUERY_EXECUTION_FAILED" in requests and KNOWN_REQUEST_ID in requests
+            elif case=="unknown_tool_error":
+                assert "REMOTE_PRIVATE_CODE" not in trace.text+requests
+                assert KNOWN_REQUEST_ID not in trace.text+requests
             return
         assert len(mcp_server.calls)==1 and len(completions)==1
         assert mcp_server.calls[0]["arguments"]==query
@@ -115,3 +123,21 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert receipt is not None,"approved real SDK call has no public aggregate receipt"
             assert receipt["counts"][0]["value"]==value
             assert completions[0].get("business_result") is not None
+
+
+def test_sdk_failure_notice_never_reinterprets_arbitrary_app_error_message():
+    from app.security import AppError
+    from app.sdk_business_bridge import sdk_business_failure_notice
+    from app.mcp_tools import tool_result_failure
+    from types import SimpleNamespace
+    payload={"code":"QUERY_EXECUTION_FAILED","request_id":KNOWN_REQUEST_ID,"message":"PRIVATE_REMOTE_PAYLOAD"}
+    failure=tool_result_failure(SimpleNamespace(structuredContent=payload,content=[]),KNOWN_REQUEST_ID)
+    safe=sdk_business_failure_notice(failure)
+    assert "QUERY_EXECUTION_FAILED" in safe["error_message"]
+    assert KNOWN_REQUEST_ID not in safe["error_message"]
+    assert "PRIVATE_REMOTE_PAYLOAD" not in safe["error_message"]
+    generic=sdk_business_failure_notice(AppError(502,"HARNESS_MCP_TOOL_ERROR",json.dumps(payload)))
+    assert generic["error_code"]=="HARNESS_MCP_TOOL_ERROR"
+    assert "QUERY_EXECUTION_FAILED" not in generic["error_message"]
+    assert KNOWN_REQUEST_ID not in generic["error_message"]
+    assert "PRIVATE_REMOTE_PAYLOAD" not in generic["error_message"]

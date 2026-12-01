@@ -500,8 +500,9 @@ class SDKRuntime(WorkspaceRuntime):
                 data = {**data, "tool_input": public_args}
                 record = self._sdk_business_results.pop((expected_run_id, tool_use_id, tool_name), None)
                 matched = record is not None and record[0] == _arguments_digest(public_args)
-                from .sdk_business_bridge import sdk_business_failure_notice
-                failure = sdk_business_failure_notice(record[2]) if matched else None
+                # Only the host dispatch recorded this bounded, sanitized
+                # one-time failure receipt. Never read an SDK error string.
+                failure = record[2] if matched else None
                 if failure is not None:
                     success = False
                     replacement = failure["error_message"]
