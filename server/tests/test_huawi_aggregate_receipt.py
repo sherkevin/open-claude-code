@@ -362,3 +362,15 @@ class RuntimeAbsenceTests(unittest.TestCase):
         rendered = json.dumps(result_fact_metadata(True, r, [], q), ensure_ascii=False)
         for value in ("synthetic_table", "synthetic_status", "SYNTH-STATUS-VALUE", "15"):
             self.assertNotIn(value, rendered)
+
+
+def test_model_absence_notice_accepts_only_known_host_reason_and_copies_no_values():
+    from app.business_results import count_absence_presentation
+    q, r = filtered_payload()
+    absence = count_receipt_absence(q, r)
+    assert absence is not None
+    text = count_absence_presentation({**absence, "extra": "UNTRUSTED_PAYLOAD"})
+    assert "无法核验筛选后的计数" in text and "写成零" in text
+    assert all(value not in text for value in ["UNTRUSTED_PAYLOAD", "SYNTH-STATUS-VALUE", "synthetic_table", "15"])
+    for value in [None, {}, {**absence, "reason": "ARBITRARY_REASON"}, {**absence, "reason": []}, {**absence, "business_result_emitted": True}]:
+        assert count_absence_presentation(value) is None

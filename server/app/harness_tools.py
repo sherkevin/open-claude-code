@@ -13,7 +13,7 @@ import threading
 import time
 
 from .db import offload_write, uid
-from .business_results import count_presentation_receipt, presentation_receipt
+from .business_results import count_presentation_receipt, presentation_receipt, count_absence_presentation
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
@@ -417,6 +417,9 @@ class HarnessToolBridge:
                         count_presentation_receipt(aggregate["count_receipt"])
                         if aggregate is not None else matrix_presentation_receipt(matrix)
                         if matrix is not None else presentation_receipt(result))
+                    if display_status is None and business.server_tool == "query":
+                        from .huawi_aggregate_receipt import count_receipt_absence
+                        display_status = count_absence_presentation(count_receipt_absence(arguments, result))
                     if display_status:
                         result["content"].append({"type": "text", "text": display_status})
                     # Citation context is real model input too; do not exempt it.

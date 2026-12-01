@@ -601,14 +601,15 @@ class SDKRuntime(WorkspaceRuntime):
                         replacement = exc.message
                         extra = {"error_code": exc.code, "error_message": exc.message}
                 result_facts = result_fact_metadata(success, response, sources, bound_arguments)
-                if replacement is not None and success and result_facts.get("business_result"):
-                    from .business_results import presentation_receipt, count_presentation_receipt
+                if replacement is not None and success and (result_facts.get("business_result") or result_facts.get("count_receipt_absence")):
+                    from .business_results import presentation_receipt, count_presentation_receipt, count_absence_presentation
                     from .mcp_tools import enforce_model_result_budget
                     receipt = result_facts.get("count_receipt")
                     from .huawi_matrix_projection import matrix_presentation_receipt
                     display = (count_presentation_receipt(receipt) if receipt else
                                matrix_presentation_receipt(result_facts) if result_facts.get("matrix_receipt") else
-                               presentation_receipt(response))
+                               presentation_receipt(response) if result_facts.get("business_result") else
+                               count_absence_presentation(result_facts.get("count_receipt_absence")))
                     combined = replacement + "\n" + (display or "")
                     try:
                         extra["model_input_bytes"] = enforce_model_result_budget({"content": [{"type": "text", "text": combined}]})

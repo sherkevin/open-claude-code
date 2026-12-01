@@ -1,6 +1,6 @@
 """Real product SDK run, real API approval, and local synthetic MCP HTTP.
 No monkeypatch of SDK, tool callbacks, approval or execution."""
-import json,time
+import copy,json,time
 import pytest
 from fastapi.testclient import TestClient
 from app.config import Settings, PROVIDER_KEYS
@@ -21,11 +21,16 @@ def wait_for(client, run_id, statuses, timeout=40):
         time.sleep(.05)
     raise AssertionError("product run did not reach expected state")
 
-@pytest.mark.parametrize("case",["allow","zero","empty","deny"])
+@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered"])
 def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,case):
     for k in PROVIDER_KEYS:monkeypatch.delenv(k,raising=False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
-    mcp_server.tools=[{"name":"query","description":"Count synthetic records","inputSchema":SCHEMA,"annotations":{"readOnlyHint":True}}]
+    query=copy.deepcopy(QUERY)
+    schema=copy.deepcopy(SCHEMA)
+    if case=="filtered":
+        query["filters"]=[{"field":"fixture_status","op":"eq","value":"SYNTHETIC_ONLY"}]
+        schema["properties"]["filters"]={"type":"array","items":{"type":"object"}}
+    mcp_server.tools=[{"name":"query","description":"Count synthetic records","inputSchema":schema,"annotations":{"readOnlyHint":True}}]
     value=0 if case=="zero" else 17
     mcp_server.structured_override={**PAYLOAD,"data":[] if case=="empty" else [[value]],"total":0 if case=="empty" else 1}
     catalog=tmp_path/"catalog.json"
@@ -48,7 +53,7 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
         cid=response.json()["id"]
         name=f"mcp__c{connection['id']}__query"
         marker="PRODUCT_MATRIX_"+case.upper()
-        local_model_server.actions[marker]=(name,QUERY)
+        local_model_server.actions[marker]=(name,query)
         response=client.post(f"/api/v1/conversations/{cid}/messages",json={"client_request_id":"sdk-product-"+case,"text":marker,"file_ids":[],"auto_route":False})
         assert response.status_code==202,response.text
         rid=response.json()["run_id"]
@@ -75,11 +80,17 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             return
         assert settled["status"]=="succeeded",settled
         assert len(mcp_server.calls)==1 and len(completions)==1
-        assert mcp_server.calls[0]["arguments"]==QUERY
+        assert mcp_server.calls[0]["arguments"]==query
         assert len(started)==len(dispatched)==1
         assert started[0]["tool_call_id"]==dispatched[0]["tool_call_id"]==completions[0]["tool_call_id"]
         if case=="empty":
             assert "count_receipt" not in completions[0]
+        elif case=="filtered":
+            result=completions[0]
+            assert result["count_receipt_absence"]["reason"]=="filtered_count_requires_call_bound_execution_evidence"
+            assert "count_receipt" not in result and "business_result" not in result and "matrix_receipt" not in result
+            requests=json.dumps(local_model_server.requests,ensure_ascii=False)
+            assert "工作台计数核验提示" in requests and "无法核验筛选后的计数" in requests
         else:
             receipt=completions[0].get("count_receipt")
             assert receipt is not None,"approved real SDK call has no public aggregate receipt"

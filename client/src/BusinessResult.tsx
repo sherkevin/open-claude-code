@@ -61,6 +61,45 @@ export function resultsFromEvents(events: StreamEvent[], runId: string, status: 
     return [{event,result}];
   });
 }
+const countAbsenceLabels = {
+  filtered_count_requires_call_bound_execution_evidence: '缺少本次调用实际执行筛选条件的可信回执，无法核验筛选后的计数。',
+  grouped_count_requires_grouped_result_contract: '缺少可核验的分组聚合回执，无法确认各组计数。',
+  ordered_count_not_bound_by_count_receipt: '当前计数回执未绑定排序请求，无法核验该口径。',
+  count_result_evidence_incomplete: '计数结果的必要回执信息不完整，无法核验计数。',
+};
+const businessFailureLabels = {
+  HARNESS_MCP_TOOL_FAILED: '业务工具调用未成功，具体失败原因尚未确认。',
+  HARNESS_MCP_SCHEMA_CHANGED: '业务工具的目录或定义校验未通过；本次未取得可核验的业务结果。具体原因仍需核对。',
+};
+function knownNotice(labels: Record<string, string>, key: unknown): string | undefined {
+  return typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : undefined;
+}
+/** A notice reports unavailable evidence, never a result card or a verified quantity. */
+export function businessNoticesFromEvents(events: StreamEvent[], runId: string, status: RunStatus) {
+  if (['cancelling','cancelled','interrupted'].includes(status)) return [];
+  const scoped = events.filter(event => event.run_id === runId);
+  const terminal = scoped.filter(event => event.type === 'run.completed').sort((a,b)=>a.id-b.id)[0];
+  if (terminal && !['succeeded','failed'].includes(String(terminal.data.status))) return [];
+  const discarded = new Set(scoped.filter(event => event.type === 'tool.discarded' && typeof event.data.tool_call_id === 'string').map(event => event.data.tool_call_id));
+  const seen = new Set<number>();
+  return scoped.filter(event => event.type === 'tool.completed' && (!terminal || event.id < terminal.id)).sort((a,b)=>a.id-b.id).flatMap(event => {
+    if (seen.has(event.id) || event.data.subagent_child_id || discarded.has(event.data.tool_call_id)
+        || event.data.business_result != null || event.data.count_receipt != null || event.data.matrix_receipt != null) return [];
+    seen.add(event.id);
+    const absence = event.data.count_receipt_absence;
+    if (event.data.success === true && object(absence) && absence.schema_version === 'huawi-count-receipt-absence/v1'
+        && absence.status === 'unavailable' && absence.business_result_emitted === false) {
+      const detail = knownNotice(countAbsenceLabels, absence.reason);
+      if (detail) return [{eventId:event.id, title:'计数暂无法核验', detail:detail + ' 本次没有可核验的计数结果卡。'}];
+    }
+    if (event.data.success === false) {
+      const detail = knownNotice(businessFailureLabels, event.data.error_code);
+      if (detail) return [{eventId:event.id, title:'本次业务查询未完成', detail}];
+    }
+    return [];
+  });
+}
+
 export function csvCell(value: unknown): string {
   let text=value===null||value===undefined?'':typeof value==='object'?JSON.stringify(value):String(value);
   // Excel/Sheets formulas must never be executable when a tool returns text.
@@ -301,8 +340,12 @@ function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[]
   const results=useMemo(()=>resultsFromEvents(events,runId,status),[events,runId,status]);
   const pageLabels=useMemo(()=>matrixPageLabels(events,runId,results),[events,runId,results]);
   const answerIncomplete=status==='failed'||events.some(event=>event.run_id===runId&&event.type==='run.completed'&&event.data.status==='failed');
-  if (!results.length) return null;
-  return <RunResultViews key={runId} runId={runId} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>;
+  const notices=useMemo(()=>businessNoticesFromEvents(events,runId,status),[events,runId,status]);
+  if (!results.length && !notices.length) return null;
+  return <>
+    {notices.map(notice => <section key={`notice-${notice.eventId}`} className="br-business-notice" role="status" aria-label={notice.title}><strong>{notice.title}</strong><p>{notice.detail}</p><small>工具事件 {notice.eventId} · 未核验不代表数量为零。</small></section>)}
+    {results.length > 0 && <RunResultViews key={runId} runId={runId} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>}
+  </>;
 }
 
 function RunResultViews({runId, results, pageLabels, question, answerIncomplete}: {

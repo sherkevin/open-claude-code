@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Database, RefreshCw } from 'lucide-react';
 import { api, errorText } from './api';
 import { Button, ErrorNotice, Loader, Modal } from './components';
-import BusinessResults, { resultsFromEvents } from './BusinessResult';
+import BusinessResults, { businessNoticesFromEvents, resultsFromEvents } from './BusinessResult';
 import type { Message, StreamEvent } from './types';
 
 type ResultTarget = { conversationId: string; runId: string; messageId: string; question?: string };
@@ -64,7 +64,7 @@ function HistoricalResultAction(target: ResultTarget) {
     finally { if (!controller.signal.aborted) setLoading(false); }
   };
   const close = () => { request.current?.abort(); setOpen(false); setResult(null); setError(''); setLoading(false); };
-  const hasResults = result && resultsFromEvents(result.events, result.runId, result.status).length > 0;
+  const hasResults = result && (resultsFromEvents(result.events, result.runId, result.status).length > 0 || businessNoticesFromEvents(result.events, result.runId, result.status).length > 0);
   return <>
     <Button variant="ghost" onClick={() => void load()}><Database size={15}/>查看本次业务结果</Button>
     {open && <Modal title="本次业务结果" description="历史查询结果。数据时间与查询范围见各结果卡片。" wide onClose={close}>

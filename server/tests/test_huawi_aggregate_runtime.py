@@ -126,9 +126,17 @@ def test_zero_is_reported_and_empty_is_not_a_receipt():
     assert count_receipt_metadata(COUNT_QUERY, envelope(aggregate_payload(data=())), []) is None
 
 
-def _build_count_system(tmp_path, monkeypatch, mcp_server, *, automatic, reviewed=True, tool_name="query"):
+def _build_count_system(tmp_path, monkeypatch, mcp_server, *, automatic, reviewed=True, tool_name="query", allow_filters=False):
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
     mcp_server.tools = [dict(copy.deepcopy(COUNT_TOOL), name=tool_name)]
+    if allow_filters:
+        mcp_server.tools[0]["inputSchema"]["properties"]["filters"] = {
+            "type": "array", "maxItems": 1,
+            "items": {"type": "object", "properties": {
+                "field": {"type": "string"}, "op": {"type": "string", "enum": ["eq"]},
+                "value": {"type": "string"}}, "required": ["field", "op", "value"],
+                "additionalProperties": False},
+        }
     service = Service(Settings(data_dir=tmp_path, provider_settings="", model="synthetic",
                                runtime_type="harness", approval_seconds=15,
                                mcp_hosts=("127.0.0.1",)))
@@ -211,6 +219,7 @@ def test_harness_aggregate_result_gets_card_and_receipt(count_system):
     assert event["source_ids"] == [] and card["source_ids"] == []
     text = "\n".join(block["text"] for block in result["content"])
     assert "工具报告聚合值" in text
+    assert "【工作台计数核验提示】" not in text
     assert "Synthetic count label" not in dump(event)
     assert not system.service.evidence.list(system.actor.current_run_id, system.owner)
 
@@ -299,3 +308,23 @@ def test_harness_empty_structured_result_has_no_receipt(count_system):
     event = completed(system)
     assert event["success"] is True
     assert "count_receipt" not in event and "business_result" not in event
+
+
+def test_harness_filtered_count_exposes_fixed_absence_to_model_and_event(tmp_path, monkeypatch, mcp_server):
+    system = _build_count_system(tmp_path, monkeypatch, mcp_server, automatic=True, allow_filters=True)
+    try:
+        system.server.structured_override = aggregate_payload(total=1)
+        args = copy.deepcopy(COUNT_QUERY)
+        args["filters"] = [{"field": "fixture_status", "op": "eq", "value": "SYNTHETIC_ONLY"}]
+        result = asyncio.run(system.runtime.bridge.invoke(count_request(system, args)))
+        event = completed(system)
+        assert event["success"] is True and not result.get("is_error")
+        assert len(system.server.calls) == 1
+        assert event["count_receipt_absence"]["reason"] == "filtered_count_requires_call_bound_execution_evidence"
+        assert "business_result" not in event and "count_receipt" not in event and "matrix_receipt" not in event
+        notes = [block["text"] for block in result["content"] if block.get("type") == "text" and "【工作台计数核验提示】" in block.get("text", "")]
+        assert len(notes) == 1
+        assert "无法核验筛选后的计数" in notes[0] and "不得" in notes[0]
+        assert all(value not in notes[0] for value in ["SYNTHETIC_ONLY", "fixture_status", "synthetic_table", "17", "cnt"])
+    finally:
+        system.service.db.close()

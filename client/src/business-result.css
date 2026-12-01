@@ -47,3 +47,6 @@
 @media(max-width:900px){.br-object-result .br-objects{grid-template-columns:1fr}.br-object-result .br-single-object .br-object-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:600px){.br-object-result .br-objects,.br-object-result .br-evidence,.br-object-result .br-condition-tags,.br-object-result .br-toolbar,.br-object-result .br-summary,.br-object-result .br-coverage{padding-left:14px;padding-right:14px}.br-object-result .br-evidence-scope{grid-template-columns:1fr}.br-object-result .br-toolbar{align-items:flex-start}.br-object-result .br-object{padding:12px}.br-object-result .br-table-scroll{margin-left:14px;margin-right:14px}}
 @media(prefers-reduced-motion:no-preference){.br-object-result button{transition:background-color 120ms,border-color 120ms}.br-object-result summary>svg{transition:transform 120ms}}
+
+/* Unavailable evidence is a notice, not an exportable result card. */
+.br-business-notice{margin:12px 0;padding:14px 16px;border:1px solid var(--line,#dce3eb);border-radius:8px;color:var(--ink,#182838);background:var(--paper,#f6f8fa);line-height:1.6}.br-business-notice p{margin:5px 0;font-size:14px}.br-business-notice small{font-size:12px;color:var(--muted,#68798a)}

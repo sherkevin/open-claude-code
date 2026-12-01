@@ -116,6 +116,30 @@ def count_presentation_receipt(receipt):
             "也不要自行重新汇总、相减或外推全量；零值不等于空结果。")
 
 
+_COUNT_ABSENCE_TEXT = {
+    "filtered_count_requires_call_bound_execution_evidence": "缺少本次调用实际执行筛选条件的可信回执，无法核验筛选后的计数。",
+    "grouped_count_requires_grouped_result_contract": "缺少可核验的分组聚合回执，无法确认各组计数。",
+    "ordered_count_not_bound_by_count_receipt": "当前计数回执未绑定排序请求，无法核验该口径。",
+    "count_result_evidence_incomplete": "计数结果的必要回执信息不完整，无法核验计数。",
+}
+
+
+def count_absence_presentation(absence):
+    """Model-facing notice for a host-generated absence reason, never a card."""
+    if (not isinstance(absence, dict)
+            or absence.get("schema_version") != "huawi-count-receipt-absence/v1"
+            or absence.get("status") != "unavailable"
+            or absence.get("business_result_emitted") is not False):
+        return None
+    reason = absence.get("reason")
+    detail = _COUNT_ABSENCE_TEXT.get(reason) if isinstance(reason, str) else None
+    if detail is None:
+        return None
+    return ("【工作台计数核验提示】" + detail
+            + " 本次没有可核验的计数结果卡。不得将工具报告的数值称为已核验的业务数量，"
+            "不得将缺少证据、空结果或执行失败写成零；只说明已知情况与缺失证据，不猜测。")
+
+
 def scalar(value):
     return (value is None or type(value) in (str, bool)
             or type(value) is int and abs(value) <= 9_007_199_254_740_991

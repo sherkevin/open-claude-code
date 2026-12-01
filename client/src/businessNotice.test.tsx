@@ -1,0 +1,45 @@
+import {describe, expect, it} from 'vitest';
+import {renderToStaticMarkup} from 'react-dom/server';
+import BusinessResults, {businessNoticesFromEvents, resultsFromEvents} from './BusinessResult';
+import {parseHistoricalResult} from './HistoricalBusinessResults';
+import type {StreamEvent, RunStatus} from './types';
+
+const absence = () => ({schema_version:'huawi-count-receipt-absence/v1', status:'unavailable', reason:'filtered_count_requires_call_bound_execution_evidence', filters_present:true, executed_filter_evidence:false, business_result_emitted:false});
+const event = (data:Record<string,unknown> = {success:true, count_receipt_absence:absence()}, id=1, run_id='run-1', type='tool.completed'):StreamEvent => ({id,run_id,type,created_at:'2026-12-01T00:00:00Z',data});
+const render = (events:StreamEvent[], status:RunStatus='succeeded') => renderToStaticMarkup(<BusinessResults events={events} runId="run-1" status={status}/>);
+
+describe('bounded customer-visible business diagnostics', () => {
+  it('shows a fixed evidence warning without a result card, fabricated value or untrusted payload', () => {
+    const e = event({success:true,count_receipt_absence:{...absence(), value:985743, detail:'UNTRUSTED_FILTER'},result_facts:{returned_rows:'unknown'}});
+    const html=render([e]);
+    expect(html).toContain('计数暂无法核验'); expect(html).toContain('无法核验筛选后的计数'); expect(html).toContain('未核验不代表数量为零');
+    expect(html).not.toContain('UNTRUSTED_FILTER'); expect(html).not.toContain('985743'); expect(html).not.toContain('导出当前结果');
+    expect(resultsFromEvents([e],'run-1')).toEqual([]);
+  });
+  it('distinguishes the two existing failure categories without guessing a cause', () => {
+    const html=render([event({success:false,error_code:'HARNESS_MCP_TOOL_FAILED',error_message:'UNTRUSTED_FAILURE'}),event({success:false,error_code:'HARNESS_MCP_SCHEMA_CHANGED'},2)]);
+    expect(html).toContain('具体失败原因尚未确认'); expect(html).toContain('目录或定义校验未通过'); expect(html).not.toContain('UNTRUSTED_FAILURE'); expect(html).not.toContain('导出当前结果');
+    expect(businessNoticesFromEvents([event({success:false,error_code:'UNKNOWN'})],'run-1','failed')).toEqual([]);
+  });
+  it('rejects malformed, conflicting, child, foreign, discarded and late events', () => {
+    const terminal=event({status:'succeeded'},8,'run-1','run.completed');
+    const call=event({success:true, count_receipt_absence:absence(),tool_call_id:'discarded-call'},5);
+    const discard=event({tool_call_id:'discarded-call'},6,'run-1','tool.discarded');
+    const invalid=[event({success:true,count_receipt_absence:{...absence(),reason:'UNKNOWN'}},1),event({success:true,count_receipt_absence:{...absence(),business_result_emitted:true}},2),event({success:true,count_receipt_absence:absence(),business_result:{}},3),event({success:true,count_receipt_absence:absence(),subagent_child_id:'child'},4),call,discard,event({success:true,count_receipt_absence:absence()},7,'other'),terminal,event({success:true,count_receipt_absence:absence()},9)];
+    expect(businessNoticesFromEvents(invalid,'run-1','succeeded')).toEqual([]);
+    for(const status of ['cancelled','cancelling','interrupted'] as const) expect(render([event()],status)).toBe('');
+    expect(render([event(),event({status:'interrupted'},2,'run-1','run.completed')])).toBe('');
+  });
+  it('retains a real card separately from another failed call and never interprets a valid zero as unavailable',()=>{
+    const card={schema_version:'business-result/v1',title:'实际查询',columns:[{key:'count',label:'计数'}],rows:[{count:0}],warnings:[]};
+    const html=render([event({success:true,business_result:card}),event({success:false,error_code:'HARNESS_MCP_TOOL_FAILED'},2)]);
+    expect(html).toContain('实际查询'); expect(html).toContain('导出当前结果'); expect(html).toContain('具体失败原因尚未确认');
+    expect(businessNoticesFromEvents([event({success:true,business_result:card})],'run-1','succeeded')).toEqual([]);
+  });
+  it('renders the same warning for the exact authenticated historical trace and deduplicates repeated events',()=>{
+    const e=event(); const trace={schema_version:1,run:{id:'run-1',conversation_id:'c',assistant_message_id:'a',status:'succeeded'},events:[e,e,event({status:'succeeded'},2,'run-1','run.completed')]};
+    const result=parseHistoricalResult(trace,{conversationId:'c',runId:'run-1',messageId:'a'});
+    expect(businessNoticesFromEvents(result.events,result.runId,result.status)).toHaveLength(1);
+    expect(render(result.events,result.status)).toContain('计数暂无法核验');
+  });
+});
