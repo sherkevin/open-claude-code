@@ -101,7 +101,7 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 
 | # | 位置 | 被截的是 | 能触发吗 | 截断顺序 | 影响面 | D02 |
 |---|---|---|---|---|---|---|
-| 1 | `runtime.py:85` | 完成事件的 `source_ids` | **能**（首次截断） | 先校验后截 ✅ | **回执缺失**：经 `runtime.py:145` 传给 `project_business_result`，结果卡来源跟着少 | **是** |
+| 1 | `runtime.py:98-101`（D02 前为 `:85`） | 完成事件的 `source_ids` | **能**（首次截断） | 先校验后截 ✅ | **回执缺失**：经 `runtime.py:164` 传给 `project_business_result`，结果卡来源跟着少 | **是，已合入 `83127a6`** |
 | 2 | `business_results.py:220` | 结果卡输出前的最后过滤 | 上游已限 30，实际打不到 | 先过滤后截 ✅ | 仅输出层 | 否 |
 | 3 | `harness_tools.py:410` | 喂给 count / matrix 回执的来源 | 打不到：`register_mcp` 已返回 ≤30 | 无过滤谓词 | **回执缺失** | 否 |
 | 4 | `evidence.py:262` | 哪些来源被**注册成 evidence 行** | **能**（直接读原始 MCP 结果） | **先截后过滤 ❌** | **永久丢失**：没注册就没有 ID，之后连引用都无从谈起 | 否 |
@@ -118,7 +118,7 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 | `workflows.py:1110` | `sources[:30]` 先截，再 `if isinstance(item, dict)` 过滤 |
 | `workflows.py:1118` | `found[:30]` 先截，再按 digest 去重 `continue` |
 
-**正确的写法在同一文件里就有现成样板**：`evidence.py:289 _bounded_source_ids` 是"校验 → 去重 → 数到上限才 break"，`:262` 的循环照它改即可；`business_results.py:219-220` 与 `runtime.py:81-86` 也是先过滤后截的正确顺序。
+**正确的写法在同一文件里就有现成样板**：`evidence.py:289 _bounded_source_ids` 是"校验 → 去重 → 数到上限才 break"，`:262` 的循环照它改即可；`business_results.py:219-220` 与 `runtime.py:94-102` 也是先过滤后截的正确顺序。
 
 **同一个 `evidence.py` 里还有一处反向做法：** `:320` 以 `limit=None` 调用同一个 helper，注释写明"单个工具事件有界，聚合账本不应在后续 web 结果有机会入选前就截断"。即事件回读路径**故意不截**（`:320`），逐事件解析路径**默认截 30**（`:349`）。两套相反的选择并存，客户问起必须一并解释。
 
@@ -126,7 +126,7 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 
 客户问"来源会不会丢"，准确回答是：**不会报错；真的会丢的只有 #1、#4、#7 三处，其中 #4 丢了永久找不回，#1 和 #7 至少在同一份事件或输出里还有迹可循。** #2、#5、#6 今天打不到，但它们是耦合的备份闸门，不能当成"已经安全"。
 
-D02 的 HANDOFF 必须逐条登记第 2–7 行的 `file:line`、行为、能否触发与影响面；是否统一处理另立项目，不在本次范围。
+D02 已于 2026-12-01 合入 main（`83127a6`）：`tool_result_metadata` 新增 `result_facts["source_ids_truncated"]`，第 1 处从此可判定。其余 5 处仍是静默截断，D02 的 HANDOFF 已逐条登记其 `file:line`、行为、能否触发与影响面；是否统一处理另立项目，不在本次范围。
 
 ## 5. 基线记录的三处缺陷
 
@@ -175,7 +175,7 @@ D02 的 HANDOFF 必须逐条登记第 2–7 行的 `file:line`、行为、能否
 |---|---|---|
 | `evidence.py` | 有 | `main.py:253` 导入、`:255 include_router` |
 | `capability_receipts.py` | 有 | `capability_execution.py:29` 导入、`:134 claim_approval_receipt`、`:139 verify_approval_receipt` |
-| `sdk_business_bridge.py` | 有 | `runtime.py:662` 导入、`:665 servers.update(create_servers(...))` |
+| `sdk_business_bridge.py` | 有 | `runtime.py:681` 导入、`:684 servers.update(create_servers(...))` |
 | `manual_knowledge.py` | **无** | 全仓只被两份测试引用，见 4.1 |
 
 ## 6. 附录：18 行分母未覆盖的对象
@@ -185,7 +185,7 @@ D02 的 HANDOFF 必须逐条登记第 2–7 行的 `file:line`、行为、能否
 | 对象 | 证据 | 性质 |
 |---|---|---|
 | `huawi-count-receipt-absence/v1` | `huawi_aggregate_receipt.py:197`；首提交 `017ce97` | 基线后新增 |
-| `huawi-matrix-projection/v1` | `huawi_matrix_projection.py:478` 字面量、`:531 matrix_receipt_metadata`、`runtime.py:155` 调用；首提交 `2b33de5` | 基线后新增 |
+| `huawi-matrix-projection/v1` | `huawi_matrix_projection.py:478` 字面量、`:531 matrix_receipt_metadata`、`runtime.py:174` 调用；首提交 `2b33de5` | 基线后新增 |
 | `sdk-business-bridge` | `sdk_business_bridge.py`；首提交 `017ce97` | 基线后新增 |
 | 离线规程查找 | `manual_knowledge.py:170 lookup_manual`；首提交 `d5a808c` | 基线后新增（CAP-009 邻近，见 4.1） |
 | `message_queue`（会话内排队派发） | `message_queue.py:26 MessageQueue`；首提交 `a38191c` | **基线漏扫** |
@@ -193,7 +193,7 @@ D02 的 HANDOFF 必须逐条登记第 2–7 行的 `file:line`、行为、能否
 | `conversation_schedules`（定时跑会话） | 首提交 `834a764`；不向任何人生成提醒或外部消息 | **基线漏扫**（CAP-018 邻近，结论不变） |
 | `evidence` / `capability_receipts` | 首提交 `30615ce` / `f3f8807` | **基线漏扫**；是否构成 CAP-003/005 的新证据待读 |
 
-矩阵投影是继 count receipt 之后第二条 canonical 投影路径，运行时在 count 投影返回空后回落调用它（`runtime.py:150-158`）。它没有对应的 CAP 行，说明 18 行分母本身已经落后于代码——这是方法学问题，必须在下次基线重建时处理，不能塞进某一行的证据里。
+矩阵投影是继 count receipt 之后第二条 canonical 投影路径，运行时在 count 投影返回空后回落调用它（`runtime.py:169-177`）。它没有对应的 CAP 行，说明 18 行分母本身已经落后于代码——这是方法学问题，必须在下次基线重建时处理，不能塞进某一行的证据里。
 
 ## 7. CAP-017 与 CAP-018：三个“名字像、实际不是”的陷阱
 
