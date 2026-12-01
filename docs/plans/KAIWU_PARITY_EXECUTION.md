@@ -324,3 +324,13 @@ B 的下一段沿用逐笔接口，待有供应商可核对、可保证上限的
 - `SessionActor.ensure_runtime` 在栅栏证明通过后调用上述释放；`_reconcile_fenced_claim` 只有在管理器释放的对象就是栅栏里的同一 claim 且绑定同一 runtime 时，才清空本 actor 的 `durable_claim`/`durable_runtime`。旧 claim 永远不会重新绑定到 SDK 或新 runtime；不同 claim 或不同 runtime 保持原状并 fail closed。
 
 不把 PID、时间、空注册表、宿主重启或开关变化当作退出证明；不做跨宿主自动恢复；不释放未知进程或取消后未接管的 claim；未新增表/列、依赖、自动 DDL/模式迁移、job/PTY/shell producer、模型/网络调用或生产访问，legacy/SDK 行为不变。新增确定性测试覆盖 actor 退役后的延迟证明、同 actor 重试、释放失败后精确重试、陈旧/伪造/异宿主 claim 拒绝、false/async/身份变化证明不释放、未知进程、跨宿主重启仍阻断、并发重试无重复代次或 factory、正常关闭与 SDK 切换回归；测试使用真实隔离 SQLite 与注入 runtime，待总控独立执行。证据见 [延迟精确释放](../evidence/KAIWU_JOBS_DELAYED_RELEASE_2026-12-01.md)。未上线。
+
+## P2-003af 真实官方 Jobs producer 的隔离产品宿主端到端证据（2026-12-01）
+
+基于 `ba1af70`，首次通过实际产品 `create_app`、`SessionActor.ensure_runtime`、`HarnessRuntime.connect()`、固定上游 Node/tsx 宿主和真实 `workspace/jobs-state` RPC 读取官方 `jobs-local` 的真实 owner-scoped 注册表。固定上游明确没有安全的生产 producer：`write_profile` 只挂只读 `jobs-local`/`terminal`，不挂 `tool-jobs`、`tool-terminal`、`terminal-bash`、`subprocess`、`sandbox`；`jobs-local.start()` 没有 controller 时直接拒绝。因此本切片不新增调度器、生产端点或仅 mock 抽象，而是记录精确缺口，并交付最小可执行证据：测试通过 monkeypatch 包装 `harness.profile.write_profile`，只向指定会话的生成 profile 追加一个显式、隔离、默认不可用的 Cordis producer fixture；生产 `write_profile` 未引用它。
+
+fixture 只调用官方 `ctx.jobs.attachController`/`start`/`get`/`list`/`kill`，启动一个固定脚本、32 位 token 在 argv、忽略 SIGHUP/SIGINT/SIGTERM/SIGPIPE、生命周期有界的原生子进程；不 import writer lifecycle、不释放 claim、不调用模型/网络/工具、不接受任意命令。测试用真实产品 HTTP 读取本人非空 job，断言 `available/live_only/live_jobs`、`completion_evidence="none"`、`execution_enabled=false`，并用官方 registry 的 foreign `get`/`list`、产品外部用户 404 和 0 次模型请求证明 owner 隔离。完成与取消分别产生真实 `completed`/`killed` 和 `finishedAt`/`detail`；同时用 `capture_identity`/`observe`/`evaluate_stop_proof` 独立证明精确 `/proc` incarnation 已退出。
+
+负证明：产品关闭后宿主 Popen 已被 `require_process_reaped()` 精确回收，但同一 job 子进程仍 `ALIVE`；随后一个不挂 producer 的产品宿主返回空 job 列表时，该 child 仍 `ALIVE`，`StopProof` 明确 `STILL_LIVE:<pid>` 且未 proven。因此宿主退出、空列表和注册表状态都不能冒充子进程退出。durable 模式下 job 完成后 `native_jobs_writer_admission` 行仍 `active`，只在同一 runtime 的宿主进程退出证明通过后 `released`；job 状态不释放 claim，跨宿主自动释放继续 blocked。fixture 在宿主 teardown 路径有意留下 detached child，作为测试专用反例；Python 测试持有精确 identity 并最终终止、证明退出，child 另有硬生命周期上限。
+
+精确入口：`server/tests/test_harness_native_jobs_producer.py`。测试使用真实隔离 SQLite、真实产品 app/actor/runtime、固定上游 Harness；`HARNESS_TEST_NODE`/`HARNESS_TEST_SOURCE` 缺失时 skip，提供但损坏时 fail closed。证据边界：proof 仅覆盖本测试捕获的 owned fixture 进程（`covers_all_writers=false`），Linux `/proc` 限定，无 cgroup/namespace/subreaper 以外的强隔离；不做跨宿主/重启恢复；多步状态轮询绕过 `native_state_command` 的一次读取后关闭包装，HTTP 用例仍走完整产品授权/回执/关闭路径。未新增表、列、依赖、生产配置、模型/网络/客户/生产访问；未上线。测试已编写，本环境无 Bash，工人未运行，总控须独立执行。证据见 [真实官方 Jobs producer](../evidence/KAIWU_JOBS_ACTUAL_PRODUCER_2026-12-01.md)。
