@@ -69,22 +69,41 @@ def save_timing(service, run_id, name, value):
         return timings
 
 
+SOURCE_ID_LIMIT = 30
+SOURCE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
 def tool_result_metadata(success, sources):
     """Return a small public projection for a completed tool result.
 
     Source IDs are opaque registry keys. The source endpoint performs the
     current user and resource authorization check before returning details.
+
+    ``source_ids`` keeps at most ``SOURCE_ID_LIMIT`` entries, so on its own it
+    cannot tell a caller whether the tool returned exactly that many or more.
+    ``result_facts["source_count"]`` reports the retained count, so it carries
+    the same blind spot. ``result_facts["source_ids_truncated"]`` is therefore
+    the only signal that distinguishes the two cases: it appears, as ``True``,
+    only when one more valid source ID exists beyond the limit. Invalid IDs
+    never set it, and dropped IDs are never exposed.
     """
     if not success:
         return {"source_ids": [], "result_facts": {}}
     source_ids = []
+    truncated = False
     for source in sources:
         candidate = source.get("id") if isinstance(source, dict) else source
-        if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", candidate):
-            source_ids.append(candidate)
-        if len(source_ids) >= 30:
+        if not (isinstance(candidate, str) and SOURCE_ID_PATTERN.fullmatch(candidate)):
+            continue
+        if len(source_ids) >= SOURCE_ID_LIMIT:
+            # A valid ID beyond the limit proves the projection lost entries.
+            truncated = True
             break
-    return {"source_ids": source_ids, "result_facts": {"source_count": len(source_ids)} if source_ids else {}}
+        source_ids.append(candidate)
+    facts = {"source_count": len(source_ids)} if source_ids else {}
+    if truncated:
+        facts["source_ids_truncated"] = True
+    return {"source_ids": source_ids, "result_facts": facts}
 
 
 RESULT_FACT_KEYS = (
