@@ -622,8 +622,12 @@ class MCPBusinessTool:
                                 if not cursor:
                                     break
                             try:
-                                if cursor or len(matches) != 1 or encoded(matches[0].inputSchema) != encoded(self.input_schema):
-                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端定义已变化，请重新测试连接并发送任务")
+                                if cursor or len(matches) > 1:
+                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "无法唯一核实已批准工具的远端定义，请重新测试连接并发送任务")
+                                if not matches:
+                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "远端工具目录中未找到已批准的工具，请重新测试连接并发送任务")
+                                if encoded(matches[0].inputSchema) != encoded(self.input_schema):
+                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端参数定义已变化，请重新测试连接并发送任务")
                                 confirmation = getattr(recheck, "definition_digest", None)
                                 if confirmation:
                                     from .read_only_tools import require_eligible
