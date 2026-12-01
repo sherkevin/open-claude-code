@@ -83,8 +83,12 @@ function columnName(index: number): string {
 }
 
 function sheetName(title: string): string {
-  const sanitized = title.replace(/[\\/?*[\]:]/g, '_').trim().slice(0, 31);
-  return sanitized || '业务结果';
+  // Excel rejects a sheet name that begins or ends with an apostrophe, and it
+  // rejects tabs/newlines outright, so both are cleaned before and after the
+  // 31-character cut: truncation can otherwise expose a quote at the end.
+  const cleaned = title.replace(/[\\/?*[\]:\t\r\n]/g, '_').trim().slice(0, 31);
+  const trimmed = cleaned.replace(/^'+|'+$/g, '').trim();
+  return trimmed || '业务结果';
 }
 
 function coverageText(result: BusinessResult): string {

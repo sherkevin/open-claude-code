@@ -194,6 +194,28 @@ describe('typed business-result workbook', () => {
     expect(text).toContain('name="发货_汇总_合成_"');
     expect(text).toContain('<v>0</v>');
   });
+
+  it('never leaves an apostrophe at either end of the worksheet name', () => {
+    const nameOf = (title: string) => {
+      const result = parseBusinessResult({
+        schema_version: 'business-result/v1', title, columns: [{key: 'v', label: '值'}],
+        rows: [{v: 0}], complete: true, synthetic: true, truncated: false, total_rows: 1, warnings: [], data_time: null,
+      })!;
+      const text = new TextDecoder().decode(businessResultXLSX(result, 'run-1', 1));
+      return /<sheet name="([^"]*)"/.exec(text)![1];
+    };
+    // Excel rejects a name that starts or ends with an apostrophe.
+    expect(nameOf("'季度'汇总'")).toBe("季度'汇总");
+    expect(nameOf("'季度'")).toBe('季度');
+    expect(nameOf('季度')).toBe('季度');
+    // Truncation must not turn an interior character into a trailing quote.
+    expect(nameOf('a'.repeat(30) + "''")).toBe('a'.repeat(30));
+    // A name made only of quotes falls back instead of becoming empty.
+    expect(nameOf("'''")).toBe('业务结果');
+    expect(nameOf("'")).toBe('业务结果');
+    // Excel also rejects tabs and newlines anywhere in a sheet name.
+    expect(nameOf('销售\t汇总\n明细')).toBe('销售_汇总_明细');
+  });
 });
 
 describe('existing CSV export remains the accepted format', () => {

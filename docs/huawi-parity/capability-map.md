@@ -2,7 +2,7 @@
 
 **核心判断：18 个已知能力行中，平台对多数行有可核对代码或类似实现，但没有任何一行达到“完整等价 + 已验收”；CAP-017 报告导出依赖缺失，CAP-001 tmk-parity 与 CAP-002 domain-routing 只有名称，23 份 SKILL.md、18 个插件清单、43 个 eligible 技能均只有已知数量而非完整名单。** 本文件只做静态证据对照，不声称测试已执行、不访问客户/生产/网络。
 
-- 任务：HW-027a，隔离分支 `feat/huawi-capability-inventory-20261128`，固定基线 `2c330bfd9a05bce9ca16b01ba46ba31af2c8da7a`。
+- 任务：HW-027a，隔离分支 `feat/huawi-capability-inventory-20261128`，固定基线 `2c330bfd9a05bce9ca16b01fa46ba31af2c8da7a`。
 - 输入：`docs/huawi-parity/capability-map-contract.md`（有界、已脱敏合同，不是客户导出）。
 - 机器可读文件：[`capability-map.json`](capability-map.json)。
 - 本任务未运行测试；第 8 节给出 lead 可独立执行的验证命令与断言。
