@@ -296,8 +296,11 @@ def fork_message(history, cid, *, citations=(), role="assistant", run_id=None):
     return message_id
 
 
-def seed_fork(history, child, boundary):
-    history.service.db.execute("INSERT INTO conversation_forks VALUES(?,?)", (child, boundary))
+def seed_fork(history, child, boundary, *, parent=None, boundary_run=None):
+    history.service.db.execute(
+        "INSERT INTO conversation_forks(conversation_id,inherited_through_id,"
+        "parent_conversation_id,boundary_run_id) VALUES(?,?,?,?)",
+        (child, boundary, parent, boundary_run))
     history.service.db.execute(
         "UPDATE conversations SET runtime_type='harness',harness_session_id=? WHERE id=?",
         (f"workspace-{child}", child),
@@ -323,20 +326,42 @@ def test_seeded_fork_rechecks_the_copied_parent_receipt_until_session_replacemen
     assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a citation-less fork child has no persisted parent-conversation link; "
-           "closing this needs the integration proposal in HANDOFF.md")
 def test_seeded_fork_without_citation_cannot_recheck_a_source_less_parent_result(history):
     rid = completed_run(history)
     history.service.db.event(rid, "tool.completed", host_event(history.first, []))
     child = conversation_for(history.service, history.owner["id"], history.assistant)
-    seed_fork(history, child, fork_message(history, child))
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=rid)
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
     revoke(history, history.first)
     with pytest.raises(AppError) as error:
         require_readable_receipt_history(history.service, child, history.owner["id"])
     assert (error.value.status, error.value.code) == (
         409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")
+
+
+def test_linked_fork_after_reset_drops_the_parent_chain(history):
+    rid = completed_run(history)
+    history.service.db.event(rid, "tool.completed", host_event(history.first, []))
+    child = conversation_for(history.service, history.owner["id"], history.assistant)
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=rid)
+    revoke(history, history.first)
+    history.service.db.execute(
+        "UPDATE conversations SET native_epoch=native_epoch+1,harness_session_id=? WHERE id=?",
+        (uid(), child))
+    # A reset replaces the seeded session, so the inherited parent history is
+    # gone; refusing here would be a false denial, not a safety win.
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
+
+
+def test_linked_fork_inherits_parent_runs_up_to_the_boundary_only(history):
+    boundary_rid = completed_run(history)
+    history.service.db.event(boundary_rid, "tool.completed", host_event(history.first, []))
+    child = conversation_for(history.service, history.owner["id"], history.assistant)
+    seed_fork(history, child, fork_message(history, child), parent=history.cid, boundary_run=boundary_rid)
+    later = completed_run(history)
+    history.service.db.event(later, "tool.completed", host_event(history.second, []))
+    revoke(history, history.second)
+    assert require_readable_receipt_history(history.service, child, history.owner["id"]) is None
 
 
 @pytest.mark.parametrize("case", [

@@ -17,8 +17,9 @@ _BUSINESS_RESULTS = """
         WHERE c.id = :conversation AND c.user_id = :user
           AND COALESCE(json_extract(r.execution_meta, '$.native_epoch'), 0) = c.native_epoch
         UNION
-        -- save_fork copies only authorized citations, without duplicating runs.
-        -- A reset replaces the fork's seeded session, so its old copies no longer apply.
+        -- Legacy forks saved before the parent link was persisted fall back to
+        -- their copied citations.  A reset replaces the fork's seeded session,
+        -- so its old copies no longer apply.
         SELECT DISTINCT origin.run_id
         FROM conversations child
         JOIN conversation_forks f ON f.conversation_id = child.id
@@ -31,6 +32,24 @@ _BUSINESS_RESULTS = """
         WHERE child.id = :conversation AND child.user_id = :user
           AND child.harness_session_id = 'workspace-' || child.id
           AND m.run_id IS NULL AND m.role = 'assistant' AND parent.assistant_id = child.assistant_id
+        UNION
+        -- Forks created after the parent link was persisted inherit every
+        -- parent run up to the exact boundary run, without depending on copied
+        -- citations: a source-less parent result carries no citation to copy.
+        -- A reset replaces the fork's seeded session and cuts the parent chain,
+        -- so the parent runs are no longer candidates after a reset.
+        SELECT pr.id
+        FROM conversations child
+        JOIN conversation_forks f ON f.conversation_id = child.id
+        JOIN conversations parent ON parent.id = f.parent_conversation_id AND parent.user_id = child.user_id
+        JOIN runs boundary_run ON boundary_run.id = f.boundary_run_id AND boundary_run.conversation_id = parent.id
+        JOIN runs pr ON pr.conversation_id = parent.id AND pr.user_id = child.user_id
+             AND pr.rowid <= boundary_run.rowid
+             AND COALESCE(json_extract(pr.execution_meta, '$.native_epoch'), 0) =
+                 COALESCE(parent.native_epoch, 0)
+        WHERE child.id = :conversation AND child.user_id = :user
+          AND child.harness_session_id = 'workspace-' || child.id
+          AND parent.assistant_id = child.assistant_id
     )
     SELECT e.run_id, e.id, e.data
     FROM candidate_runs r JOIN events e ON e.run_id = r.run_id AND e.type = 'tool.completed'
