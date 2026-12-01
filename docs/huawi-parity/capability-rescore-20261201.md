@@ -47,7 +47,7 @@
 |---|---|
 | 覆盖状态变化 | **0 行** |
 | 证据等级变化 | **0 行** |
-| 缺口描述收窄 | 3 行（CAP-003 / CAP-004 / CAP-005） |
+| 缺口描述收窄 | **4 行**：CAP-003 / 004 / 005（同一份 D01 代码）+ CAP-009（措辞修正，见 4.1） |
 | 完整等价且已验收 | **0 / 18** |
 
 分布与基线逐项一致：partial 9、analogue_only 7、absent 1、unknown 1；证据等级 A/B/C/D/E = 0/8/3/7/0。
@@ -61,6 +61,23 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 | CAP-003 | `_request:34` 逐键校验 dataset/select/filters/group_by/order_by/page/rows/include_total 七键 | 有一条精确的请求形状合同 | 只覆盖计数一条路径；无全 dataset 发布字段合同；无统一 describe/query/call 面 |
 | CAP-004 | `project_count_receipt:71` 对无过滤/无分组/无排序/page=1 的 count 与 count_distinct 严格绑定（别名唯一、一行、0..2^53-1 整数、零计数合法） | 无分组计数有了可判定的合同 | 分组聚合仍无合同（`count_receipt_absence:227` 回 `grouped_count_requires_grouped_result_contract`）；分页完整性无枚举证明 |
 | CAP-005 | `count_receipt_absence:197` 输出 `huawi-count-receipt-absence/v1` 固定原因码，且不产卡 | 多了一种可判定的响应形状 | 分组聚合响应合同未证 |
+
+### 4.1 CAP-009 的缺口描述修正（状态与等级不变）
+
+第二批次之后又补查到一个直接影响 CAP-009 措辞的模块：`server/app/manual_knowledge.py`（首提交 `d5a808c`，2026-11-30，**基线之后新增**）。
+
+| 项 | 实读 |
+|---|---|
+| `ApprovedManual` | `:16`，只接受已批准的手册修订（`kb_id`/`document_id`/`version`/`sha256`） |
+| `lookup_manual` | `:170`，离线规程查找 |
+| `_missing_guidance` | `:92`，无答案时的固定处理分支 |
+| 接线情况 | **全仓无运行时引用**：除自身与 `server/tests/test_manual_knowledge.py`、`test_manual_knowledge_boundaries.py` 外，没有任何路由或工具注册它；模块 docstring 明确"not registered as a workspace tool and never creates a public source card" |
+
+因此缺口描述从"平台侧只有 `skills.py:assistant_skills` 那种返回 Skill 说明"改为：
+
+> 平台侧已有离线规程查找的实现与两份测试（`manual_knowledge.py:170 lookup_manual`），但按设计不注册为工作区工具，全仓无运行时接线；CAP-009 仍卡在客户源资产（MI-007：system-manual-qa 的 SKILL.md 与知识来源）未恢复。
+
+**状态与等级不动**：仍是 `analogue_only` / `D`。平台侧更像，不等于更等价——这一条正是本次重评要防的那个误判。
 
 ## 5. 基线记录的三处缺陷
 
@@ -83,16 +100,25 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 - 它自带的 `reference_integrity_command` 只断言“文件存在”和“符号名出现在文件里”，**不比对行号**，所以会一直通过。
 - 结论：引用 JSON 的 `line` 一律按“11-28 快照”理解；本文件的行号取自 `68988c6` 实读，两者不要混用。
 
-### 5.3 基线漏登了两个当时已存在的模块
+### 5.3 基线表的穷举性不成立：5 个漏扫，4 个新增
 
-| 模块 | 首提交 | 基线 `2c330bf` 时是否存在 | 基线是否登记 |
+`server/app` 共 **137** 个 `.py` 模块，基线表实际引用 **22** 个（`capability-map.json` 的 64 条 `platform_implementation` 去重后 23 个文件，其中 1 个是 `.md`）。逐一核对未引用模块后，与能力相关的有 9 个：
+
+| 模块 | 首提交 | 基线 `2c330bf` 时 | 性质 |
 |---|---|---|---|
-| `server/app/message_queue.py` | `a38191c` 2026-11-15 | **存在** | 未登记 |
-| `server/app/kaiwu_platform_export.py` | `834a764` 2026-11-22 | **存在** | 未登记 |
-| `server/app/huawi_aggregate_receipt.py` | `017ce97` 2026-11-28 | 不存在（晚于 16:33 快照） | 不适用 |
-| `server/app/huawi_matrix_projection.py` | `2b33de5` 2026-11-29 | 不存在 | 不适用 |
+| `server/app/message_queue.py` | `a38191c` 2026-11-15 | **存在** | 基线漏扫 |
+| `server/app/evidence.py` | `30615ce` 2026-11-06 | **存在** | 基线漏扫 |
+| `server/app/capability_receipts.py` | `f3f8807` 2026-11-14 | **存在** | 基线漏扫 |
+| `server/app/kaiwu_platform_export.py` | `834a764` 2026-11-22 | **存在** | 基线漏扫 |
+| `server/app/conversation_schedules.py` | `834a764` 2026-11-22 | **存在** | 基线漏扫 |
+| `server/app/huawi_aggregate_receipt.py` | `017ce97` 2026-11-28 | 不存在（晚于 16:33 快照） | 基线后新增 |
+| `server/app/sdk_business_bridge.py` | `017ce97` 2026-11-28 | 不存在 | 基线后新增 |
+| `server/app/huawi_matrix_projection.py` | `2b33de5` 2026-11-29 | 不存在 | 基线后新增 |
+| `server/app/manual_knowledge.py` | `d5a808c` 2026-11-30 | 不存在 | 基线后新增 |
 
-这四个模块在 `capability-map.md` 与 `capability-map.json` 中命中数均为 0。前两个是**基线漏扫**，后两个是**基线之后新增**——两种性质不同，不能一并说成“新增能力”。
+**基线表引用 22 / 137 个模块，穷举性未经证明；已知漏扫 5 个，是否还有未发现的不作保证。** 这是本次重评对客户侧最有价值的一条：它解释了为什么"18 行 0 升级"不等于"平台没变化"，也解释了为什么现在还不能报进度——分母本身就不是一个可核验的完备集。
+
+漏扫与新增是两种不同性质：漏扫说明基线的扫描方法有缺口，新增说明代码在基线之后继续演进。两者不能合并叙述。
 
 ## 6. 附录：18 行分母未覆盖的对象
 
@@ -100,10 +126,14 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 
 | 对象 | 证据 | 性质 |
 |---|---|---|
-| `huawi-matrix-projection/v1` | `huawi_matrix_projection.py:478` 字面量、`:531 matrix_receipt_metadata`、`runtime.py:155` 调用；首提交 `2b33de5`（2026-11-29） | **基线之后新增**，18 行未覆盖 |
-| `huawi-count-receipt-absence/v1` | `huawi_aggregate_receipt.py:197` | 基线之后新增，同上 |
-| `message_queue`（会话内排队派发） | `message_queue.py:26 MessageQueue`；首提交 2026-11-15 | **基线漏登**，非新增 |
-| `kaiwu_platform_export`（设备→管理员一次性交接） | `kaiwu_platform_export.py:99 create_kaiwu_platform_export_router`；首提交 2026-11-22 | **基线漏登**，非新增 |
+| `huawi-count-receipt-absence/v1` | `huawi_aggregate_receipt.py:197`；首提交 `017ce97` | 基线后新增 |
+| `huawi-matrix-projection/v1` | `huawi_matrix_projection.py:478` 字面量、`:531 matrix_receipt_metadata`、`runtime.py:155` 调用；首提交 `2b33de5` | 基线后新增 |
+| `sdk-business-bridge` | `sdk_business_bridge.py`；首提交 `017ce97` | 基线后新增 |
+| 离线规程查找 | `manual_knowledge.py:170 lookup_manual`；首提交 `d5a808c` | 基线后新增（CAP-009 邻近，见 4.1） |
+| `message_queue`（会话内排队派发） | `message_queue.py:26 MessageQueue`；首提交 `a38191c` | **基线漏扫** |
+| `kaiwu_platform_export`（设备→管理员一次性交接） | `kaiwu_platform_export.py:99 create_kaiwu_platform_export_router`；首提交 `834a764` | **基线漏扫** |
+| `conversation_schedules`（定时跑会话） | 首提交 `834a764`；不向任何人生成提醒或外部消息 | **基线漏扫**（CAP-018 邻近，结论不变） |
+| `evidence` / `capability_receipts` | 首提交 `30615ce` / `f3f8807` | **基线漏扫**；是否构成 CAP-003/005 的新证据待读 |
 
 矩阵投影是继 count receipt 之后第二条 canonical 投影路径，运行时在 count 投影返回空后回落调用它（`runtime.py:150-158`）。它没有对应的 CAP 行，说明 18 行分母本身已经落后于代码——这是方法学问题，必须在下次基线重建时处理，不能塞进某一行的证据里。
 
@@ -135,6 +165,7 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 | “这两天又合了不少代码，复刻进度应该更高了” | **不成立**：18 行里 0 行升级 |
 | “平台能力已经在稳步逼近原生” | 只在“把已有部分实现做扎实”这一层成立，不构成等价证明 |
 | “复刻进度可以靠内部迭代解释” | **不成立**：只能靠拿到真实 MCP 地址、业务样本与基线后逐行验收 |
+| “18 行就是客户能力的完整清单” | **不成立**：基线只引用 137 个模块中的 22 个，已确认漏扫 5 个，穷举性未证明 |
 
 TODO 第 3 项（真实客户 MCP 地址/鉴权/工具清单/样本/基线未取得）仍是唯一的验收阻塞项，本次重评没有改变它。
 
