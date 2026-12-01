@@ -51,27 +51,6 @@ class Settings:
     harness_goal_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_GOAL_STATE_ENABLED", "false").lower() == "true")
     # Owner-only native Team projection; no providers or model tools mounted.
     harness_team_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_TEAM_STATE_ENABLED", "false").lower() == "true")
-    # Owner-only read-only status for the official process-local Jobs and
-    # Terminal registries of one exact idle native session. This mounts the
-    # registry services only: no job producer, PTY backend, shell, tool or
-    # model permission is added by this switch.
-    harness_native_state_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_STATE_ENABLED", "false").lower() == "true")
-    # Separate, default-off native Jobs *start admission*. When on, the host
-    # records one owner-bound, canonical start intent against an already granted
-    # ``native_jobs_start`` approval. The intent is deliberately non-executing:
-    # no job, PTY, shell, process, provider or model request is started, and a
-    # dispatch attempt fails closed until every writer has an exact
-    # exit/containment proof and an authoritative producer exists (P2-003af).
-    # Enabling it requires AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable.
-    harness_native_jobs_start_admission_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED", "false").lower() == "true")
-    # Separate, default-off *actual approval request* entry for the canonical
-    # ``native_jobs_start`` intent. It creates only a pending dual-admin
-    # approval through the existing high-risk policy and decision API. When
-    # enabled, the start route additionally requires the approval to be bound
-    # to an exact ``native_jobs_approval_request`` row, so a legacy or
-    # alternate approval path cannot be substituted. Requires the start
-    # admission switch and AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable.
-    harness_native_jobs_approval_request_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED", "false").lower() == "true")
     # Separate, default-off task lifecycle (enable/create/claim/complete) on the
     # official Team board. It is metadata-only: no model turn, subagent spawn,
     # shell, provider or business write is mounted by this switch.
@@ -290,13 +269,6 @@ class Settings:
     mem0_top_k: int = field(default_factory=lambda: int(os.getenv("AGENT_MEM0_TOP_K", "5")))
     mem0_threshold: float = field(default_factory=lambda: float(os.getenv("AGENT_MEM0_THRESHOLD", "0.0")))
     mem0_max_context_bytes: int = field(default_factory=lambda: int(os.getenv("AGENT_MEM0_MAX_CONTEXT_BYTES", "16384")))
-    # Strict native Jobs deployment-mode expectation for the native Harness
-    # creation path. Unset (the default) means legacy-compatible: an unmigrated
-    # database with no marker table keeps the existing behavior, while a
-    # durable marker still fails closed. An explicit "legacy"/"durable" value
-    # requires an already-initialized, valid marker; any other value is refused
-    # at startup. This setting never bootstraps or changes a mode.
-    native_jobs_deployment_mode: str = field(default_factory=lambda: os.getenv("AGENT_NATIVE_JOBS_DEPLOYMENT_MODE", "").strip().lower())
 
     def __post_init__(self) -> None:
         if self.kaiwu_assist_control_origin:
@@ -320,32 +292,6 @@ class Settings:
             raise ValueError("AGENT_RUNTIME_TYPE must be claude or harness")
         self.runtime_type = self.runtime_type.strip().lower()
         self.deployment_mode = valid_deployment_mode(self.deployment_mode)
-        # Explicit native Jobs deployment configuration is strict. An absent
-        # value is the legacy-compatible default, not an implicit bootstrap.
-        native_mode = self.native_jobs_deployment_mode
-        if not isinstance(native_mode, str) or native_mode.strip().lower() not in {"", "legacy", "durable"}:
-            raise ValueError(
-                "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE must be unset, legacy or durable")
-        self.native_jobs_deployment_mode = native_mode.strip().lower()
-        # Start admission is a durable-only opt-in. A legacy or absent marker
-        # must never mount the admission seam, even though it is non-executing.
-        if (self.harness_native_jobs_start_admission_enabled
-                and self.native_jobs_deployment_mode != "durable"):
-            raise ValueError(
-                "AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED requires "
-                "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable")
-        # The actual approval-request entry feeds the start admission. It is a
-        # durable-only opt-in and never exists without the admission switch it
-        # is bound to.
-        if self.harness_native_jobs_approval_request_enabled:
-            if self.native_jobs_deployment_mode != "durable":
-                raise ValueError(
-                    "AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED requires "
-                    "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable")
-            if not self.harness_native_jobs_start_admission_enabled:
-                raise ValueError(
-                    "AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED requires "
-                    "AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED=true")
         # The task lifecycle is a narrower opt-in on top of the native Team
         # projection. Never let it mount a mutation seam while the reviewed
         # read-only service is off.

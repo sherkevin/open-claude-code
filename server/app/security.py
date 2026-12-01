@@ -101,14 +101,6 @@ def tool_risk_profile(tool_name: str) -> dict[str, object]:
     if tool_name == "mcp__workspace__memory_write":
         return {"risk_level": "medium", "approval_policy": "user_confirmation",
                 "impact": "完整内容须所属用户人工审阅；本轮成功并关闭执行器后才提交记忆并隔离旧上下文"}
-    if tool_name == "native_jobs_start":
-        # Canonical, non-executing native Jobs start intent.  It is not a model
-        # tool; the approval-request seam uses this profile so the existing
-        # dual-admin policy accepts and snapshots the request.  Even when
-        # allowed, dispatch remains unavailable until a producer and exact
-        # containment proof exist.
-        return {"risk_level": "high", "approval_policy": "dual_admin",
-                "impact": "启动受双人审批的原生任务意图；当前只记录非执行准入，不创建进程或任务"}
     if tool_name == "mcp__workspace__generate_xlsx":
         return {
             "risk_level": "medium",

@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .context import context_binding, harness_context_receipt, harness_context_snapshot, save_context
 from .db import dump, offload, offload_write, uid
@@ -540,8 +540,6 @@ class HarnessRuntime(WorkspaceRuntime):
             system_prompt += "\n\n" + WEB_READ_GUIDANCE + "。"
         if "delegate_tasks" in tool_names:
             system_prompt += DELEGATE_TASKS_GUIDANCE
-        native_state = (settings.harness_native_state_enabled
-                        and not self.subagent_child_id and not self.service.policy.is_trial)
         profile = write_profile(
             profile_root=private, source_dir=source, cwd=root, session_id=self.session_id,
             system_prompt=system_prompt,
@@ -551,7 +549,6 @@ class HarnessRuntime(WorkspaceRuntime):
             tools=tools, max_steps=self.config.get("worker_max_steps", settings.max_turns),
             team_state=settings.harness_team_state_enabled and not self.subagent_child_id and not self.service.policy.is_trial,
             team_tasks=settings.harness_team_tasks_enabled and not self.subagent_child_id and not self.service.policy.is_trial,
-            jobs_state=native_state, terminal_state=native_state,
             tool_timeout_ms=(settings.approval_seconds + 60) * 1000,
             delegation_timeout_ms=(self.service.subagents.delegation_timeout() * 1000
                                    if "delegate_tasks" in tool_names else None),
@@ -1252,51 +1249,6 @@ class HarnessRuntime(WorkspaceRuntime):
         if receipt.sessionId!=self.session_id:
             raise AppError(502,"TEAM_RECEIPT_INVALID","任务板回执与会话不匹配")
         return {"board":receipt.board.model_dump(exclude_none=True),"execution_enabled":False}
-
-    async def native_state(self):
-        """Read live-only Jobs/Terminal status for this exact idle session.
-
-        The Node seam binds both registries to the live Agent it created for
-        ``self.session_id``. The host then independently revalidates that both
-        receipts target this session, are fresh, are available and are not an
-        empty substitute for an unavailable service. No job, PTY, shell or
-        model request is started; empty output is not treated as proof that a
-        process exited or that work completed durably.
-        """
-        from .conversation_native_state import native_state_view
-        from .harness_native_state import JobsStateReceipt, TerminalStateReceipt
-
-        if (self.subagent_child_id or self.current_run
-                or not self.service.settings.harness_native_state_enabled
-                or self.service.policy.is_trial):
-            raise AppError(409, "NATIVE_STATE_SESSION_BUSY", "原生任务状态仅支持空闲主会话")
-        client = self.client
-        if client is None:
-            raise AppError(503, "NATIVE_STATE_RUNTIME_UNAVAILABLE", "原生任务状态运行器不可用")
-        params = {"sessionId": self.session_id}
-        try:
-            jobs = await asyncio.to_thread(
-                client.request, "workspace/jobs-state", params,
-                response_model=JobsStateReceipt, timeout_seconds=30)
-            terminals = await asyncio.to_thread(
-                client.request, "workspace/terminal-state", params,
-                response_model=TerminalStateReceipt, timeout_seconds=30)
-        except ValidationError:
-            raise AppError(502, "NATIVE_STATE_RECEIPT_INVALID",
-                           "原生任务状态回执格式无效") from None
-        except Exception as exc:
-            # Only our pinned Node seam's own projection rejection is a receipt
-            # failure. Transport/session/service failures stay explicitly
-            # unavailable; neither path is reported as an empty registry.
-            text = f"{getattr(exc, 'message', '')} {exc}"
-            if ("Invalid jobs projection" in text or "Invalid terminal projection" in text
-                    or "exceeds host limit" in text):
-                raise AppError(502, "NATIVE_STATE_RECEIPT_INVALID",
-                               "原生任务状态回执格式无效") from None
-            raise AppError(503, "NATIVE_STATE_UNAVAILABLE",
-                           "原生任务状态服务不可用，未返回可核验状态") from None
-        return native_state_view(jobs, terminals, session_id=self.session_id,
-                                 now_ms=int(time.time() * 1000))
 
     @staticmethod
     def _team_task_error(exc):

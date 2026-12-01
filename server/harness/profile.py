@@ -150,8 +150,6 @@ def write_profile(
     goal_execution: dict | None = None,
     goal_attempt_endpoint: str | None = None,
     team_tasks: bool = False,
-    jobs_state: bool = False,
-    terminal_state: bool = False,
 ) -> dict:
     """Write one locked profile and return dsh arguments and SDK initialize data.
 
@@ -245,8 +243,6 @@ def write_profile(
         raise ValueError("Team state switch must be boolean")
     if type(team_tasks) is not bool:
         raise ValueError("Team task switch must be boolean")
-    if type(jobs_state) is not bool or type(terminal_state) is not bool:
-        raise ValueError("Native state switches must be boolean")
     if team_tasks and not team_state:
         # The mutation seam is always narrower than the reviewed read-only
         # service. It cannot compose without that service.
@@ -259,21 +255,6 @@ def write_profile(
         startup = next(index for index, (identifier, _) in enumerate(modules)
                        if identifier == "sdk-app-startup")
         modules.insert(startup, ("goal-round-driver", "goal/goal-round-driver"))
-    if jobs_state or terminal_state:
-        # Service-only composition. jobs-local refuses start() without a
-        # controller and terminal refuses spawn() without a backend; neither
-        # tool-jobs, tool-terminal, terminal-bash, subprocess nor sandbox is
-        # mounted here. This exposes read-only process-local state, not command
-        # execution.
-        startup = next(index for index, (identifier, _) in enumerate(modules)
-                       if identifier == "sdk-app-startup")
-        additions = []
-        if jobs_state:
-            additions.append(("jobs-local", "jobs/jobs-local"))
-        if terminal_state:
-            additions.append(("terminal", "terminal/terminal"))
-        for offset, entry in enumerate(additions):
-            modules.insert(startup + offset, entry)
     modules += ((
         ("team-subagent-service", "subagent/subagent"),
         ("team-state-service", "team/agent-team"),
@@ -342,8 +323,6 @@ def write_profile(
             "toolTimeoutMs": tool_timeout_ms, "sourceCommit": PINNED_COMMIT,
             **({"teamState": True} if team_state else {}),
             **({"teamTasks": True} if team_tasks else {}),
-            **({"jobsState": True} if jobs_state else {}),
-            **({"terminalState": True} if terminal_state else {}),
             **({"delegationTimeoutMs": delegation_timeout_ms} if delegation_timeout_ms is not None else {}),
             **({"goalRound": {
                 "goalId": goal_round["goal_id"],

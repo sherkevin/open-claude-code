@@ -5,7 +5,6 @@ import anyio
 import contextlib
 import dataclasses
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -14,7 +13,6 @@ import secrets
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 
 from .db import dump, now, offload, offload_write, shielded, uid
@@ -956,57 +954,11 @@ class SDKRuntime(WorkspaceRuntime):
             self.client = None
 
 
-class NativeRuntimeFence:
-    """Same-host proof gate for one runtime whose process exit is unproven.
-
-    ``runtime`` and ``process`` are the exact objects observed when the actor
-    failed to close or reap.  Recovery is allowed only when that same runtime
-    still owns that same process object *and* its own
-    ``require_process_reaped`` check passes.  Elapsed time, an empty live
-    registry, a new runtime or ``owned_process is None`` are not proof.
-
-    ``claim`` is the exact durable writer claim bound to that same runtime, or
-    ``None`` for a legacy/no-claim runtime.  It is kept at the manager so it
-    survives actor retirement; the same proof that admits a later attempt also
-    authorizes releasing exactly this claim.  A claim is never rebound to a
-    replacement runtime.
-
-    The fence is intentionally in-process only.  A host restart destroys it
-    and the exact identity together; a restarted host cannot prove that the
-    previous child exited and must not infer it from empty state.  Cross-host
-    restart recovery is therefore out of scope (no durable lifecycle
-    migration is added here).
-    """
-
-    __slots__ = ("runtime", "process", "claim")
-
-    def __init__(self, runtime, claim=None):
-        self.runtime = runtime
-        self.process = getattr(runtime, "owned_process", None)
-        self.claim = claim
-
-    def proven_exited(self) -> bool:
-        if self.runtime is None or self.process is None:
-            return False
-        try:
-            SessionActor._require_native_process_exit(self.runtime, self.process)
-        except Exception:
-            return False
-        return True
-
-
 class SessionActor:
     def __init__(self, manager, conversation_id):
         self.manager, self.service, self.conversation_id = manager, manager.service, conversation_id
         self.queue = asyncio.Queue()
         self.runtime = None
-        # Exact durable writer claim for this actor's current native runtime.
-        # It is committed before the runtime factory/connect and released only
-        # after the P2-003y/z exact process-exit proof for the same runtime.
-        # ``durable_runtime`` binds the claim to that exact object so a
-        # replacement runtime can never inherit the release authority.
-        self.durable_claim = None
-        self.durable_runtime = None
         self.current_run_id = None
         self.cancelled = False
         self.fingerprint = None
@@ -1038,16 +990,6 @@ class SessionActor:
         self.queue.put_nowait(item)
 
     async def ensure_runtime(self):
-        # A fenced conversation must not construct or connect a second native
-        # process until the exact fenced process has a trustworthy exit proof.
-        # When that fence also holds this conversation's exact durable claim,
-        # the proof alone is not enough: the same claim must be released first.
-        # A failed or ambiguous release keeps the fence and refuses creation.
-        fence = self.manager.require_native_runtime_clear(self.conversation_id)
-        if fence is not None:
-            released = await self.manager.release_native_runtime_fence(
-                self.conversation_id, fence)
-            self._reconcile_fenced_claim(fence, released)
         # Configuration validation rereads conversations, runs, connections,
         # assistants and skills.  Off-loop keeps that burst of SQLite reads
         # from stalling SSE and other sessions.
@@ -1056,211 +998,16 @@ class SessionActor:
         config = await offload(self.service.runtime_config, self.conversation_id)
         inventory = config.get("mcp_inventory", [])
         if self.runtime and (config["fingerprint"] != self.fingerprint or inventory != self.mcp_inventory):
-            await self._close_runtime(require_reaped=False)
+            await self.runtime.close()
+            self.runtime = None
         if self.runtime is None:
-            # Fail-closed product gate immediately before a native Harness
-            # runtime is constructed or connected. SDK/other executors and an
-            # unmigrated database (no marker table) keep their existing path.
-            # The parent actor is the only path authorized to continue under an
-            # explicit durable configuration/marker; it must acquire the
-            # durable claim before the factory and connect.
-            from .native_jobs_deployment_mode import MODE_DURABLE
-            from .native_jobs_runtime_gate import require_native_jobs_runtime_allowed
-            record = await offload(partial(
-                require_native_jobs_runtime_allowed, self.service, config,
-                allow_durable=True))
-            acquired_durable = record is not None and record.mode == MODE_DURABLE
-            if acquired_durable:
-                await self._acquire_durable_claim(record)
-            runtime = self.manager.runtime_factory(
-                self.service, self.conversation_id, config, self.approve, self.emit)
-            self.runtime = runtime
-            if acquired_durable:
-                # Never transfer an unresolved native claim to a later SDK or
-                # other non-durable runtime after a configuration change.
-                self.durable_runtime = runtime
+            self.runtime = self.manager.runtime_factory(self.service, self.conversation_id, config, self.approve, self.emit)
             self.fingerprint = config["fingerprint"]
             self.mcp_inventory = inventory
             await self.runtime.connect()
         if self.current_run_id:
             for source in config.get("mcp_unavailable", []):
                 await self.emit("mcp.unavailable", source)
-
-    async def _acquire_durable_claim(self, record):
-        """Commit this conversation's durable claim before any runtime work.
-
-        The claim transaction re-validates the authoritative deployment
-        mode/fence atomically with the admission write.  A cancellation after
-        the commit is never followed by a release here: the row stays active
-        and every retry is refused before the factory/connect, so no second
-        process can be spawned.
-        """
-        if self.durable_claim is not None:
-            from .native_jobs_writer_lifecycle import ERROR_UNRESOLVED
-            raise AppError(503, ERROR_UNRESOLVED,
-                           "此会话上一笔原生执行尚未确认退出，执行器暂不可用")
-        from .native_jobs_writer_lifecycle import acquire_durable_claim
-        holder = {}
-        try:
-            claim = await offload_write(partial(
-                acquire_durable_claim, self.service, self.conversation_id,
-                fence=record.fence, holder=holder))
-        except BaseException:
-            if holder:
-                # The transaction committed but this actor was cancelled before
-                # it could adopt the claim.  A process may have been started:
-                # never release it from the cancellation path.
-                log.warning(
-                    "Native Jobs durable claim committed but was not adopted "
-                    "for conversation %s; the admission stays active",
-                    self.conversation_id)
-            raise
-        self.durable_claim = claim
-        self.durable_runtime = None
-
-    async def _release_durable_claim(self, runtime):
-        """Release this actor's exact claim after a verified close only.
-
-        The caller has already passed the exact captured-process exit proof.
-        A failed release keeps the row active and therefore blocks every later
-        claim; this method never retries, expires or deletes it.
-        """
-        claim = self.durable_claim
-        if claim is None or self.durable_runtime is not runtime:
-            return
-        from .native_jobs_writer_lifecycle import release_durable_claim
-        try:
-            result = await offload_write(release_durable_claim, self.service, claim)
-        except Exception:
-            log.warning(
-                "Native Jobs durable claim release failed for conversation %s; "
-                "the admission stays active", self.conversation_id)
-            return
-        if result.released:
-            self.durable_claim = None
-            self.durable_runtime = None
-            return
-        log.warning(
-            "Native Jobs durable claim was not released for conversation %s "
-            "(%s); the admission stays active",
-            self.conversation_id, result.outcome)
-
-    async def _close_runtime(self, *, require_reaped: bool):
-        """Close this actor's runtime and fence an unproven process exit.
-
-        The exact runtime and process objects are retained by the manager, so
-        dropping the actor reference cannot admit a replacement process.  A
-        close error is fenced when this runtime actually spawned a native
-        process.  The same proof is required on ordinary close, cancellation,
-        context, fork, fingerprint-change and retirement paths -- not only on
-        the paths that already pass ``require_reaped=True``.
-
-        ``owned_process is None`` means no native process was ever spawned by
-        this runtime.  That keeps legacy SDK behavior and is never turned into
-        a synthetic exit receipt.  A missing, false, asynchronous or replaced
-        proof is unproven: the exact captured process is fenced and the close
-        raises instead of silently discarding the runtime.
-
-        ``require_reaped`` is retained for existing callers; it no longer
-        decides whether a spawned process needs proof, and it cannot create an
-        identity for a runtime that never spawned one.
-        """
-        runtime, self.runtime = self.runtime, None
-        if runtime is None:
-            return
-        # Capture the exact child identity before close can clear or replace
-        # the runtime's own reference.
-        process = getattr(runtime, "owned_process", None)
-        try:
-            await runtime.close()
-            current = getattr(runtime, "owned_process", None)
-            if process is None:
-                # An aborted connect may publish the child only in close().
-                process = current
-            elif current is not process:
-                # A replacement or cleared identity cannot inherit the exit
-                # proof of the process this actor actually owned.
-                raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                               "执行进程尚未确认退出，会话暂时不可用")
-            if process is not None:
-                self._require_native_process_exit(runtime, process)
-        except BaseException:
-            # Retain an exact spawned process even when close itself failed.
-            # No spawned process means no exit receipt to invent, so legacy
-            # SDK/no-spawn runtimes keep their previous behavior.
-            if process is None:
-                process = getattr(runtime, "owned_process", None)
-            if process is not None:
-                self._fence_native_runtime(runtime, process)
-            raise
-        if process is not None:
-            # The exact captured process object passed ``require_process_reaped``:
-            # this is the only path that may release the exact durable claim.
-            # ``process is None`` means no process was ever observed, which is
-            # never treated as an exit proof.
-            await self._release_durable_claim(runtime)
-
-    @staticmethod
-    def _require_native_process_exit(runtime, process):
-        """Require this exact process's own explicit exit proof."""
-        check = getattr(runtime, "require_process_reaped", None)
-        if (process is None or getattr(runtime, "owned_process", None) is not process
-                or not callable(check)):
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "执行进程尚未确认退出，会话暂时不可用")
-        result = check()
-        if inspect.isawaitable(result):
-            # An asynchronous return is not an exit receipt.
-            if inspect.iscoroutine(result):
-                result.close()
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "执行进程尚未确认退出，会话暂时不可用")
-        if result is not None and result is not True:
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "执行进程尚未确认退出，会话暂时不可用")
-        if getattr(runtime, "owned_process", None) is not process:
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "执行进程尚未确认退出，会话暂时不可用")
-
-    def _reconcile_fenced_claim(self, fence, released):
-        """Forget this actor's own claim only when the manager released it.
-
-        ``released`` is the exact object the manager released for this fence
-        after the same runtime's process proof passed.  A different claim, a
-        different runtime or a missing result leaves the actor's in-memory
-        state untouched, so an old claim can never authorize an SDK or a newly
-        constructed runtime.
-        """
-        if released is None:
-            return
-        claim = getattr(fence, "claim", None)
-        runtime = getattr(fence, "runtime", None)
-        if (released is claim and self.durable_claim is claim
-                and self.durable_runtime is runtime):
-            self.durable_claim = None
-            self.durable_runtime = None
-
-    def _fence_native_runtime(self, runtime, process):
-        """Retain the exact runtime/process/claim pair at the manager."""
-        claim = None
-        if self.durable_claim is not None and self.durable_runtime is runtime:
-            # Only the claim bound to this exact runtime may travel with the
-            # fence; a prior claim is never rebound to another runtime.
-            claim = self.durable_claim
-        if claim is None:
-            self.manager.fence_native_runtime(self.conversation_id, runtime)
-        else:
-            self.manager.fence_native_runtime(
-                self.conversation_id, runtime, claim)
-        fences = getattr(self.manager, "native_runtime_fences", None)
-        fence = fences.get(self.conversation_id) if isinstance(fences, dict) else None
-        current = getattr(runtime, "owned_process", None)
-        if (fence is not None and fence.runtime is runtime and process is not None
-                and fence.process is current):
-            # ``close`` may have replaced the runtime's own reference; the
-            # fence must keep the process this actor actually spawned.  An
-            # older fence for this runtime keeps its first captured identity.
-            fence.process = process
 
     async def context_command(self, future):
         kind = (await offload(self.service.require, "conversations", self.conversation_id)).get("runtime_type")
@@ -1271,14 +1018,16 @@ class SessionActor:
             await self.ensure_runtime()
             value = await self.runtime.context_usage()
             if getattr(self.runtime, "close_after_run", False):
-                await self._close_runtime(require_reaped=False)
+                await self.runtime.close()
+                self.runtime = None
         except Exception:
             value = await offload_write(save_context, self.service, self.conversation_id, context_snapshot(error="当前模型服务未提供可用的原生上下文统计，可稍后手动刷新", runtime_type=kind))
             if self.runtime:
                 try:
-                    await self._close_runtime(require_reaped=False)
+                    await self.runtime.close()
                 except Exception:
                     pass
+                self.runtime = None
         finally:
             self.manager.context_requests.pop(self.conversation_id, None)
             if not future.done():
@@ -1309,7 +1058,12 @@ class SessionActor:
         finally:
             try:
                 if self.runtime:
-                    await self._close_runtime(require_reaped=True)
+                    try:
+                        await self.runtime.close()
+                        if callable(getattr(self.runtime,"require_process_reaped",None)):
+                            self.runtime.require_process_reaped()
+                    finally:
+                        self.runtime=None
                 if failure is None:
                     await offload(require_session,self.service,self.conversation_id,user,session_id)
                     if not team and authorization is not None:
@@ -1335,60 +1089,6 @@ class SessionActor:
                         future.set_result(value)
                     else:
                         future.set_exception(AppError(503,"EXECUTION_STOPPED","执行服务已停止，请刷新会话状态"))
-
-    async def native_state_command(self, user, session_id, future):
-        """Read-only native status inside the reserved actor, then close it.
-
-        The exact session id is revalidated before and after the native read.
-        The runtime is closed and reaped before the maintenance reservation is
-        released so a later request cannot overlap two processes.
-        """
-        from .conversation_native_state import require_native_state_session
-
-        value = failure = None
-        try:
-            await offload(require_native_state_session, self.service,
-                          self.conversation_id, user, session_id)
-            await self.ensure_runtime()
-            await offload(require_native_state_session, self.service,
-                          self.conversation_id, user, session_id)
-            if (getattr(self.runtime, "session_id", None) != session_id
-                    or not callable(getattr(self.runtime, "native_state", None))):
-                raise AppError(503, "NATIVE_STATE_RUNTIME_UNAVAILABLE",
-                               "原生任务状态运行器不可用")
-            value = await self.runtime.native_state()
-        except AppError as error:
-            failure = error
-        except Exception:
-            failure = AppError(503, "NATIVE_STATE_UNAVAILABLE",
-                               "原生任务状态暂不可核验，请稍后刷新")
-        finally:
-            try:
-                if self.runtime:
-                    # A close or reap failure installs a manager-level fence
-                    # before the reservation is released, so a later GET, run
-                    # or maintenance path cannot construct a second runtime.
-                    await self._close_runtime(require_reaped=True)
-                if failure is None:
-                    # Archive, ownership or session changes during the read
-                    # still invalidate this observation.
-                    await offload(require_native_state_session, self.service,
-                                  self.conversation_id, user, session_id)
-            except AppError as error:
-                failure = error
-            except Exception:
-                failure = AppError(503, "NATIVE_STATE_UNAVAILABLE",
-                                   "原生任务状态暂不可核验，请稍后刷新")
-            finally:
-                self.manager.goal_requests.pop(self.conversation_id, None)
-                if not future.done():
-                    if failure is not None:
-                        future.set_exception(failure)
-                    elif value is not None:
-                        future.set_result(value)
-                    else:
-                        future.set_exception(AppError(
-                            503, "EXECUTION_STOPPED", "执行服务已停止，请刷新会话状态"))
 
     async def team_task_command(self, request, user, session_id, future, operation_id):
         """One owner-approved native Team board mutation, never a model turn.
@@ -1436,11 +1136,15 @@ class SessionActor:
             close_failed = False
             if self.runtime:
                 try:
-                    await self._close_runtime(require_reaped=True)
+                    await self.runtime.close()
+                    if callable(getattr(self.runtime, "require_process_reaped", None)):
+                        self.runtime.require_process_reaped()
                 except Exception:
                     close_failed = True
                     log.warning("Team task runtime close failed for %s",
                                 self.conversation_id)
+                finally:
+                    self.runtime = None
             if not confirmed and failure is not None:
                 try:
                     if native_attempted and not is_controlled_rejection(failure):
@@ -1501,7 +1205,8 @@ class SessionActor:
             await offload(clear_fork_home, self.service, child_id)
             await self.ensure_runtime()
             await self.runtime.fork_session(child_id, boundary)
-            await self._close_runtime(require_reaped=False)
+            await self.runtime.close()
+            self.runtime = None
             value = await offload_write(save_fork, self.service, self.conversation_id, child_id, body, user)
             attempted = False
             future.set_result(value)
@@ -1513,9 +1218,9 @@ class SessionActor:
         finally:
             if self.runtime:
                 try:
-                    await self._close_runtime(require_reaped=False)
-                except Exception:
-                    pass
+                    await self.runtime.close()
+                finally:
+                    self.runtime = None
             if attempted:
                 await offload(clear_fork_home, self.service, child_id)
             self.manager.fork_requests.pop(self.conversation_id, None)
@@ -1812,8 +1517,6 @@ class SessionActor:
                         await self.goal_command(*run_id[1:])
                     elif run_id[0] == "team":
                         await self.goal_command(*run_id[1:],team=True)
-                    elif run_id[0] == "native-state":
-                        await self.native_state_command(*run_id[1:])
                     elif run_id[0] == "team-task":
                         await self.team_task_command(*run_id[1:])
                     else:
@@ -1873,9 +1576,10 @@ class SessionActor:
                         # reuse that interrupted runtime for the next run.
                         if self.runtime:
                             try:
-                                await self._close_runtime(require_reaped=False)
+                                await self.runtime.close()
                             except Exception:
                                 log.warning("Canceled run runtime close failed: %s", run_id)
+                            self.runtime = None
                         continue
                     await offload_write(self.service.db.execute, "UPDATE runs SET status='running' WHERE id=?", (run_id,))
                     await self.emit("run.started", {})
@@ -1885,7 +1589,8 @@ class SessionActor:
                     if getattr(completed_runtime, "config", {}).get("runtime_type") == "harness":
                         await self.service.subagents.settle_harness_plan(run_id, cancel=self.cancelled)
                     if getattr(self.runtime, "close_after_run", False):
-                        await self._close_runtime(require_reaped=False)
+                        await self.runtime.close()
+                        self.runtime = None
                     if self.cancelled:
                         status = "cancelled"
                     if status == "succeeded":
@@ -1915,9 +1620,10 @@ class SessionActor:
                     log.warning("Run failed: %s (%s)", run_id, type(exc).__name__)
                     if self.runtime:
                         try:
-                            await self._close_runtime(require_reaped=False)
+                            await self.runtime.close()
                         except Exception:
                             pass
+                        self.runtime = None
                 finally:
                     if status != "succeeded":
                         await self.service.subagents.settle_harness_plan(run_id, cancel=True)
@@ -1941,7 +1647,7 @@ class SessionActor:
                 fork.set_exception(AppError(503, "EXECUTION_STOPPED", "执行服务停止，稍后可重新创建分支"))
             if self.runtime:
                 try:
-                    await self._close_runtime(require_reaped=False)
+                    await self.runtime.close()
                 except Exception:
                     pass
             if self.manager.actors.get(self.conversation_id) is self:
@@ -2010,119 +1716,6 @@ class RunManager:
         # previous one is still closing.
         self.retiring: set[asyncio.Task] = set()
         self.retiring_by_conversation: dict[str, asyncio.Task] = {}
-        # Same-host fences for conversations whose exact native process could
-        # not be proven exited.  These outlive the actor and are never cleared
-        # by time, empty live state, a flag change or a replacement runtime.
-        self.native_runtime_fences: dict[str, NativeRuntimeFence] = {}
-
-    def fence_native_runtime(self, conversation_id, runtime, claim=None):
-        """Retain the first exact runtime/process/claim whose exit is unproven.
-
-        The claim is the exact durable writer claim bound to this runtime (or
-        ``None`` for a legacy/no-claim runtime).  An older fence keeps its
-        first runtime identity; a later call may attach a claim only to that
-        same runtime, never to a replacement.
-        """
-        fence = self.native_runtime_fences.get(conversation_id)
-        if fence is None:
-            self.native_runtime_fences[conversation_id] = NativeRuntimeFence(
-                runtime, claim)
-            log.warning("Native runtime exit unproven for conversation %s; "
-                        "conversation fenced", conversation_id)
-            return
-        if (claim is not None and getattr(fence, "claim", None) is None
-                and getattr(fence, "runtime", None) is runtime):
-            fence.claim = claim
-
-    def require_native_runtime_clear(self, conversation_id):
-        """Admit a runtime path only after the exact fenced process exits.
-
-        This is deliberately synchronous so actor construction and
-        ``ensure_runtime`` share one gate.  A passing check is not enough to
-        forget identity: the process object must still be the one captured at
-        fence time.  No proof means every later run/maintenance path is
-        rejected; the fence never expires.
-
-        A fence without a durable claim is forgotten as soon as the proof
-        passes (the previous behavior).  A fence that also holds an exact
-        durable claim returns that fence instead: the caller must release the
-        same claim off-loop via :meth:`release_native_runtime_fence` before the
-        fence may be forgotten or a runtime may be constructed.
-        """
-        fence = self.native_runtime_fences.get(conversation_id)
-        if fence is None:
-            return None
-        if not fence.proven_exited():
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "上一执行进程尚未确认退出，会话暂时不可用")
-        if getattr(fence, "claim", None) is None:
-            self.native_runtime_fences.pop(conversation_id, None)
-            log.info("Native runtime exit proven for conversation %s; "
-                     "fence released", conversation_id)
-            return None
-        # The exact process proof passed, but the manager still owes an exact
-        # release of the durable claim bound to the same runtime.  The caller
-        # performs that write off-loop and only then may forget the fence.
-        return fence
-
-    async def release_native_runtime_fence(self, conversation_id, fence):
-        """Release only the exact durable claim held by a proven-exited fence.
-
-        ``require_native_runtime_clear`` already proved that the exact process
-        captured at fence time exited.  This method re-checks the same identity
-        and then releases exactly the claim stored with that same runtime.  Any
-        error or a stale/foreign/absent outcome retains the fence, so creation
-        stays refused and a later attempt may retry once the same proof still
-        holds.  On success the fence is forgotten and the released claim is
-        returned so an actor that still owns it can clear only that exact
-        in-memory state.  Nothing here infers an exit from time, a PID, an
-        empty registry, a flag change or a host restart.
-        """
-        if self.native_runtime_fences.get(conversation_id) is not fence:
-            # A concurrent attempt already handled (or replaced) this fence.
-            # Never report a release this caller did not verify: an actor that
-            # still holds a claim keeps it and fails closed on re-admission.
-            return None
-        claim = getattr(fence, "claim", None)
-        if claim is None:
-            self.native_runtime_fences.pop(conversation_id, None)
-            return None
-        if not fence.proven_exited():
-            raise AppError(409, "EXECUTION_RUNTIME_UNCLEAN",
-                           "上一执行进程尚未确认退出，会话暂时不可用")
-        from .native_jobs_admission import WriterClaim
-        from .native_jobs_writer_lifecycle import (
-            ERROR_UNRESOLVED,
-            release_durable_claim,
-        )
-        if type(claim) is not WriterClaim or claim.conversation_id != conversation_id:
-            raise AppError(503, ERROR_UNRESOLVED,
-                           "此会话上一笔原生执行未能精确释放，执行器暂不可用")
-        try:
-            result = await offload_write(
-                release_durable_claim, self.service, claim)
-        except Exception as exc:
-            log.warning(
-                "Native Jobs claim release for a fenced runtime failed for "
-                "conversation %s; the fence and active admission are retained",
-                conversation_id)
-            raise AppError(
-                503, ERROR_UNRESOLVED,
-                "此会话上一笔原生执行未能精确释放，执行器暂不可用") from exc
-        if not result.released:
-            log.warning(
-                "Native Jobs claim release for a fenced runtime was not exact "
-                "for conversation %s (%s); the fence and admission are retained",
-                conversation_id, result.outcome)
-            raise AppError(
-                503, ERROR_UNRESOLVED,
-                "此会话上一笔原生执行未能精确释放，执行器暂不可用")
-        if self.native_runtime_fences.get(conversation_id) is fence:
-            self.native_runtime_fences.pop(conversation_id, None)
-            log.info("Native runtime exit proven and exact durable claim "
-                     "released for conversation %s; fence released",
-                     conversation_id)
-        return claim
 
     def _retire(self, actor):
         task = actor.task
@@ -2208,10 +1801,6 @@ class RunManager:
             await asyncio.sleep(1)
 
     def actor_for(self, conversation_id):
-        # Check the fence before idle eviction or actor construction: both a
-        # retiring actor and a brand-new one must be unable to reopen this
-        # conversation while the prior exact process is unproven.
-        self.require_native_runtime_clear(conversation_id)
         retiring = self.retiring_by_conversation.get(conversation_id)
         if retiring is not None and not retiring.done():
             # The previous actor for this exact conversation is still closing
@@ -2323,25 +1912,6 @@ class RunManager:
         actor.enqueue(("team",{"action":"get"},user,row["harness_session_id"],future))
         return await asyncio.shield(future)
 
-    async def native_state(self, conversation_id, user):
-        """Read live-only native Jobs/Terminal status through the session actor.
-
-        This reuses the same single maintenance reservation as the read-only
-        Team and Goal state paths (``goal_requests``), so a read is serialized
-        with archive, memory mutation and run/authorization changes. No new
-        lease, lifecycle or supervisor is introduced.
-        """
-        from .conversation_native_state import require_native_state_session
-        row = await offload(require_native_state_session, self.service,
-                            conversation_id, user)
-        if self.maintenance_busy(conversation_id):
-            raise AppError(409, "NATIVE_STATE_BUSY", "会话正在处理其他操作，请稍后刷新")
-        actor = self.actor_for(conversation_id)
-        future = asyncio.get_running_loop().create_future()
-        self.goal_requests[conversation_id] = future
-        actor.enqueue(("native-state", user, row["harness_session_id"], future))
-        return await asyncio.shield(future)
-
     async def team_task(self, conversation_id, user, request, operation_id):
         """Run one already-authorized metadata mutation in the session actor."""
         from .team_tasks import require_team_task_session
@@ -2367,8 +1937,6 @@ class RunManager:
         return await asyncio.shield(future)
 
     async def context(self, conversation_id):
-        # A cached snapshot must not bypass an unproven native process exit.
-        self.require_native_runtime_clear(conversation_id)
         conversation = await offload(self.service.require, "conversations", conversation_id)
         if conversation_id in self.fork_requests or conversation_id in self.goal_requests:
             raise AppError(409, "CONTEXT_BUSY", "会话正在处理其他操作，请稍后刷新")
