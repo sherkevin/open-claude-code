@@ -4,7 +4,7 @@
   "title": "资产与平台能力映射",
   "generated_at": "2026-11-28",
   "branch": "feat/huawi-capability-inventory-20261128",
-  "base_commit": "2c330bfd9a05bce9ca16b01ba46ba31af2c8da7a",
+  "base_commit": "2c330bfd9a05bce9ca16b01fa46ba31af2c8da7a",
   "worktree": ".",
   "source_contract": "docs/huawi-parity/capability-map-contract.md",
   "source_contract_note": "有界、已脱敏的能力合同，不是客户导出或生产数据。",
