@@ -662,6 +662,72 @@ CREATE INDEX IF NOT EXISTS team_task_operations_owner
 """
 
 
+def _backfill_fork_parents(conn):
+    """Recover the parent link for forks saved before it was persisted.
+
+    save_fork copies messages almost verbatim: the child keeps the source
+    message's role, text and created_at.  A parent conversation that contains
+    every copied message up to the fork boundary is therefore the only valid
+    candidate, and ambiguous matches are left NULL so the legacy citation
+    path keeps deciding that fork.  parent_conversation_id and
+    boundary_run_id are written together or not at all; a half link would
+    make the resume gate drop the parent chain silently.
+    """
+    rows = conn.execute(
+        "SELECT conversation_id FROM conversation_forks WHERE parent_conversation_id IS NULL"
+    ).fetchall()
+    if not rows:
+        return
+    for row in rows:
+        child = row["conversation_id"]
+        candidates = conn.execute("""
+            SELECT p.id FROM conversations c
+            JOIN conversations p
+              ON p.user_id = c.user_id AND p.assistant_id = c.assistant_id AND p.id <> c.id
+            WHERE c.id = ?
+              AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+              AND NOT EXISTS (
+                SELECT 1 FROM messages cm
+                JOIN messages boundary ON boundary.id = (
+                    SELECT inherited_through_id FROM conversation_forks WHERE conversation_id = c.id)
+                WHERE cm.conversation_id = c.id AND cm.rowid <= boundary.rowid
+                  AND NOT EXISTS (
+                    SELECT 1 FROM messages pm
+                    WHERE pm.conversation_id = p.id AND pm.role = cm.role
+                      AND pm.text = cm.text AND pm.created_at = cm.created_at))
+            LIMIT 2
+        """, (child,)).fetchall()
+        if len(candidates) != 1:
+            continue
+        parent = candidates[0]["id"]
+        parent_messages = conn.execute("""
+            SELECT pm.id FROM messages cm
+            JOIN messages boundary ON boundary.id = (
+                SELECT inherited_through_id FROM conversation_forks WHERE conversation_id = ?)
+            JOIN messages pm ON pm.conversation_id = ? AND pm.role = cm.role
+                 AND pm.text = cm.text AND pm.created_at = cm.created_at
+            WHERE cm.id = boundary.id
+            LIMIT 2
+        """, (child, parent)).fetchall()
+        if len(parent_messages) != 1:
+            continue
+        boundary_run = conn.execute("""
+            SELECT r.id FROM runs r
+            WHERE r.conversation_id = ?
+              AND r.user_id = (SELECT user_id FROM conversations WHERE id = ?)
+              AND r.assistant_message_id = ? AND r.status = 'succeeded' AND r.kind = 'chat'
+              AND COALESCE(json_extract(r.execution_meta, '$.native_epoch'), 0) =
+                  COALESCE((SELECT native_epoch FROM conversations WHERE id = ?), 0)
+            ORDER BY r.rowid DESC LIMIT 1
+        """, (parent, child, parent_messages[0]["id"], parent)).fetchone()
+        if boundary_run is None:
+            continue
+        conn.execute(
+            "UPDATE conversation_forks SET parent_conversation_id = ?, boundary_run_id = ?"
+            " WHERE conversation_id = ?",
+            (parent, boundary_run["id"], child))
+
+
 class Database:
     def __init__(self, path: Path, synchronous: str = "FULL"):
         self.lock = threading.RLock()
@@ -855,6 +921,7 @@ class Database:
                 "harness_session_id": "TEXT",
                 "native_epoch": "INTEGER NOT NULL DEFAULT 0",
             },
+            "conversation_forks": {"parent_conversation_id": "TEXT REFERENCES conversations(id)", "boundary_run_id": "TEXT REFERENCES runs(id)"},
             "messages": {"skills": "TEXT NOT NULL DEFAULT '[]'", "citations": "TEXT NOT NULL DEFAULT '[]'"},
             "subagent_children": {"display_title_key": "TEXT"},
             "runs": {"capability_snapshot": "TEXT", "skill_snapshots": "TEXT NOT NULL DEFAULT '[]'", "timings": "TEXT NOT NULL DEFAULT '{}'", "error_code": "TEXT"},
@@ -864,6 +931,9 @@ class Database:
             for column, definition in additions_for_table.items():
                 if column not in present:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS conversation_forks_parent ON conversation_forks(parent_conversation_id)")
+        _backfill_fork_parents(self.conn)
         self.conn.execute("COMMIT")
         self.conn.executescript("""BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',instructions TEXT NOT NULL,required_tools TEXT NOT NULL DEFAULT '[]',resources TEXT NOT NULL DEFAULT '{}',owner_id TEXT,scope TEXT NOT NULL DEFAULT 'private',enabled INTEGER NOT NULL DEFAULT 1,revision INTEGER NOT NULL DEFAULT 1,deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
