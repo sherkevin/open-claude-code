@@ -348,3 +348,15 @@ fixture 只调用官方 `ctx.jobs.attachController`/`start`/`get`/`list`/`kill`�
 配置与挂载：`Settings` 新增默认关闭的 `harness_native_jobs_start_admission_enabled`（`AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED`），开启时强制要求 `AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable`，否则启动拒绝；`main.create_app` 仅在 `not policy.is_trial` 且开关开启时挂载 `POST /api/v1/conversations/{id}/native-jobs/start` 与只读 `GET .../start/{client_request_id}`。
 
 边界：不新增依赖、不写任意 shell/PTY、不做外部请求、不访问生产/客户数据、不保存密钥、不自动释放、不做跨宿主/重启恢复；不提供 `recover`/`expire`/`reset`/`takeover`/`force_release`。独立测试覆盖默认关闭零访问、显式迁移、并发同请求只准入一次、不同请求复用审批冲突、replay/conflict、pending/revoked/expired/未知状态、异 owner/run/approval、会话未绑定/已归档、模式非 durable、双人审批策略绑定、路由 422 校验、无副作用/无模型请求与静态执行面边界。测试使用真实隔离 SQLite 与注入 runtime；本环境无 Bash，工人未运行，总控须独立执行。证据见 [Jobs 启动准入](../evidence/KAIWU_JOBS_START_ADMISSION_2026-12-01.md)。未上线。
+
+## P2-003ah / P2-CLAUDE-01 Jobs 实际审批申请与授权来源（2026-12-01）
+
+接续 P2-003ag，补齐“审批从哪里来”的缺口：新增默认关闭、绑定 owner 的实际审批申请入口，只复用既有 `HighRiskApprovalService.request_snapshot` / `record_vote` 双人策略、`approvals`/`approval_votes` 表和既有 `POST /api/v1/approvals/{id}/decision`。**没有第二个审批引擎、调度器或 producer。**
+
+新增隔离合同 `server/app/native_jobs_approval_request.py` 与路由 `POST/GET /api/v1/conversations/{id}/native-jobs/approval-request`。表 `native_jobs_approval_request` 主键 `(conversation_id, client_request_id)`，`approval_id` 与 `(run_id, request_digest)` 唯一索引；不在 `app.db.SCHEMA`，只由显式 `initialize_schema` 创建。申请体只接受 `harness_session_id`、`client_request_id`、`run_id`、`kind`、`label`、`confirm=true`；`extra="forbid"` 使 `approval_id`、`arguments`、`status`、`approver_ids`、`required_approvals`、policy 字段一律 422。服务端在一个 `BEGIN IMMEDIATE` 事务内生成 `approval_id`、规范化参数（与启动准入共用 `normalize_intent`）、策略 id/revision/digest、白名单、`required_approvals=2` 和过期时间，并写入 pending 双人审批与绑定行；相同请求幂等返回同一审批，参数/run/session 变化冲突，同一 run 的同一意图不得重复申请，旧审批不被收养。
+
+授权来源：启动准入新增 `dual_provenance_ok`，要求 `approval_mode='dual'`、`required_approvals=2`、`decision_source='dual_admin'`、`approver_ids` 为两个不同白名单管理员、发起人不在其中、`approval_votes` 恰有两张来自这两人的 allow 票且角色为 admin、`approval_request_digest` 与 `{tool,arguments}` 一致。新开关 `AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED` 默认关闭，开启需同时开启启动准入且 `AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable`；开启后启动准入还要求 `native_jobs_approval_request` 中存在与 approval 逐字段一致的绑定行，旧版单人审批、手工构造双人审批或其他入口审批均被 409 `NATIVE_JOBS_START_APPROVAL_REVOKED` 拒绝。新开关关闭时保留 P2-003ag 旧合同；trial 不挂载路由。
+
+过期/撤销：申请入口复用 `approval_seconds`；重放时在事务内把到期且仍 pending 的审批条件更新为 `expired`（`decision_source='approval_expiry'`），不删行；决策 API 继续拒绝过期和策略变更后的投票；启动准入在事务内重查状态、过期、策略版本和投票来源。不自动批准、不自动重试、不跨宿主恢复。
+
+非执行合同不变：成功响应明确 `execution_enabled=false`、`dispatch="not_performed"`、`producer="unavailable"`、`containment="unproven"`、`completion_evidence="none"`；`require_dispatch_authorized()` 仍恒以 `producer_unproven` 拒绝，不创建 job、PTY、shell、进程、模型或外部请求。独立测试使用真实隔离 SQLite、真实产品 `create_app`、真实申请与决策 API、注入 `FakeRuntime`；覆盖默认关闭、trial、配置依赖、owner/租户隔离、调用方伪造字段、两位不同授权管理员、重复投票、发起人 allow/deny、非白名单管理员、拒绝、过期、策略变更、会话变化、同意图重复、意图不匹配、审批复用、旧单人审批与无绑定双人审批旁路、无执行/无模型请求和静态执行面。本环境无 Bash，工人未运行，总控须独立执行。证据见 [Jobs 审批申请](../evidence/KAIWU_JOBS_APPROVAL_REQUEST_2026-12-01.md)。未上线。

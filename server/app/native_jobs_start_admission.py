@@ -56,7 +56,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal
 
+from .db import dump
+
 TABLE = "native_jobs_start_admission"
+#: Isolated binding table written by the actual approval-request seam.  Its
+#: presence is an explicit migration marker: when it exists, the product start
+#: route requires each ``native_jobs_start`` approval to be bound to a row
+#: there.  The P2-003ag legacy path remains for hosts that never ran the new
+#: migration.
+APPROVAL_REQUEST_TABLE = "native_jobs_approval_request"
 SCHEMA_VERSION = "native-jobs-start-admission/v1"
 
 #: The only tool this admission authorizes.  The approval row must name it.
@@ -239,6 +247,26 @@ def _kind(value) -> str:
     return value
 
 
+def identifier(value, label: str) -> str:
+    """Public identifier validation shared with the approval-request seam."""
+    return _identifier(value, label)
+
+
+def kind_token(value) -> str:
+    """Public ``kind`` validation shared with the approval-request seam."""
+    return _kind(value)
+
+
+def label_text(value) -> str:
+    """Public ``label`` validation shared with the approval-request seam."""
+    return _label(value)
+
+
+def canonical(value) -> str:
+    """Canonical JSON used for every start-intent digest."""
+    return _canonical(value)
+
+
 def _canonical(value) -> str:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -248,6 +276,23 @@ def _canonical(value) -> str:
 
 def _digest(value) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def normalize_intent(kind, label) -> tuple[str, str]:
+    """Return the canonical ``{"kind","label"}`` JSON and its SHA-256 digest.
+
+    The actual approval-request seam uses the same function, so the approval's
+    immutable arguments and the later start admission cannot drift apart.
+    """
+    kind = _kind(kind)
+    label = _label(label)
+    encoded = _canonical({"kind": kind, "label": label})
+    if len(encoded.encode("utf-8")) > MAX_REQUEST_BYTES:
+        raise StartAdmissionConflict(
+            "native Jobs start intent exceeds the supported size",
+            reason="request_too_large",
+        )
+    return encoded, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _timestamp() -> str:
@@ -270,6 +315,79 @@ def _parse_time(value) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _json_list(value) -> list | None:
+    try:
+        parsed = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def dual_provenance_ok(db, approval: dict) -> bool:
+    """Verify a dual ``allowed`` approval was produced by two real admin votes.
+
+    The decision API's :meth:`HighRiskApprovalService.record_vote` is the only
+    supported way to reach ``allowed`` for a dual request.  This check binds the
+    stored approval to that contract: the immutable policy snapshot, the two
+    distinct allowlisted administrators and their persisted ``approval_votes``
+    must all agree.  It never trusts a caller-supplied status or voter list.
+    """
+    if not isinstance(approval, dict):
+        return False
+    if approval.get("approval_mode") != "dual":
+        return False
+    if approval.get("required_approvals") != 2:
+        return False
+    if approval.get("decision_source") != "dual_admin":
+        return False
+    allowlist = _json_list(approval.get("approver_allowlist"))
+    approver_ids = _json_list(approval.get("approver_ids"))
+    if allowlist is None or approver_ids is None:
+        return False
+    allowlist = [item for item in allowlist if type(item) is str and item]
+    if len(allowlist) < 2 or len(set(allowlist)) != len(allowlist):
+        return False
+    if (len(approver_ids) != 2
+            or any(type(item) is not str or not item for item in approver_ids)
+            or len(set(approver_ids)) != 2):
+        return False
+    if not set(approver_ids) <= set(allowlist):
+        return False
+    requester = approval.get("user_id")
+    if requester in approver_ids:
+        return False
+    try:
+        arguments = json.loads(approval.get("arguments"))
+    except (TypeError, ValueError):
+        return False
+    if type(arguments) is not dict:
+        return False
+    # ``request_snapshot`` digests ``{"tool", "arguments"}`` with ``db.dump``.
+    expected_request_digest = hashlib.sha256(
+        dump({"tool": approval.get("tool_name"), "arguments": arguments})
+        .encode("utf-8")).hexdigest()
+    if approval.get("approval_request_digest") != expected_request_digest:
+        return False
+    try:
+        rows = db.all(
+            "SELECT voter_id,decision,role FROM approval_votes "
+            "WHERE approval_id=?", (approval.get("id"),))
+    except Exception:
+        return False
+    allow_votes = [row for row in rows if row.get("decision") == "allow"]
+    voters = [row.get("voter_id") for row in allow_votes]
+    if (len(allow_votes) != 2 or len(set(voters)) != 2
+            or set(voters) != set(approver_ids)):
+        return False
+    if not set(voters) <= set(allowlist):
+        return False
+    if requester in voters:
+        return False
+    if any(row.get("role") != "admin" for row in allow_votes):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -492,7 +610,8 @@ class NativeJobsStartAdmission:
     # -- write ------------------------------------------------------------
     def admit(self, *, conversation_id: str, client_request_id: str,
               kind: str, label: str, approval_id: str, run_id: str,
-              user_id: str, expected_session_id: str, authorize=None) -> StartAdmissionRecord:
+              user_id: str, expected_session_id: str, authorize=None,
+              require_approval_request: bool = False) -> StartAdmissionRecord:
         """Atomically admit one canonical owner-bound, non-executing intent.
 
         The whole decision is one ``BEGIN IMMEDIATE`` transaction: identity,
@@ -501,6 +620,11 @@ class NativeJobsStartAdmission:
         that transaction before any write; the product wiring uses it to
         require the authoritative ``durable`` deployment marker.  It must not
         await or open a transaction.  Any failure leaves no admission row.
+
+        ``require_approval_request`` is set by the product route when the
+        actual approval-request seam is enabled.  It then requires the approval
+        to be bound to an exact row in ``native_jobs_approval_request``; an
+        approval created through any legacy or alternate path is refused.
         """
         if not self.enabled:
             raise StartAdmissionDisabled(
@@ -509,22 +633,15 @@ class NativeJobsStartAdmission:
             )
         if authorize is not None and not callable(authorize):
             raise TypeError("authorize must be callable")
+        if type(require_approval_request) is not bool:
+            raise TypeError("require_approval_request must be a bool")
         conversation_id = _identifier(conversation_id, "conversation id")
         client_request_id = _identifier(client_request_id, "client request id")
         approval_id = _identifier(approval_id, "approval id")
         run_id = _identifier(run_id, "run id")
         user_id = _identifier(user_id, "user id")
         expected_session_id = _identifier(expected_session_id, "expected session id")
-        kind = _kind(kind)
-        label = _label(label)
-        document = {"kind": kind, "label": label}
-        encoded = _canonical(document)
-        if len(encoded.encode("utf-8")) > MAX_REQUEST_BYTES:
-            raise StartAdmissionConflict(
-                "native Jobs start intent exceeds the supported size",
-                reason="request_too_large",
-            )
-        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        _, digest = normalize_intent(kind, label)
         try:
             with self.db.transaction():
                 _require_schema(self.db)
@@ -565,6 +682,11 @@ class NativeJobsStartAdmission:
                 # Sample time after acquiring the write lock and checking identity.
                 stamp = self._clock()
                 self._require_valid_start(run, approval, digest=digest, now=stamp)
+                if require_approval_request:
+                    self._require_approval_request_binding(
+                        approval, conversation_id=conversation_id,
+                        request_digest=digest, run_id=run_id,
+                        user_id=user_id, session_id=session_id)
                 used = self.db.one(
                     f"SELECT conversation_id,client_request_id FROM {TABLE} "
                     "WHERE approval_id=?", (approval_id,))
@@ -673,6 +795,11 @@ class NativeJobsStartAdmission:
             )
         status = approval.get("status")
         if status == APPROVAL_PENDING:
+            if _parse_time(approval.get("expires_at")) <= _parse_time(now):
+                raise StartAdmissionExpired(
+                    "native Jobs start approval has expired",
+                    reason="approval_expired",
+                )
             raise StartAdmissionConflict(
                 "native Jobs start approval is still pending",
                 reason="approval_pending",
@@ -705,6 +832,11 @@ class NativeJobsStartAdmission:
                 reason="approval_mismatch",
             )
         if approval.get("approval_mode") == "dual":
+            if not dual_provenance_ok(self.db, approval):
+                raise StartAdmissionRevoked(
+                    "dual approval has no verified two-administrator vote provenance",
+                    reason="provenance_unverified",
+                )
             if self._approval_current is None:
                 raise StartAdmissionRevoked(
                     "dual approval policy binding cannot be verified",
@@ -722,6 +854,52 @@ class NativeJobsStartAdmission:
                     "dual approval policy was revoked after the vote",
                     reason="policy_changed",
                 )
+
+    def _require_approval_request_binding(self, approval, *, conversation_id,
+                                          request_digest, run_id, user_id,
+                                          session_id) -> None:
+        """Refuse an approval not produced by the actual approval-request seam.
+
+        The binding row was written in the same transaction as the approval.
+        Every owner/session/run/intent field and the immutable policy snapshot
+        must match the approval being consumed.  A missing table is a
+        deployment error, never a silent fallback to the legacy path.
+        """
+        try:
+            # Validate the authoritative binding schema in the same transaction.
+            # Import lazily because the request module reuses our normalizer.
+            from .native_jobs_approval_request import _require_schema as require_binding_schema
+            require_binding_schema(self.db)
+            row = self.db.one(
+                f"SELECT * FROM {APPROVAL_REQUEST_TABLE} WHERE approval_id=?",
+                (approval.get("id"),),
+            )
+        except Exception as exc:
+            raise StartAdmissionUnavailable(
+                "native Jobs approval-request binding is unavailable",
+                reason="approval_request_unavailable",
+            ) from exc
+        if row is None:
+            raise StartAdmissionRevoked(
+                "approval was not produced by the actual approval-request entry",
+                reason="approval_request_missing",
+            )
+        if (row.get("conversation_id") != conversation_id
+                or row.get("request_digest") != request_digest
+                or row.get("run_id") != run_id
+                or row.get("user_id") != user_id
+                or row.get("harness_session_id") != session_id
+                or row.get("approval_mode") != "dual"
+                or row.get("required_approvals") != 2
+                or row.get("approver_allowlist") != approval.get("approver_allowlist")
+                or row.get("approval_policy_id") != approval.get("approval_policy_id")
+                or row.get("approval_policy_revision") != approval.get("approval_policy_revision")
+                or row.get("approval_policy_digest") != approval.get("approval_policy_digest")
+                or row.get("approval_request_digest") != approval.get("approval_request_digest")):
+            raise StartAdmissionRevoked(
+                "approval-request binding does not match this start intent",
+                reason="approval_request_mismatch",
+            )
 
     @staticmethod
     def _require_same_intent(existing, *, digest: str, approval_id: str,

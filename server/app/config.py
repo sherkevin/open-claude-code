@@ -64,6 +64,14 @@ class Settings:
     # exit/containment proof and an authoritative producer exists (P2-003af).
     # Enabling it requires AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable.
     harness_native_jobs_start_admission_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED", "false").lower() == "true")
+    # Separate, default-off *actual approval request* entry for the canonical
+    # ``native_jobs_start`` intent. It creates only a pending dual-admin
+    # approval through the existing high-risk policy and decision API. When
+    # enabled, the start route additionally requires the approval to be bound
+    # to an exact ``native_jobs_approval_request`` row, so a legacy or
+    # alternate approval path cannot be substituted. Requires the start
+    # admission switch and AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable.
+    harness_native_jobs_approval_request_enabled: bool = field(default_factory=lambda: os.getenv("AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED", "false").lower() == "true")
     # Separate, default-off task lifecycle (enable/create/claim/complete) on the
     # official Team board. It is metadata-only: no model turn, subagent spawn,
     # shell, provider or business write is mounted by this switch.
@@ -326,6 +334,18 @@ class Settings:
             raise ValueError(
                 "AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED requires "
                 "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable")
+        # The actual approval-request entry feeds the start admission. It is a
+        # durable-only opt-in and never exists without the admission switch it
+        # is bound to.
+        if self.harness_native_jobs_approval_request_enabled:
+            if self.native_jobs_deployment_mode != "durable":
+                raise ValueError(
+                    "AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED requires "
+                    "AGENT_NATIVE_JOBS_DEPLOYMENT_MODE=durable")
+            if not self.harness_native_jobs_start_admission_enabled:
+                raise ValueError(
+                    "AGENT_HARNESS_NATIVE_JOBS_APPROVAL_REQUEST_ENABLED requires "
+                    "AGENT_HARNESS_NATIVE_JOBS_START_ADMISSION_ENABLED=true")
         # The task lifecycle is a narrower opt-in on top of the native Team
         # projection. Never let it mount a mutation seam while the reviewed
         # read-only service is off.

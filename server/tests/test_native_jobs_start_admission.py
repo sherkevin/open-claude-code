@@ -8,6 +8,7 @@ state is synthetic users/conversations/runs/approvals and admission rows inside
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app import native_jobs_start_admission as start
-from app.db import Database, now
+from app.db import Database, dump, now
 from app.native_jobs_deployment_mode import (
     MODE_DURABLE,
     MigrationApproval,
@@ -490,6 +491,27 @@ def test_dual_approval_requires_a_current_policy_binding(tmp_path):
     try:
         start.initialize_schema(db)
         values = seed(db, approval_mode="dual")
+        # Give the dual approval the exact provenance the decision API writes.
+        admins = ["admin-one", "admin-two"]
+        for admin_id in admins:
+            db.execute(
+                "INSERT OR IGNORE INTO users(id,username,display_name,"
+                "password_hash,role,enabled,created_at) VALUES(?,?,?,?,?,?,?)",
+                (admin_id, admin_id, admin_id, "hash", "admin", 1, now()))
+        arguments = json.loads(_arguments())
+        snapshot_digest = hashlib.sha256(
+            dump({"tool": start.TOOL, "arguments": arguments}).encode("utf-8")
+        ).hexdigest()
+        db.execute(
+            "UPDATE approvals SET decision_source='dual_admin',"
+            "required_approvals=2,approver_allowlist=?,approver_ids=?,"
+            "approval_request_digest=? WHERE id=?",
+            (dump(admins), dump(admins), snapshot_digest, APPROVAL))
+        for admin_id in admins:
+            db.execute(
+                "INSERT INTO approval_votes(approval_id,voter_id,decision,"
+                "decided_at,role) VALUES(?,?,'allow',?,'admin')",
+                (APPROVAL, admin_id, now()))
         # Without an authoritative policy check the binding is unverifiable.
         with pytest.raises(StartAdmissionRevoked) as error:
             admit(NativeJobsStartAdmission(db, enabled=True), values)
