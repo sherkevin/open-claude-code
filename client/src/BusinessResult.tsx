@@ -9,6 +9,7 @@ import './business-dashboard.css';
 import { unitContext } from './businessChartUnits';
 import { BusinessTrendChart, canShowDateTrend } from './BusinessTrendChart';
 import { matrixPageLabels } from './huawiMatrixPage';
+import { businessResultXLSX } from './businessResultExport';
 
 type Cell = string | number | boolean | null;
 export type ResultColumn = { key: string; label: string; type?: string; unit?: string };
@@ -262,6 +263,7 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
   const scopeText=(value:unknown)=>value===null||value===undefined?'未提供':typeof value==='object'?JSON.stringify(value):String(value);
   const field=(column:ResultColumn,row:Record<string,Cell>)=><div key={column.key}><dt>{column.label}{column.unit&&<small> · {column.unit}</small>}</dt><dd className={typeof row[column.key]==='number'?'br-number':''}>{displayBusinessCell(row[column.key],column)}</dd></div>;
   const download=()=>{const blob=new Blob([resultCSV(result,runId,eventId,answerIncomplete)],{type:'text/csv;charset=utf-8;'});const href=URL.createObjectURL(blob);const a=document.createElement('a');a.href=href;a.download=`业务结果-${runId.replace(/[^A-Za-z0-9_-]/g,'').slice(0,50)}-${eventId}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(href),1000);setNotice('已生成 CSV，包含查询范围与单位。CSV 不保存列类型；编号、日期等列请按文本导入。');};
+  const downloadXLSX=()=>{const blob=new Blob([businessResultXLSX(result,runId,eventId,answerIncomplete)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});const href=URL.createObjectURL(blob);const a=document.createElement('a');a.href=href;a.download=`业务结果-${runId.replace(/[^A-Za-z0-9_-]/g,'').slice(0,50)}-${eventId}.xlsx`;a.click();setTimeout(()=>URL.revokeObjectURL(href),1000);setNotice('已生成 Excel，数值列保留数值类型，空值保持为空，编号按文本保存。');};
   return <section className="business-result br-object-result" aria-label={result.title}>
     <header className="business-result-heading"><div><span className="br-eyebrow"><Database size={14}/>业务查询结果</span><h3>{result.title}</h3></div>{result.synthetic===true&&<span className="br-synthetic">非生产数据</span>}</header>
     {answerIncomplete&&<div className="br-warnings" role="status"><p><strong>业务数据已返回，回答未完成。</strong> 可核对下方数据与来源，或导出当前结果。</p></div>}
@@ -276,7 +278,7 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
       : chartStyle === 'line' && !canTrend ? '折线图需要按日期递增的单一分组和至少两个有效数值，请核对原表。'
       : '当前结果缺少可比较的分组或数值，显示原表。'
     }</p>}
-    <div className="br-toolbar"><div className="br-tabs" aria-label="结果视图"><button type="button" aria-pressed={view==='objects'} onClick={()=>setView('objects')}><LayoutList size={15}/>摘要</button><button type="button" aria-pressed={view==='table'} onClick={()=>setView('table')}><Table2 size={15}/>表格</button>{mayPlot&&<button type="button" aria-pressed={view==='chart'} onClick={()=>setView('chart')}><BarChart3 size={15}/>图表</button>}</div><button type="button" className="br-export" title="下载当前结果CSV，编号类字段请按文本导入" onClick={download}><Download size={15}/>导出当前结果 CSV</button></div>
+    <div className="br-toolbar"><div className="br-tabs" aria-label="结果视图"><button type="button" aria-pressed={view==='objects'} onClick={()=>setView('objects')}><LayoutList size={15}/>摘要</button><button type="button" aria-pressed={view==='table'} onClick={()=>setView('table')}><Table2 size={15}/>表格</button>{mayPlot&&<button type="button" aria-pressed={view==='chart'} onClick={()=>setView('chart')}><BarChart3 size={15}/>图表</button>}</div><button type="button" className="br-export" title="下载当前结果CSV，编号类字段请按文本导入" onClick={download}><Download size={15}/>导出当前结果 CSV</button><button type="button" className="br-export" title="下载当前结果Excel，数值保持数值类型，编号按文本保存" onClick={downloadXLSX}><Download size={15}/>导出当前结果 Excel</button></div>
     {!result.rows.length?<p className="br-empty">本次查询未返回记录。请核对下方查询范围与依据，调整条件后重新查询。</p>:view==='objects'?<>
       <div className={`br-objects${result.rows.length===1?' br-single-object':''}`}>{result.rows.slice(0,visibleObjects).map((row,index)=>{
         const preview=objectPreview(result,row,index);
