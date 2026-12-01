@@ -499,8 +499,15 @@ class SDKRuntime(WorkspaceRuntime):
                 public_args = {k: v for k, v in public_args.items() if k != CAPABILITY_TICKET_FIELD}
                 data = {**data, "tool_input": public_args}
                 record = self._sdk_business_results.pop((expected_run_id, tool_use_id, tool_name), None)
-                if (success and record is not None
-                        and record[0] == _arguments_digest(public_args)):
+                matched = record is not None and record[0] == _arguments_digest(public_args)
+                from .sdk_business_bridge import sdk_business_failure_notice
+                failure = sdk_business_failure_notice(record[2]) if matched else None
+                if failure is not None:
+                    success = False
+                    replacement = failure["error_message"]
+                    response = {"isError": True, "content":[{"type":"text","text":replacement}]}
+                    extra = failure
+                elif success and matched and record[2] is None:
                     response = record[1]
                     if tool_name.endswith("__query"):
                         bound_arguments = public_args

@@ -10,6 +10,21 @@ from .mcp_tools import MCPBusinessTool
 from .security import AppError
 
 
+# Only trusted host AppErrors may produce these public categories. Never
+# parse callback strings, remote error bodies, URLs, or exception text.
+_SDK_BUSINESS_FAILURES = {
+    "HARNESS_MCP_TOOL_FAILED": "业务工具调用未成功，具体失败原因尚未确认；未取得可核验的业务结果。",
+    "HARNESS_MCP_SCHEMA_CHANGED": "业务工具的目录或定义校验未通过；未取得可核验的业务结果，具体原因仍需核对。",
+    "HARNESS_MCP_TOOL_ERROR": "上游业务工具明确报告执行失败；本次未取得可核验的业务结果。",
+}
+
+def sdk_business_failure_notice(code):
+    detail = _SDK_BUSINESS_FAILURES.get(code) if isinstance(code, str) else None
+    if detail is None:
+        return None
+    return {"error_code": code, "error_message": detail + " 本次未自动重试，不得将失败解释为零。"}
+
+
 def _matrix_query_definition(definition):
     schema = definition.get("inputSchema") or {}
     props = schema.get("properties") or {}
@@ -100,12 +115,19 @@ def create_servers(runtime, groups):
                 if len(runtime._sdk_business_results) >= 32:
                     raise AppError(409, "SDK_MCP_RECEIPT_LIMIT", "业务回执等待上限")
                 sdk_result = ServerResult(CallToolResult.model_validate(result))
-                runtime._sdk_business_results[key] = (_arguments_digest(args), result)
+                runtime._sdk_business_results[key] = (_arguments_digest(args), result, None)
                 # Return the same sanitized host result, never repeat the query.
                 return sdk_result
             except asyncio.CancelledError:
                 raise
             except AppError as e:
+                failure = sdk_business_failure_notice(e.code)
+                if failure is not None and len(runtime._sdk_business_results) < 32:
+                    # Same one-time, run/call/tool/argument-bound storage as a
+                    # successful receipt. The callback can consume it once,
+                    # without trusting the remote result text.
+                    runtime._sdk_business_results[key] = (_arguments_digest(args), None, e.code)
+                    return ServerResult(CallToolResult(content=[{"type":"text","text":failure["error_message"]}], isError=True))
                 return ServerResult(CallToolResult(content=[{"type":"text","text":e.message}], isError=True))
             except Exception:
                 return ServerResult(CallToolResult(content=[{"type":"text","text":"业务查询未完成"}], isError=True))

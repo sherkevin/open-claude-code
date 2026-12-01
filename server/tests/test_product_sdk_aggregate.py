@@ -21,7 +21,7 @@ def wait_for(client, run_id, statuses, timeout=40):
         time.sleep(.05)
     raise AssertionError("product run did not reach expected state")
 
-@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered"])
+@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered","schema_changed","tool_error"])
 def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,case):
     for k in PROVIDER_KEYS:monkeypatch.delenv(k,raising=False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
@@ -62,6 +62,10 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
         assert not mcp_server.calls
         row=pending["approvals"][0]
         assert row["tool_name"]==name
+        if case=="schema_changed":
+            mcp_server.tools[0]["inputSchema"]["properties"]["new_field"]={"type":"string"}
+        if case=="tool_error":
+            mcp_server.failure_payload={"message":"UNTRUSTED_REMOTE_FAILURE_PAYLOAD", "secret":"synthetic-only"}
         response=client.post(f"/api/v1/approvals/{row['id']}/decision",json={"decision":"deny" if case=="deny" else "allow"})
         assert response.status_code==200,response.text
         settled=wait_for(client,rid,{"succeeded"})
@@ -79,6 +83,21 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert not mcp_server.calls and not any("count_receipt" in e for e in completions)
             return
         assert settled["status"]=="succeeded",settled
+        if case in {"schema_changed", "tool_error"}:
+            assert len(completions)==1, completions
+            result=completions[0]
+            assert result["success"] is False
+            expected="HARNESS_MCP_SCHEMA_CHANGED" if case=="schema_changed" else "HARNESS_MCP_TOOL_ERROR"
+            assert result.get("error_code")==expected, result
+            assert len(mcp_server.calls)==(0 if case=="schema_changed" else 1)
+            assert len(started)==len(dispatched)==1
+            assert started[0]["tool_call_id"]==dispatched[0]["tool_call_id"]==result["tool_call_id"]
+            assert not result.get("source_ids") and "business_result" not in result and "count_receipt" not in result
+            assert "UNTRUSTED_REMOTE_FAILURE_PAYLOAD" not in trace.text
+            requests=json.dumps(local_model_server.requests,ensure_ascii=False)
+            assert "UNTRUSTED_REMOTE_FAILURE_PAYLOAD" not in requests
+            assert ("目录或定义校验未通过" if case=="schema_changed" else "上游业务工具明确报告执行失败") in requests
+            return
         assert len(mcp_server.calls)==1 and len(completions)==1
         assert mcp_server.calls[0]["arguments"]==query
         assert len(started)==len(dispatched)==1

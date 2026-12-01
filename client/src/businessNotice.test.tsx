@@ -20,6 +20,8 @@ describe('bounded customer-visible business diagnostics', () => {
     const html=render([event({success:false,error_code:'HARNESS_MCP_TOOL_FAILED',error_message:'UNTRUSTED_FAILURE'}),event({success:false,error_code:'HARNESS_MCP_SCHEMA_CHANGED'},2)]);
     expect(html).toContain('具体失败原因尚未确认'); expect(html).toContain('目录或定义校验未通过'); expect(html).not.toContain('UNTRUSTED_FAILURE'); expect(html).not.toContain('导出当前结果');
     expect(businessNoticesFromEvents([event({success:false,error_code:'UNKNOWN'})],'run-1','failed')).toEqual([]);
+    expect(render([event({success:false,error_code:'HARNESS_MCP_TOOL_ERROR',error_message:'UNTRUSTED_REMOTE_FAILURE_PAYLOAD'})])).toContain('上游业务工具明确报告执行失败');
+    expect(render([event({success:false,error_code:'HARNESS_MCP_TOOL_ERROR',error_message:'UNTRUSTED_REMOTE_FAILURE_PAYLOAD'})])).not.toContain('UNTRUSTED_REMOTE_FAILURE_PAYLOAD');
   });
   it('rejects malformed, conflicting, child, foreign, discarded and late events', () => {
     const terminal=event({status:'succeeded'},8,'run-1','run.completed');

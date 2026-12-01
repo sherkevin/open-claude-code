@@ -69,6 +69,7 @@ const countAbsenceLabels = {
 };
 const businessFailureLabels = {
   HARNESS_MCP_TOOL_FAILED: '业务工具调用未成功，具体失败原因尚未确认。',
+  HARNESS_MCP_TOOL_ERROR: '上游业务工具明确报告执行失败，本次未取得可核验的业务结果。',
   HARNESS_MCP_SCHEMA_CHANGED: '业务工具的目录或定义校验未通过；本次未取得可核验的业务结果。具体原因仍需核对。',
 };
 function knownNotice(labels: Record<string, string>, key: unknown): string | undefined {
