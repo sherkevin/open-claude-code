@@ -79,6 +79,36 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 
 **状态与等级不动**：仍是 `analogue_only` / `D`。平台侧更像，不等于更等价——这一条正是本次重评要防的那个误判。
 
+### 4.2 CAP-005 的缺口再精确一层（状态与等级不变）
+
+补读 `server/app/evidence.py` 后，CAP-005 原缺口"纯文本 SDK 回调不解析为原始回执"不准确。
+
+| 事实 | 证据 |
+|---|---|
+| SDK 展平的文本**会被解析** | `evidence.py:68 mcp_payloads` docstring：`the native SDK may flatten those blocks to {"content": "{...JSON...}"}`；实现里对字符串做 `json.loads`，带深度 6 / 128 节点 / 512KB 上限 |
+| 但只用于证据/来源登记 | 产物交给 `evidence.py:255 register_mcp`，没有进入结果卡生成 |
+| 结果卡仍只来自结构化 MCP 结果 | `evidence.py` 与 `sdk_business_bridge.py` 都不构造 `business-result/v1` |
+
+修正后的缺口表述：
+
+> SDK 展平的结构化内容会被解析，但只用于证据/来源登记（`evidence.mcp_payloads`），不用于生成 `business-result/v1` 结果卡；结果卡仍只来自结构化 MCP 结果。
+
+同时确认 `sdk_business_bridge.py` **不**解析回调文本，方向相反：docstring 写 `rather than interpreting flattened SDK callback text`，`create_servers` 走真实 MCP 调用 + 执行前重检。CAP-005 仍是 `partial` / `B`。
+
+### 4.3 source_ids 的 30 条上限共有 5 处，D02 只覆盖其中 1 处
+
+追查"来源会不会被截断"时发现，30 条上限不是一处分界，而是散在 5 个模块里，且全部是静默截断：
+
+| # | 位置 | 行为 | 是否被 D02 覆盖 |
+|---|---|---|---|
+| 1 | `runtime.py:85` | `tool_result_metadata` 收集到 30 条即 `break` | **是**（D02 目标） |
+| 2 | `business_results.py:220` | 投影结果里的 `source_ids` 取 `[:30]` | 否 |
+| 3 | `harness_tools.py:410` | 传给 count / matrix 回执的 `sources` 取 `[:30]` | 否 |
+| 4 | `evidence.py:262` / `:264` | `register_mcp` 两次 `[:30]`，且是嵌套截断 | 否 |
+| 5 | `workflows.py:1110` / `:1118` | `_tool_sources` 提取与去重各 `[:30]`（另有列表 `[:40]`） | 否 |
+
+客户若问"来源会不会丢"，只答 D02 会答漏。D02 的 HANDOFF 必须登记其余 4 处；是否统一处理另立项目，不在本次范围。
+
 ## 5. 基线记录的三处缺陷
 
 重评过程中发现，比“哪一行升级”更值得注意的是基线本身的可核验性。
@@ -119,6 +149,15 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 **基线表引用 22 / 137 个模块，穷举性未经证明；已知漏扫 5 个，是否还有未发现的不作保证。** 这是本次重评对客户侧最有价值的一条：它解释了为什么"18 行 0 升级"不等于"平台没变化"，也解释了为什么现在还不能报进度——分母本身就不是一个可核验的完备集。
 
 漏扫与新增是两种不同性质：漏扫说明基线的扫描方法有缺口，新增说明代码在基线之后继续演进。两者不能合并叙述。
+
+接线情况也不一致，不能一概而论：
+
+| 模块 | 运行时接线 | 证据 |
+|---|---|---|
+| `evidence.py` | 有 | `main.py:253` 导入、`:255 include_router` |
+| `capability_receipts.py` | 有 | `capability_execution.py:29` 导入、`:134 claim_approval_receipt`、`:139 verify_approval_receipt` |
+| `sdk_business_bridge.py` | 有 | `runtime.py:662` 导入、`:665 servers.update(create_servers(...))` |
+| `manual_knowledge.py` | **无** | 全仓只被两份测试引用，见 4.1 |
 
 ## 6. 附录：18 行分母未覆盖的对象
 
