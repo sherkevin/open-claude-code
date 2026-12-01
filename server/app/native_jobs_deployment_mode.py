@@ -382,6 +382,59 @@ def _expect(result: ModeRecord | None, *, mode: str, revision: int,
     return result
 
 
+def require_current_mode(db, expected_mode: str, *,
+                         fence: int | None = None) -> ModeRecord:
+    """Validate the authoritative marker inside a caller's open transaction.
+
+    This performs only reads (``sqlite_master``/``PRAGMA`` and one ``SELECT``):
+    it never opens, commits or rolls back a transaction and never awaits.  A
+    product caller that must make the mode decision atomically with a write --
+    for example the durable writer claim in
+    :mod:`app.native_jobs_writer_lifecycle` -- calls it from inside its own
+    ``BEGIN IMMEDIATE`` transaction.  The mode/fence check and the write then
+    form one serialized unit: a concurrent transition either commits before the
+    transaction starts or waits until after it commits.
+
+    ``fence`` refuses a stale cached view exactly like
+    :meth:`NativeJobsDeploymentMode.require_mode`.  Passing ``None`` only
+    checks the mode.  The function is read-only and never creates schema,
+    bootstraps a marker or changes a mode; a missing marker is ``ModeMissing``,
+    never an implicit ``legacy``.
+    """
+    if type(expected_mode) is not str or expected_mode not in MODES:
+        raise ValueError("expected_mode must be legacy or durable")
+    if fence is not None and (type(fence) is not int or fence < 1):
+        raise ValueError("fence must be a positive integer")
+    try:
+        _require_marker_schema(db)
+        record = _read_row(db)
+    except ModeError:
+        raise
+    except Exception as exc:
+        raise ModeUnavailable(
+            "native Jobs deployment-mode read failed") from exc
+    if record is None:
+        raise ModeMissing(
+            "native Jobs deployment mode has not been explicitly bootstrapped")
+    if record.mode != expected_mode:
+        raise ModeMismatch(
+            "native Jobs deployment mode does not match this host",
+            expected_mode=expected_mode,
+            actual_mode=record.mode,
+            expected_fence=fence,
+            actual_fence=record.fence,
+        )
+    if fence is not None and record.fence != fence:
+        raise ModeMismatch(
+            "native Jobs deployment-mode fence changed since it was observed",
+            expected_mode=expected_mode,
+            actual_mode=record.mode,
+            expected_fence=fence,
+            actual_fence=record.fence,
+        )
+    return record
+
+
 def initialize_schema(db) -> None:
     """Explicitly create the marker and admission tables in one transaction.
 

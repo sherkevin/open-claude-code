@@ -14,6 +14,7 @@ import secrets
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 from .db import dump, now, offload, offload_write, shielded, uid
@@ -956,6 +957,13 @@ class SessionActor:
         self.manager, self.service, self.conversation_id = manager, manager.service, conversation_id
         self.queue = asyncio.Queue()
         self.runtime = None
+        # Exact durable writer claim for this actor's current native runtime.
+        # It is committed before the runtime factory/connect and released only
+        # after the P2-003y/z exact process-exit proof for the same runtime.
+        # ``durable_runtime`` binds the claim to that exact object so a
+        # replacement runtime can never inherit the release authority.
+        self.durable_claim = None
+        self.durable_runtime = None
         self.current_run_id = None
         self.cancelled = False
         self.fingerprint = None
@@ -1003,16 +1011,89 @@ class SessionActor:
             # Fail-closed product gate immediately before a native Harness
             # runtime is constructed or connected. SDK/other executors and an
             # unmigrated database (no marker table) keep their existing path.
-            # The check is read-only and cannot prove offline quiescence.
+            # The parent actor is the only path authorized to continue under an
+            # explicit durable configuration/marker; it must acquire the
+            # durable claim before the factory and connect.
+            from .native_jobs_deployment_mode import MODE_DURABLE
             from .native_jobs_runtime_gate import require_native_jobs_runtime_allowed
-            await offload(require_native_jobs_runtime_allowed, self.service, config)
-            self.runtime = self.manager.runtime_factory(self.service, self.conversation_id, config, self.approve, self.emit)
+            record = await offload(partial(
+                require_native_jobs_runtime_allowed, self.service, config,
+                allow_durable=True))
+            acquired_durable = record is not None and record.mode == MODE_DURABLE
+            if acquired_durable:
+                await self._acquire_durable_claim(record)
+            runtime = self.manager.runtime_factory(
+                self.service, self.conversation_id, config, self.approve, self.emit)
+            self.runtime = runtime
+            if acquired_durable:
+                # Never transfer an unresolved native claim to a later SDK or
+                # other non-durable runtime after a configuration change.
+                self.durable_runtime = runtime
             self.fingerprint = config["fingerprint"]
             self.mcp_inventory = inventory
             await self.runtime.connect()
         if self.current_run_id:
             for source in config.get("mcp_unavailable", []):
                 await self.emit("mcp.unavailable", source)
+
+    async def _acquire_durable_claim(self, record):
+        """Commit this conversation's durable claim before any runtime work.
+
+        The claim transaction re-validates the authoritative deployment
+        mode/fence atomically with the admission write.  A cancellation after
+        the commit is never followed by a release here: the row stays active
+        and every retry is refused before the factory/connect, so no second
+        process can be spawned.
+        """
+        if self.durable_claim is not None:
+            from .native_jobs_writer_lifecycle import ERROR_UNRESOLVED
+            raise AppError(503, ERROR_UNRESOLVED,
+                           "此会话上一笔原生执行尚未确认退出，执行器暂不可用")
+        from .native_jobs_writer_lifecycle import acquire_durable_claim
+        holder = {}
+        try:
+            claim = await offload_write(partial(
+                acquire_durable_claim, self.service, self.conversation_id,
+                fence=record.fence, holder=holder))
+        except BaseException:
+            if holder:
+                # The transaction committed but this actor was cancelled before
+                # it could adopt the claim.  A process may have been started:
+                # never release it from the cancellation path.
+                log.warning(
+                    "Native Jobs durable claim committed but was not adopted "
+                    "for conversation %s; the admission stays active",
+                    self.conversation_id)
+            raise
+        self.durable_claim = claim
+        self.durable_runtime = None
+
+    async def _release_durable_claim(self, runtime):
+        """Release this actor's exact claim after a verified close only.
+
+        The caller has already passed the exact captured-process exit proof.
+        A failed release keeps the row active and therefore blocks every later
+        claim; this method never retries, expires or deletes it.
+        """
+        claim = self.durable_claim
+        if claim is None or self.durable_runtime is not runtime:
+            return
+        from .native_jobs_writer_lifecycle import release_durable_claim
+        try:
+            result = await offload_write(release_durable_claim, self.service, claim)
+        except Exception:
+            log.warning(
+                "Native Jobs durable claim release failed for conversation %s; "
+                "the admission stays active", self.conversation_id)
+            return
+        if result.released:
+            self.durable_claim = None
+            self.durable_runtime = None
+            return
+        log.warning(
+            "Native Jobs durable claim was not released for conversation %s "
+            "(%s); the admission stays active",
+            self.conversation_id, result.outcome)
 
     async def _close_runtime(self, *, require_reaped: bool):
         """Close this actor's runtime and fence an unproven process exit.
@@ -1062,6 +1143,12 @@ class SessionActor:
             if process is not None:
                 self._fence_native_runtime(runtime, process)
             raise
+        if process is not None:
+            # The exact captured process object passed ``require_process_reaped``:
+            # this is the only path that may release the exact durable claim.
+            # ``process is None`` means no process was ever observed, which is
+            # never treated as an exit proof.
+            await self._release_durable_claim(runtime)
 
     @staticmethod
     def _require_native_process_exit(runtime, process):

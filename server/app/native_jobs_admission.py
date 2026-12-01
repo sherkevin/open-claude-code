@@ -157,6 +157,23 @@ class AdmissionUnavailable(AdmissionError):
     code = "NATIVE_WRITER_ADMISSION_UNAVAILABLE"
 
 
+class AdmissionModeRefused(AdmissionError):
+    """An ``authorize`` callback refused this claim inside its transaction.
+
+    The product deployment-mode wiring raises this from the callback passed to
+    :meth:`NativeJobsWriterAdmission.admit`, so the authoritative mode/fence
+    check shares the claim's ``BEGIN IMMEDIATE`` transaction.  Keeping the
+    exception in this module avoids making the isolated admission contract
+    depend on the deployment-mode module; ``reason`` is an opaque short tag.
+    """
+
+    code = "NATIVE_WRITER_ADMISSION_MODE_REFUSED"
+
+    def __init__(self, message: str, *, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _identifier(value, label: str) -> str:
     if type(value) is not str or not 1 <= len(value) <= MAX_IDENTIFIER:
         raise ValueError(f"{label} must be a non-empty string of at most {MAX_IDENTIFIER} characters")
@@ -351,7 +368,8 @@ class NativeJobsWriterAdmission:
     # -- write ------------------------------------------------------------
     def admit(self, conversation_id: str, *,
               expected_generation: int | None = None,
-              holder: dict | None = None) -> WriterClaim:
+              holder: dict | None = None,
+              authorize=None) -> WriterClaim:
         """Atomically claim the next generation for one conversation.
 
         A fresh conversation starts at generation 1.  A released row may be
@@ -363,12 +381,22 @@ class NativeJobsWriterAdmission:
         ``holder`` is an optional sink for the committed claim so a caller
         cancelled after the commit can still release the exact token.  It is
         populated only after the transaction has committed and verified.
+
+        ``authorize`` is an optional synchronous callback executed inside the
+        same ``BEGIN IMMEDIATE`` transaction, after the schema check and before
+        the row is read or written.  A product caller uses it to require the
+        authoritative deployment mode/fence in the same transaction as the
+        claim instead of trusting an earlier, separate read.  The callback must
+        not await and must not open, commit or roll back a transaction; raising
+        aborts the claim and leaves no row behind.
         """
         if not self.enabled:
             raise AdmissionDisabled(
                 "native Jobs writer admission is disabled")
         if holder is not None and type(holder) is not dict:
             raise TypeError("holder must be a dict")
+        if authorize is not None and not callable(authorize):
+            raise TypeError("authorize must be callable")
         conversation_id = _identifier(conversation_id, "conversation id")
         expected = _expected_generation(expected_generation)
         token = self._token_factory()
@@ -378,6 +406,10 @@ class NativeJobsWriterAdmission:
         try:
             with self.db.transaction():
                 _require_schema(self.db)
+                if authorize is not None:
+                    # Same BEGIN IMMEDIATE transaction as the insert/CAS below:
+                    # a concurrent migration is serialized with this decision.
+                    authorize()
                 row = self.db.one(
                     f"SELECT {_SELECT_COLUMNS} FROM {TABLE} WHERE conversation_id=?",
                     (conversation_id,),

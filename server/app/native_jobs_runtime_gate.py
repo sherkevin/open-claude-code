@@ -17,9 +17,12 @@ Rules
 * A valid ``durable`` marker never admits a host whose configuration is unset
   or ``legacy`` -- that host expects legacy and must fail closed.
 * A matching ``durable`` marker plus explicit ``durable`` configuration is
-  still refused: the durable writer/claim lifecycle is not wired into product
-  runtime construction yet, so this code must not silently fall back to the
-  legacy runtime.
+  accepted only for the parent ``SessionActor`` path (``allow_durable=True``).
+  That caller must acquire the durable writer claim before the factory/connect;
+  the claim re-validates the same mode/fence inside its own transaction.  Every
+  other path (Harness child creation, a future producer, an unconfigured
+  caller) is still refused, so this gate never silently falls back to the
+  legacy runtime under a durable marker.
 * SDK/``claude`` and every other executor bypass this function entirely.
 
 The check is deliberately before construction, so a rejection never calls the
@@ -60,7 +63,7 @@ ERROR_DURABLE_UNWIRED = "NATIVE_JOBS_DEPLOYMENT_GATE_DURABLE_UNWIRED"
 _MISSING_MESSAGE = "原生任务部署模式尚未完成显式初始化，执行器暂不可用"
 _INVALID_MESSAGE = "原生任务部署模式状态无法核验，执行器暂不可用"
 _MISMATCH_MESSAGE = "此主机的原生任务部署模式与数据库记录不一致，执行器暂不可用"
-_DURABLE_MESSAGE = "原生任务持久写入尚未接入，durable 模式暂不允许启动执行器"
+_DURABLE_MESSAGE = "原生任务 durable 模式尚未授权此执行路径，执行器暂不可用"
 
 
 def _reject(code: str, message: str) -> AppError:
@@ -96,7 +99,8 @@ def _schema_object_present(db, name: str) -> bool:
     ))
 
 
-def require_native_jobs_runtime_allowed(service, config):
+def require_native_jobs_runtime_allowed(service, config, *,
+                                        allow_durable: bool = False):
     """Fail closed unless this host may construct a native Harness runtime.
 
     ``config`` is the conversation runtime configuration that
@@ -104,7 +108,17 @@ def require_native_jobs_runtime_allowed(service, config):
     returns immediately, preserving SDK and other executors.  The function
     only reads: it never runs DDL, never bootstraps a marker and never mutates
     an admission row.
+
+    ``allow_durable`` is true only for the parent ``SessionActor`` path.  It
+    permits a matching explicit ``durable`` configuration and marker to
+    continue, but the caller must then acquire the durable writer claim before
+    the factory/connect: that claim re-validates the authoritative mode/fence
+    inside its own ``BEGIN IMMEDIATE`` transaction.  The default false keeps
+    Harness child creation and every other path refused while the marker is
+    durable.
     """
+    if type(allow_durable) is not bool:
+        raise ValueError("allow_durable must be a bool")
     if not isinstance(config, dict) or config.get("runtime_type") != "harness":
         return None
     expected_mode, explicit = configured_mode(service.settings)
@@ -142,11 +156,17 @@ def require_native_jobs_runtime_allowed(service, config):
                     "marker=%s", expected_mode, record.mode)
         raise _reject(ERROR_MISMATCH, _MISMATCH_MESSAGE)
     if record.mode == MODE_DURABLE:
-        # The marker matches, but durable writer admission/claim release is not
-        # wired to runtime construction.  Never silently use the legacy path.
-        log.warning("Native Jobs deployment mode is durable but the durable "
-                    "writer lifecycle is not wired")
-        raise _reject(ERROR_DURABLE_UNWIRED, _DURABLE_MESSAGE)
+        if not allow_durable:
+            # Child creation, a producer path or any caller that did not opt in
+            # must never spawn under a durable marker.
+            log.warning("Native Jobs deployment mode is durable but this "
+                        "runtime creation path is not authorized for it")
+            raise _reject(ERROR_DURABLE_UNWIRED, _DURABLE_MESSAGE)
+        # The parent actor acquires the durable writer claim next; that claim
+        # re-validates this exact mode and fence in its BEGIN IMMEDIATE
+        # transaction before the factory/connect.  This read alone is not the
+        # decision.
+        return record
     if admission_present:
         try:
             unresolved = store.unresolved_count()

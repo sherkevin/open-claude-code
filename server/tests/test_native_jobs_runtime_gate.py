@@ -105,7 +105,7 @@ def gate(db, mode="", runtime_type="harness"):
     )
 
 
-def ensure_runtime(db, mode="", runtime_type="harness"):
+def ensure_runtime(db, mode="", runtime_type="harness", probe=None):
     """Run one real actor path and record factory/connect calls."""
 
     async def scenario():
@@ -120,6 +120,8 @@ def ensure_runtime(db, mode="", runtime_type="harness"):
 
         def factory(*_args, **_kwargs):
             calls.append("factory")
+            if probe is not None:
+                probe()
             return Runtime()
 
         manager = RunManager(service_for(db, mode, runtime_type),
@@ -271,7 +273,8 @@ def test_durable_marker_denies_default_and_legacy_hosts(tmp_path):
         db.close()
 
 
-def test_matching_durable_mode_is_refused_until_the_writer_lifecycle_is_wired(tmp_path):
+def test_non_parent_paths_are_refused_under_a_matching_durable_marker(tmp_path):
+    """The gate's default (child/producer) path never spawns under durable."""
     db = open_database(tmp_path / "app.sqlite3")
     try:
         bootstrap(db, MODE_DURABLE)
@@ -348,13 +351,31 @@ def test_rejection_happens_before_the_runtime_factory_and_connect(tmp_path):
         db.close()
 
 
-def test_matching_durable_host_also_stops_before_factory_and_connect(tmp_path):
+def test_matching_durable_host_claims_before_factory_and_connect(tmp_path):
     db = open_database(tmp_path / "app.sqlite3")
     try:
         bootstrap(db, MODE_DURABLE)
-        calls, error = ensure_runtime(db, MODE_DURABLE)
-        assert error is not None and error.code == ERROR_DURABLE_UNWIRED
-        assert calls == []
+        seen = []
+
+        def probe():
+            row = db.one(
+                f"SELECT state,generation FROM {admission.TABLE} "
+                "WHERE conversation_id=?", ("conversation-gate",))
+            seen.append(None if row is None else (row["state"], row["generation"]))
+
+        calls, error = ensure_runtime(db, MODE_DURABLE, probe=probe)
+        assert error is None
+        # The committed claim row is already active when the factory runs,
+        # i.e. before construction and before connect.
+        assert seen == [("active", 1)]
+        assert "factory" in calls
+        assert "connect" in calls
+        row = db.one(
+            f"SELECT state FROM {admission.TABLE} WHERE conversation_id=?",
+            ("conversation-gate",))
+        # The injected runtime never publishes an owned process, so the close
+        # path has no exit proof and must leave the claim active.
+        assert row["state"] == "active"
     finally:
         db.close()
 

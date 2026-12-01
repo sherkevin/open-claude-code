@@ -653,6 +653,9 @@ def _close_actor(manager, runtime) -> SessionActor:
     actor = object.__new__(SessionActor)
     actor.manager, actor.conversation_id, actor.runtime = (
         manager, "conversation", runtime)
+    # This synthetic actor bypasses __init__; mirror its default claim state.
+    actor.durable_claim = None
+    actor.durable_runtime = None
     return actor
 
 
