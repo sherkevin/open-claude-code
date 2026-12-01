@@ -1009,3 +1009,75 @@ def test_count_cells_reject_non_integer_or_negative_values():
             assert project_matrix_result(query, result) is None
         result["structuredContent"]["data"] = [[0]]
         assert project_matrix_result(query, result)["rows"] == [{"n": 0}]
+
+
+def stock_sum_fixture():
+    # Native wire shape proven from exact customer tool receipts; all cells
+    # here are synthetic. No customer values, request IDs or records.
+    q={"dataset":"erp_inv_main_account",
+       "select":[{"field":"Unit_Name","alias":"unit_name"},
+                 {"field":"Current_Qty","aggregate":"sum","alias":"stock_qty_sum"}],
+       "group_by":["Unit_Name"],"page":1,"rows":20}
+    z={"dataset":q["dataset"],
+       "columns":[{"name":"unit_name","label":"主计量单位","type":"string"},
+                  {"name":"stock_qty_sum","label":"sum(库存现有量)","type":"decimal"}],
+       "data":[["fixture_unit_a",0],["fixture_unit_b",12.345678]],
+       "page":1,"rows":20,"has_more":True}
+    return q,z
+
+
+def test_native_stock_sum_explicit_alias_and_decimal_page():
+    from app.huawi_matrix_projection import matrix_receipt_metadata, matrix_presentation_receipt
+    q,z=stock_sum_fixture()
+    result={"content":[],"structuredContent":z}
+    p=project_matrix_result(q,result)
+    assert p is not None
+    assert p["rows"]==[{"unit_name":"fixture_unit_a","stock_qty_sum":0},
+                       {"unit_name":"fixture_unit_b","stock_qty_sum":12.345678}]
+    assert p["scope_verified"] is False and p["aggregate_value_verified"] is False
+    assert p["total"] is None and p["complete"] is None and p["zero_cell_count"]==1
+    meta=matrix_receipt_metadata(q,result)
+    assert meta["matrix_receipt"]["group_by"]==["unit_name"]
+    assert meta["matrix_receipt"]["stock_unit_sum"] is True
+    card=meta["business_result"]
+    assert card["columns"]==[{"key":"unit_name","label":"计量单位","type":"string"},
+                             {"key":"stock_qty_sum","label":"库存现有量（SUM）","type":"number"}]
+    assert card["rows"]==p["rows"] and card["complete"] is None and card["total_rows"] is None
+    assert not card.get("host_verified_aggregates")
+    assert "不跨单位" in matrix_presentation_receipt(meta)
+    assert "若结果卡提供图表选项" not in matrix_presentation_receipt(meta)
+    q["page"]=2;z.update(page=2,has_more=False,data=[["fixture_unit_c",-0.25]])
+    assert project_matrix_result(q,result)["rows"]==[{"unit_name":"fixture_unit_c","stock_qty_sum":-0.25}]
+    z.update(data=[],has_more=False)
+    assert project_matrix_result(q,result)["classification"]=="valid_empty_page"
+
+
+def test_native_stock_sum_only_proven_dataset_field_group_and_shape():
+    q,z=stock_sum_fixture()
+    def check(q,z):
+        assert project_matrix_result(q,{"content":[],"structuredContent":z}) is None
+    for change in ({"dataset":"other_dataset"},{"group_by":[]},{"group_by":["unit_name"]},
+                   {"filters":[{"field":"Unit_Name","op":"eq","value":"fixture_unit_a"}]},
+                   {"order_by":[{"field":"stock_qty_sum","direction":"desc"}]},{"page":3},
+                   {"select":[{"field":"Unit_Name","alias":"unit_name"},{"field":"P_Qty","aggregate":"sum","alias":"stock_qty_sum"}]},
+                   {"select":[{"field":"Unit_Name","alias":"unit_name"},{"field":"Current_Qty","aggregate":"avg","alias":"stock_qty_sum"}]},
+                   {"select":[{"field":"Unit_Name","alias":"unit_name"},{"field":"Current_Qty","aggregate":"sum","alias":"unit_name"}]}):
+        check({**q,**change},z)
+    for cell in (True,None,"12.3",float("inf"),float("nan"),9_007_199_254_740_992,1e100):
+        zz=copy.deepcopy(z);zz["data"][0][1]=cell;check(q,zz)
+    for bad in ("number","string"):
+        zz=copy.deepcopy(z);zz["columns"][1]["type"]=bad;check(q,zz)
+    zz=copy.deepcopy(z);zz["columns"][0]["name"]="wrong";check(q,zz)
+    zz=copy.deepcopy(z);zz["data"][1][0]=zz["data"][0][0];check(q,zz)
+    assert project_matrix_result(q,{"isError":True,"structuredContent":z}) is None
+    assert project_matrix_result(q,{"content":[{"type":"text","text":json.dumps(z)}]}) is None
+
+
+def test_native_stock_sum_binds_alternative_safe_aliases_and_no_alias_dimension():
+    q,z=stock_sum_fixture()
+    q["select"]=[{"field":"Unit_Name"},{"field":"Current_Qty","aggregate":"sum","alias":"qty"}]
+    z["columns"][0]["name"]="Unit_Name";z["columns"][1]["name"]="qty"
+    p=project_matrix_result(q,{"structuredContent":z})
+    assert p is not None and p["rows"][0]=={"Unit_Name":"fixture_unit_a","qty":0}
+    q["select"][0]["alias"]="measure_unit";z["columns"][0]["name"]="measure_unit"
+    assert project_matrix_result(q,{"structuredContent":z})["rows"][0]["measure_unit"]=="fixture_unit_a"

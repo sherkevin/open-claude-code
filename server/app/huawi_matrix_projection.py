@@ -28,9 +28,12 @@ resolved item by item with the observed structured wire shape::
      "alias": "distinct_count"}
 
 Each returned ``columns[].name`` must equal the selected field name or its
-explicit alias, in order, with no extra, missing or duplicate column. Only
-``count`` and ``count_distinct`` are accepted; any other aggregate is
-unproven and fails closed. A ``group_by`` field must be an actually selected
+explicit alias, in order, with no extra, missing or duplicate column.
+The generic aggregate contract remains COUNT and COUNT DISTINCT. A separate,
+narrow contract recognizes the observed stock ledger SUM(Current_Qty)
+grouped by Unit_Name, with a plain-field alias and decimal cells. It does
+not certify the quantities, mix units or authorize another query. Other
+SUM, AVG and unobserved aggregate shapes fail closed. A ``group_by`` field must be an actually selected
 plain field, never an aggregate alias. ``order_by`` refers to output names
 or aliases, but nested filter operators and sort directions are not
 interpreted. No SQL strings, missing aggregate fields or missing aliases are
@@ -168,6 +171,44 @@ def _select(value):
     }
 
 
+def _stock_unit_sum_select(query):
+    """Observed stock ledger contract, not a generic SUM capability.
+
+    Native hwmcp__query receipts for pages 1 and 2 on 2026-12-01
+    contained a positional [unit_name, stock_qty_sum] matrix, declared
+    string/decimal. Allow only that business field pair and group, with
+    explicit pagination and no filters/order. Other datasets, fields,
+    grouping, aggregate functions and ambiguous aliases stay rejected.
+    """
+    if (query.get("dataset") != "erp_inv_main_account"
+            or query.get("group_by") != ["Unit_Name"]
+            or query.get("filters", []) != []
+            or query.get("order_by", []) != []
+            or "page" not in query or "rows" not in query):
+        return None
+    items = query.get("select")
+    if not isinstance(items, list) or len(items) != 2:
+        return None
+    unit, qty = items
+    if not isinstance(unit, dict) or not isinstance(qty, dict):
+        return None
+    if (set(unit) not in ({"field"}, {"field", "alias"})
+            or unit.get("field") != "Unit_Name"
+            or set(qty) != {"field", "aggregate", "alias"}
+            or qty.get("field") != "Current_Qty"
+            or qty.get("aggregate") != "sum"):
+        return None
+    unit_name = unit.get("alias", "Unit_Name")
+    qty_name = qty["alias"]
+    if not _field(unit_name) or not _field(qty_name) or unit_name == qty_name:
+        return None
+    return {
+        "outputs": [unit_name, qty_name],
+        "plain_fields": {"Unit_Name"},
+        "aggregates": [{"field": "Current_Qty", "aggregate": "sum", "alias": qty_name}],
+    }
+
+
 def _normalized_query(query):
     if not isinstance(query, dict) or set(query) - _QUERY_KEYS:
         return None
@@ -175,8 +216,12 @@ def _normalized_query(query):
     if not _dataset(dataset):
         return None
     select = _select(query.get("select"))
+    stock_unit_sum = False
     if select is None:
-        return None
+        select = _stock_unit_sum_select(query)
+        if select is None:
+            return None
+        stock_unit_sum = True
 
     filters = query.get("filters", [])
     group_by = query.get("group_by", [])
@@ -226,6 +271,7 @@ def _normalized_query(query):
         "page": page,
         "rows": rows,
         "include_total": include_total,
+        "stock_unit_sum": stock_unit_sum,
     }
 
 
@@ -380,13 +426,31 @@ def project_matrix_result(query, result):
     data = _data(payload["data"], len(columns))
     if data is None or len(data) > rows_field:
         return None
-    # COUNT and COUNT DISTINCT are nonnegative safe integers, not arbitrary
-    # scalars. Reject malformed aggregate cells even in an uncertified table.
-    aggregate_indices = [normalized["select_outputs"].index(item["alias"])
-                         for item in normalized["select_aggregates"]]
-    if any(not _integer(row[index], 0, MAX_SAFE_INTEGER)
-           for row in data for index in aggregate_indices):
-        return None
+    stock_unit_sum = normalized["stock_unit_sum"]
+    if stock_unit_sum:
+        # The observed native decimal is a JSON number, never a coerced
+        # string, Boolean, inferred zero or non-finite value. Preserve each
+        # row literally; negative stock is not silently clamped.
+        if [column["type"] for column in columns] != ["string", "decimal"]:
+            return None
+        units = set()
+        for unit, value in data:
+            if (unit is not None and
+                    (type(unit) is not str or not unit.strip() or len(unit) > 100)):
+                return None
+            if unit in units:
+                return None  # a duplicate group is ambiguous
+            units.add(unit)
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or abs(value) > MAX_SAFE_INTEGER):
+                return None
+    else:
+        # COUNT and COUNT DISTINCT remain nonnegative safe integers.
+        aggregate_indices = [normalized["select_outputs"].index(item["alias"])
+                             for item in normalized["select_aggregates"]]
+        if any(not _integer(row[index], 0, MAX_SAFE_INTEGER)
+               for row in data for index in aggregate_indices):
+            return None
 
     total_present = "total" in payload
     total = payload.get("total")
@@ -474,6 +538,8 @@ def project_matrix_result(query, result):
         warnings.append(
             "聚合列按显式 alias 与本请求 select 绑定；聚合值未经宿主独立核验，"
             "不证明底层记录真值或完整范围。")
+    if stock_unit_sum:
+        warnings.append("库存现有量按主计量单位逐组展示；不同单位不可比较或求和，未知单位不补默认值。")
     projection = {
         "schema_version": "huawi-matrix-projection/v1",
         "classification": classification,
@@ -517,6 +583,9 @@ def project_matrix_result(query, result):
         "aggregate_value_verified": False,
         "warnings": warnings,
     }
+    if stock_unit_sum:
+        projection["stock_unit_sum"] = True
+        projection["group_output_columns"] = [normalized["select_outputs"][0]]
     try:
         encoded = json.dumps(
             projection, ensure_ascii=False, separators=(",", ":"),
@@ -541,9 +610,16 @@ def matrix_receipt_metadata(query, result, source_ids=()):
     p = project_matrix_result(query, result)
     if p is None or (p["has_aggregate"] and not p["grouped"]):
         return None
+    stock_unit_sum = p.get("stock_unit_sum") is True
+    # Fixed host labels also identify the row-unit field to the existing
+    # chart unit guard, even when the model chose a different safe alias.
+    columns = ([{"key": p["columns"][0]["name"], "label": "计量单位", "type": "string"},
+                {"key": p["columns"][1]["name"], "label": "库存现有量（SUM）", "type": "number"}]
+               if stock_unit_sum else
+               [{"key": c["name"], "label": c["name"]} for c in p["columns"]])
     card = project_business_result({"structuredContent": {
         "title": "工具报告查询结果（当前页）",
-        "columns": [{"key": c["name"], "label": c["name"]} for c in p["columns"]],
+        "columns": columns,
         "rows": p["rows"],
         "warnings": p["warnings"],
     }}, source_ids)
@@ -554,6 +630,12 @@ def matrix_receipt_metadata(query, result, source_ids=()):
         "has_more", "total_basis", "grouped", "group_by", "filtered", "scope_verified",
         "aggregate_value_verified", "pagination_completeness", "select_column_binding"
     )}
+    if stock_unit_sum:
+        # The frontend consumes output column names as its grouping keys.
+        # Keep the requested source field separately for diagnostics.
+        receipt["group_fields"] = receipt["group_by"]
+        receipt["group_by"] = p["group_output_columns"]
+        receipt["stock_unit_sum"] = True
     return {"matrix_receipt": receipt, "business_result": card}
 
 
@@ -573,5 +655,9 @@ def matrix_presentation_receipt(metadata):
         + ("若结果卡提供图表选项，可提示用户直接切换图表，无需额外调用工具或生成文件。"
            "图表仅使用本次返回行，不重新聚合、不跨单位混算。"
            "不得声称已渲染或保证图表可用，也不要因模型不能直接绘图就断言工作台没有图表。"
-           if p["grouped"] and p["returned_rows"] >= 2 else "")
+           if p["grouped"] and p["returned_rows"] >= 2
+           and not p.get("stock_unit_sum") else "")
+        + ("库存现有量只按本页主计量单位分别展示，请使用表格。"
+           "不跨单位比较、求和或绘制共用数轴，不将空页解释为库存零。"
+           if p.get("stock_unit_sum") else "")
     )

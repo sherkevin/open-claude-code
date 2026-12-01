@@ -9,6 +9,7 @@ from test_api import PASSWORD, login
 from test_harness_mcp_tools import mcp_server, SYNTHETIC_CREDENTIAL
 from harness_mcp_fixture import local_model_server
 from test_huawi_matrix_runtime import QUERY, PAYLOAD
+from test_huawi_matrix_projection import stock_sum_fixture
 SCHEMA={"type":"object","properties":{"dataset":{"type":"string"},"select":{"type":"array","items":{"type":"object"}},"rows":{"type":"integer"},"page":{"type":"integer"},"filters":{"type":"array"},"group_by":{"type":"array"},"order_by":{"type":"array"},"include_total":{"type":"boolean"}},"required":list(QUERY),"additionalProperties":False}
 
 def wait_for(client, run_id, statuses, timeout=40):
@@ -22,13 +23,17 @@ def wait_for(client, run_id, statuses, timeout=40):
         time.sleep(.05)
     raise AssertionError("product run did not reach expected state")
 
+@pytest.mark.parametrize("variant",["count","stock_sum"])
 @pytest.mark.parametrize("case",["allow","mismatch","deny"])
-def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_server,case):
+def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_server,case,variant):
     for k in PROVIDER_KEYS:monkeypatch.delenv(k,raising=False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
     mcp_server.tools=[{"name":"query","description":"Count synthetic records","inputSchema":SCHEMA,"annotations":{"readOnlyHint":True}}]
     import copy
-    mcp_server.structured_override=copy.deepcopy(PAYLOAD)
+    query,payload=(copy.deepcopy(QUERY),copy.deepcopy(PAYLOAD)) if variant=="count" else stock_sum_fixture()
+    if variant=="stock_sum":
+        query.update(filters=[],order_by=[],include_total=False)
+    mcp_server.structured_override=payload
     if case=="mismatch":
         mcp_server.structured_override["columns"][0]["name"]="unselected"
     catalog=tmp_path/"catalog.json"
@@ -51,7 +56,7 @@ def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_
         cid=response.json()["id"]
         name=f"mcp__c{connection['id']}__query"
         marker="PRODUCT_MATRIX_"+case.upper()
-        local_model_server.actions[marker]=(name,QUERY)
+        local_model_server.actions[marker]=(name,query)
         response=client.post(f"/api/v1/conversations/{cid}/messages",json={"client_request_id":"sdk-product-"+case,"text":marker,"file_ids":[],"auto_route":False})
         assert response.status_code==202,response.text
         rid=response.json()["run_id"]
@@ -73,13 +78,13 @@ def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_
         print("PRODUCT_PROBE",json.dumps({"case":case,"status":settled["status"],"model_requests":len(local_model_server.requests),"mcp_calls":len(mcp_server.calls),"approval_count":len(pending["approvals"]),"started":len(started),"dispatched":len(dispatched),"completions":facts},ensure_ascii=False),flush=True)
         assert SYNTHETIC_CREDENTIAL not in trace.text
         assert SYNTHETIC_CREDENTIAL not in json.dumps(local_model_server.requests)
-        assert ("若结果卡提供图表选项" in json.dumps(local_model_server.requests,ensure_ascii=False)) == (case=="allow")
+        assert ("若结果卡提供图表选项" in json.dumps(local_model_server.requests,ensure_ascii=False)) == (case=="allow" and variant=="count")
         if case=="deny":
             assert not mcp_server.calls and not any("matrix_receipt" in e or "business_result" in e for e in completions)
             return
         assert settled["status"]=="succeeded",settled
         assert len(mcp_server.calls)==1 and len(completions)==1
-        assert mcp_server.calls[0]["arguments"]==QUERY
+        assert mcp_server.calls[0]["arguments"]==query
         assert len(started)==len(dispatched)==1
         assert started[0]["tool_call_id"]==dispatched[0]["tool_call_id"]==completions[0]["tool_call_id"]
         if case=="mismatch":
@@ -89,7 +94,15 @@ def test_product_sdk_grouped_matrix(tmp_path,monkeypatch,mcp_server,local_model_
             receipt=completions[0]["matrix_receipt"]
             assert receipt["scope_verified"] is False
             assert receipt["aggregate_value_verified"] is False
-            assert completions[0]["business_result"]["rows"]==[{"category":"A","cnt":0},{"category":"B","cnt":3}]
+            if variant=="stock_sum":
+                assert receipt["stock_unit_sum"] is True and receipt["group_by"]==["unit_name"]
+                assert completions[0]["business_result"]["rows"]==[
+                    {"unit_name":"fixture_unit_a","stock_qty_sum":0},
+                    {"unit_name":"fixture_unit_b","stock_qty_sum":12.345678}]
+                assert "不跨单位比较、求和或绘制共用数轴" in json.dumps(local_model_server.requests,ensure_ascii=False)
+                assert not completions[0]["business_result"].get("host_verified_aggregates")
+            else:
+                assert completions[0]["business_result"]["rows"]==[{"category":"A","cnt":0},{"category":"B","cnt":3}]
             assert completions[0]["business_result"]["complete"] is None
             assert completions[0]["business_result"]["total_rows"] is None
         assert "count_receipt" not in completions[0]

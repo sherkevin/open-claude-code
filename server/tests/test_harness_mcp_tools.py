@@ -663,9 +663,10 @@ def test_business_error_result_never_registers_successful_evidence(system):
     assert stages[-1]["status"] == "unknown" and stages[-1]["source_count"] == 0
 
 
-def test_business_tool_error_projects_only_known_code_and_verified_request_id(system):
+@pytest.mark.parametrize("upstream_code", ["QUERY_EXECUTION_FAILED", "QUERY_NOT_SUPPORTED", "EXECUTION_FAILED"])
+def test_business_tool_error_projects_only_known_code_and_verified_request_id(system, upstream_code):
     system.server.failure_payload = {
-        "code": "QUERY_EXECUTION_FAILED",
+        "code": upstream_code,
         "request_id": KNOWN_REQUEST_ID,
         "message": f"customer row P-900 and credential {SYNTHETIC_CREDENTIAL}",
         "record": {"contract": "private business record"},
@@ -676,7 +677,7 @@ def test_business_tool_error_projects_only_known_code_and_verified_request_id(sy
     event = completed(system)
     assert event["success"] is False and event["source_ids"] == []
     assert event["error_code"] == "HARNESS_MCP_TOOL_ERROR"
-    assert "QUERY_EXECUTION_FAILED" in event["error_message"]
+    assert f"错误码 {upstream_code}，请求号 {KNOWN_REQUEST_ID}" in event["error_message"]
     assert KNOWN_REQUEST_ID in event["error_message"]
     public = dump({"result": result, "event": event})
     assert "customer row P-900" not in public
@@ -1055,3 +1056,19 @@ def test_auto_mode_never_accepts_legacy_write_flag(system):
         assert (await asyncio.wait_for(task, 8))["is_error"]
         assert not system.server.calls
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("upstream_code", ["QUERY_NOT_SUPPORTED", "EXECUTION_FAILED"])
+def test_native_text_only_error_returns_keep_only_the_verified_code_and_id(upstream_code):
+    from app.mcp_tools import tool_result_failure
+    payload={"code":upstream_code,"request_id":KNOWN_REQUEST_ID,
+             "message":"PRIVATE_FIXTURE_BODY"}
+    result=SimpleNamespace(structuredContent=None,content=[{"type":"text","text":dump(payload)}])
+    assert known_upstream_tool_error(result)==(upstream_code,KNOWN_REQUEST_ID)
+    failure=tool_result_failure(result)
+    assert failure.code=="HARNESS_MCP_TOOL_ERROR"
+    assert f"错误码 {upstream_code}，请求号 {KNOWN_REQUEST_ID}" in failure.message
+    assert "PRIVATE_FIXTURE_BODY" not in failure.message
+    assert KNOWN_REQUEST_ID not in tool_result_failure(result,KNOWN_REQUEST_ID).message
+    conflict=SimpleNamespace(structuredContent={"code":"QUERY_EXECUTION_FAILED","request_id":KNOWN_REQUEST_ID},content=result.content)
+    assert known_upstream_tool_error(conflict)==(None,None)

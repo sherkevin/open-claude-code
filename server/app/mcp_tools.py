@@ -37,7 +37,12 @@ MCP_TIMEOUT_SECONDS = 60
 # Only upstream codes verified against real evidence may cross the trust
 # boundary. Adding a code requires captured, reviewed protocol evidence, not a
 # model or remote message claiming it is safe.
-KNOWN_UPSTREAM_TOOL_ERROR_CODES = frozenset({"QUERY_EXECUTION_FAILED"})
+# The additional two codes were captured in the exact native MCP result
+# JSON on 2026-12-01, bound to hwmcp__query call/result pairs. Never expose
+# the remote message body or accept arbitrary codes.
+KNOWN_UPSTREAM_TOOL_ERROR_CODES = frozenset({
+    "QUERY_EXECUTION_FAILED", "QUERY_NOT_SUPPORTED", "EXECUTION_FAILED",
+})
 # A correlation ID is echoed only when it is exactly a canonical UUID. This is
 # the same bounded shape the connector's local diagnostic already validates.
 UPSTREAM_REQUEST_ID = re.compile(

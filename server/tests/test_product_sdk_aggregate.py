@@ -21,7 +21,7 @@ def wait_for(client, run_id, statuses, timeout=40):
         time.sleep(.05)
     raise AssertionError("product run did not reach expected state")
 
-@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered","schema_changed","tool_error","known_tool_error","unknown_tool_error"])
+@pytest.mark.parametrize("case",["allow","zero","empty","deny","filtered","schema_changed","tool_error","known_tool_error","unknown_tool_error","unsupported_query_error","execution_failed_error"])
 def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,case):
     for k in PROVIDER_KEYS:monkeypatch.delenv(k,raising=False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
@@ -64,10 +64,13 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
         assert row["tool_name"]==name
         if case=="schema_changed":
             mcp_server.tools[0]["inputSchema"]["properties"]["new_field"]={"type":"string"}
-        if case in {"tool_error","known_tool_error","unknown_tool_error"}:
+        known_error_cases={"known_tool_error":"QUERY_EXECUTION_FAILED",
+                           "unsupported_query_error":"QUERY_NOT_SUPPORTED",
+                           "execution_failed_error":"EXECUTION_FAILED"}
+        if case in {"tool_error","unknown_tool_error",*known_error_cases}:
             mcp_server.failure_payload={"message":"UNTRUSTED_REMOTE_FAILURE_PAYLOAD", "secret":SYNTHETIC_CREDENTIAL}
-            if case in {"known_tool_error","unknown_tool_error"}:
-                mcp_server.failure_payload.update(code="QUERY_EXECUTION_FAILED" if case=="known_tool_error" else "REMOTE_PRIVATE_CODE",request_id=KNOWN_REQUEST_ID)
+            if case in {*known_error_cases,"unknown_tool_error"}:
+                mcp_server.failure_payload.update(code=known_error_cases.get(case,"REMOTE_PRIVATE_CODE"),request_id=KNOWN_REQUEST_ID)
         response=client.post(f"/api/v1/approvals/{row['id']}/decision",json={"decision":"deny" if case=="deny" else "allow"})
         assert response.status_code==200,response.text
         settled=wait_for(client,rid,{"succeeded"})
@@ -85,7 +88,7 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert not mcp_server.calls and not any("count_receipt" in e for e in completions)
             return
         assert settled["status"]=="succeeded",settled
-        if case in {"schema_changed", "tool_error", "known_tool_error", "unknown_tool_error"}:
+        if case in {"schema_changed","tool_error","unknown_tool_error",*known_error_cases}:
             assert len(completions)==1, completions
             result=completions[0]
             assert result["success"] is False
@@ -99,9 +102,9 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             requests=json.dumps(local_model_server.requests,ensure_ascii=False)
             assert "UNTRUSTED_REMOTE_FAILURE_PAYLOAD" not in requests
             assert ("目录或定义校验未通过" if case=="schema_changed" else "上游业务工具明确报告执行失败") in requests
-            if case=="known_tool_error":
-                assert "QUERY_EXECUTION_FAILED" in result["error_message"] and KNOWN_REQUEST_ID in result["error_message"], result
-                assert "QUERY_EXECUTION_FAILED" in requests and KNOWN_REQUEST_ID in requests
+            if case in known_error_cases:
+                assert f"错误码 {known_error_cases[case]}，请求号 {KNOWN_REQUEST_ID}" in result["error_message"], result
+                assert known_error_cases[case] in requests and KNOWN_REQUEST_ID in requests
             elif case=="unknown_tool_error":
                 assert "REMOTE_PRIVATE_CODE" not in trace.text+requests
                 assert KNOWN_REQUEST_ID not in trace.text+requests

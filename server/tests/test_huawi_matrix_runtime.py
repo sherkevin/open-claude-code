@@ -2,6 +2,7 @@
 import copy
 import json
 import pytest
+from test_huawi_matrix_projection import stock_sum_fixture
 from app.runtime import result_fact_metadata
 from test_huawi_real_harness_aggregate import (
     aggregate_harness_app, aggregate_mcp_server, local_model_server,
@@ -28,22 +29,26 @@ def test_group_matrix_projection_is_not_a_count_or_scope_certificate():
         assert "matrix_receipt" not in result_fact_metadata(True,result,[],bad)
     assert "matrix_receipt" not in result_fact_metadata(False,result,[],QUERY)
 
-def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app):
+@pytest.mark.parametrize("variant",["count","stock_sum"])
+def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app,variant):
     env=aggregate_harness_app
+    query,base=(copy.deepcopy(QUERY),copy.deepcopy(PAYLOAD)) if variant=="count" else stock_sum_fixture()
+    if variant=="stock_sum":
+        query.update(filters=[],order_by=[],include_total=False)
     for case in ("allow","mismatch","deny"):
-        payload=copy.deepcopy(PAYLOAD)
+        payload=copy.deepcopy(base)
         if case=="mismatch":
             payload["columns"][0]["name"]="unselected"
         env.mcp.state.payload=payload
         before=len(env.mcp.calls)
         model_before=len(env.model.requests)
-        rid=env.run("MATRIX_RUNTIME_"+case.upper(),QUERY)
+        rid=env.run("MATRIX_RUNTIME_"+case.upper(),query)
         pending=wait_run(env.client,rid,{"awaiting_approval","succeeded"})
         assert pending["status"]=="awaiting_approval"
         assert len(env.mcp.calls)==before
         assert not tool_events(env,rid,"tool.dispatched")
         row=pending["approvals"][0]
-        assert row["arguments"]==QUERY
+        assert row["arguments"]==query
         decide(env,row,"deny" if case=="deny" else "allow")
         wait_run(env.client,rid,{"succeeded"})
         done=tool_events(env,rid,"tool.completed")
@@ -51,9 +56,17 @@ def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app):
         assert done[0]["tool_call_id"]==tool_events(env,rid,"tool.started")[0]["tool_call_id"]
         assert len(env.mcp.calls)==before+(case!="deny")
         if case=="allow":
-            assert env.mcp.calls[-1]["arguments"]==QUERY
+            assert env.mcp.calls[-1]["arguments"]==query
             assert done[0]["matrix_receipt"]["scope_verified"] is False
-            assert done[0]["business_result"]["rows"]==[{"category":"A","cnt":0},{"category":"B","cnt":3}]
+            if variant=="stock_sum":
+                assert done[0]["matrix_receipt"]["stock_unit_sum"] is True
+                assert done[0]["matrix_receipt"]["group_by"]==["unit_name"]
+                assert done[0]["business_result"]["rows"]==[
+                    {"unit_name":"fixture_unit_a","stock_qty_sum":0},
+                    {"unit_name":"fixture_unit_b","stock_qty_sum":12.345678}]
+                assert not done[0]["business_result"].get("host_verified_aggregates")
+            else:
+                assert done[0]["business_result"]["rows"]==[{"category":"A","cnt":0},{"category":"B","cnt":3}]
             assert done[0]["business_result"]["total_rows"] is None
             assert done[0]["business_result"]["complete"] is None
         else:
@@ -73,7 +86,9 @@ def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app):
             if b.get("type")=="tool_result" and b.get("tool_use_id") in expected_tool_ids]
         if case=="allow":
             assert current_results, "current approved call never reached model"
-        assert ("若结果卡提供图表选项" in json.dumps(current_results,ensure_ascii=False)) == (case=="allow")
+        response_text=json.dumps(current_results,ensure_ascii=False)
+        assert ("若结果卡提供图表选项" in response_text) == (case=="allow" and variant=="count")
+        assert ("不跨单位比较、求和或绘制共用数轴" in response_text) == (case=="allow" and variant=="stock_sum")
 
 
 def test_ordinary_page_and_empty_are_distinct_and_do_not_certify_total():

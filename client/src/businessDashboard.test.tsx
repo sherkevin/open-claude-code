@@ -167,3 +167,21 @@ describe('ordinary result card starting view', () => {
     expect(requestedDisplay('改成表格，改用折线图').table).toBeUndefined();
   });
 });
+
+
+it('renders the native stock SUM card without comparing unlike unit quantities', () => {
+  const data = {...card, columns:[
+    {key:'measure_unit',label:'计量单位',type:'string'},
+    {key:'qty',label:'库存现有量（SUM）',type:'number'}
+  ], rows:[{measure_unit:'fixture_unit_a',qty:0},{measure_unit:'fixture_unit_b',qty:12.345678}],
+  complete:null, warnings:['不同单位不可比较或求和']};
+  const html=render([event(1,{business_result:data,matrix_receipt:{
+    grouped:true,group_by:['measure_unit'],group_fields:['Unit_Name'],stock_unit_sum:true
+  }})], '请用柱状图展示库存现有量');
+  expect(html).toContain('<table>');
+  expect(html).toContain('12.345678');
+  expect(html).toContain('不同单位不可比较或求和');
+  expect(html).not.toMatch(/class="br-bar-row"|class="br-columns"/);
+  const parsed=parseBusinessResult(data)!;
+  expect(unitContext(parsed,parsed.columns[1]).comparable).toBe(false);
+});
