@@ -41,11 +41,11 @@ function cellsByColumn(row: string): Record<string, string> {
     .map(match => [match[1], match[0]] as [string, string]));
 }
 
-function dataRow(xml: string): Record<string, string> {
+function dataRow(xml: string, headerLabel = '客户编号'): Record<string, string> {
   const rows = sheetRows(xml);
-  const header = rows.findIndex(row => row.body.includes('客户编号'));
-  expect(header).toBeGreaterThan(-1);
-  return cellsByColumn(rows[header + 1].body);
+  // Metadata rows precede the header, and the exported rows are last.
+  expect(rows.some(row => row.body.includes('>' + headerLabel + '<'))).toBe(true);
+  return cellsByColumn(rows[rows.length - 1].body);
 }
 
 describe('typed business-result export cells', () => {
@@ -105,7 +105,7 @@ describe('typed business-result export cells', () => {
       schema_version: 'business-result/v1', title: '编号', columns: [{key: 'code', label: '编号', type: 'number'}],
       rows: [{code: '00123'}], complete: true, synthetic: true, truncated: false, total_rows: 1, warnings: [], data_time: null,
     })!;
-    const cells = dataRow(businessResultSheetXML(result, 'run-1', 1));
+    const cells = dataRow(businessResultSheetXML(result, 'run-1', 1), '编号');
     expect(cells.A).toContain('t="inlineStr"');
     expect(cells.A).toContain('>00123<');
     expect(cells.A).not.toContain('<v>123</v>');
@@ -116,7 +116,7 @@ describe('typed business-result export cells', () => {
       schema_version: 'business-result/v1', title: '数值', columns: [{key: 'value', label: '数值', type: 'string'}],
       rows: [{value: 7.25}], complete: true, synthetic: true, truncated: false, total_rows: 1, warnings: [], data_time: null,
     })!;
-    const cells = dataRow(businessResultSheetXML(result, 'run-1', 1));
+    const cells = dataRow(businessResultSheetXML(result, 'run-1', 1), '数值');
     expect(cells.A).toContain('<v>7.25</v>');
     expect(cells.A).not.toContain('t="');
   });
