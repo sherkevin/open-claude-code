@@ -130,6 +130,8 @@ CAP-003 / 004 / 005 的收窄不是三件独立进展，而是 D01 一个文件�
 
 D02 已于 2026-12-01 合入 main（`83127a6`）：`tool_result_metadata` 新增 `result_facts["source_ids_truncated"]`，第 1 处从此可判定。其余 7 处仍是静默截断，D02 的 HANDOFF 已逐条登记其 `file:line`、行为、能否触发与影响面；是否统一处理另立项目，不在本次范围。
 
+**D02 之后仍存在的一处同形盲区（评审注记，未修）：** `run.stage` 事件的 `source_count` 取自 `runtime.py:629` 的 `len(sources)`，而 `result_facts` 里的 `source_count` 取自 `:103` 的 `len(source_ids)`。两个量同名、含义不同，且都被 30 条挡住——只看 `run.stage` 的调用方仍然分不清「正好 30」与「31 条丢了一条」。可判定的信号只存在于 `tool.completed` 上，而 `run.stage`（`:627`）先于它（`:630`）发出。修它要改动 `run.stage` 的事件形状，属于独立变更，不在 D02 范围内。
+
 ## 5. 基线记录的三处缺陷
 
 重评过程中发现，比“哪一行升级”更值得注意的是基线本身的可核验性。
