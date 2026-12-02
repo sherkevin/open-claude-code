@@ -47,10 +47,17 @@ def _approved(events, source_id, start, dispatched):
                 and verdict["data"].get("decision") == "allow" and not verdict["data"].get("subagent_child_id"))
 
 
-def _frozen(events, canonical_tool, revision):
+def _frozen(events, canonical_tool, revision, *, settlement_start=None):
     plans = [e for e in events if e["type"] == "tool.started" and e["data"].get("tool_name") == CANONICAL]
-    start = _single(plans)  # A settlement or competing plan needs its own result, not this fallback.
+    if settlement_start is not None:
+        plans = [e for e in plans if e["id"] < settlement_start
+                 and e["data"].get("arguments", {}).get("operation") == "begin"]
+    start = _single(plans)  # Recovery without a settlement requires exactly one workspace call.
     if not start or not (chain := _call(events, start)):
+        return None
+    if settlement_start is not None and (chain[-1]["id"] >= settlement_start
+            or start["data"].get("requires_approval") is not False
+            or set(start["data"]["arguments"]) != {"operation", "query_tool", "metrics"}):
         return None
     args = start["data"].get("arguments", {})
     plan = chain[-1]["data"].get("metric_batch_receipt", {})
@@ -82,15 +89,16 @@ def _frozen(events, canonical_tool, revision):
     return chain[-1]["id"], items
 
 
-def _count(events, source_id, after, name, query, readable):
+def _count(events, source_id, after, name, query, readable, *, before=None, expected_call=None):
     starts = [e for e in events if e["type"] == "tool.started" and e["data"].get("tool_name") == name
-              and isinstance(e["data"].get("arguments"), dict)
+              and (before is None or e["id"] < before) and isinstance(e["data"].get("arguments"), dict)
               and canonical_query(e["data"]["arguments"]) == canonical_query(query)]
     start = _single(starts)
-    if not start or start["id"] <= after or start["data"].get("requires_approval") is not True:
+    if (not start or start["id"] <= after or start["data"].get("requires_approval") is not True
+            or (expected_call is not None and start["data"].get("tool_call_id") != expected_call)):
         return None
     chain = _call(events, start)
-    if not chain or not _approved(events, source_id, start, chain[0]):
+    if not chain or (before is not None and chain[-1]["id"] >= before) or not _approved(events, source_id, start, chain[0]):
         return None
     data = chain[-1]["data"]
     if any(value is not None and (not isinstance(value, list) or not all(isinstance(i, str) and i for i in value))
@@ -184,6 +192,18 @@ def recovery_text(service, run, metadata):
              and e["data"].get("tool_name") == CANONICAL and isinstance(e["data"].get("metric_batch_receipt"), dict)]
     if len(plans) != 1 or plans[0].get("complete") is not False:
         return None
+    tool, revision = _bound_query(service, conv, user, source, plans[0])
+    verified = set()
+    def readable(completion):
+        return _require_provenance(service, conv["id"], user["id"], source_id, completion, verified)
+    text = summarize(events, source_id, tool, revision, readable)
+    if text is None:
+        raise AppError(409, "RECOVERY_RECEIPT_INCOMPLETE", "上次的查询项目和返回结果无法一一核对。请查看上次的业务结果。")
+    return text
+
+
+def _bound_query(service, conv, user, source, plan):
+    """Resolve a frozen external tool alias and recheck the original grant and connection version."""
     snapshot = json.loads(source.get("capability_snapshot") or "{}")
     assistant = service.usable_assistant(conv["assistant_id"], user)
     if snapshot.get("id") != assistant["id"]:
@@ -192,18 +212,12 @@ def recovery_text(service, run, metadata):
     for bound in snapshot.get("connections", []):
         cid = bound["connection_id"]
         tool = f"mcp__c{cid}__query"
-        if external_tool_name(tool) != plans[0].get("query_tool"):
+        if external_tool_name(tool) != plan.get("query_tool"):
             continue
         conn = service.require_resource("connections", cid, user)
         if (not conn["enabled"] or bound not in bindings or "query" not in bound["allowed_tools"]
                 or snapshot.get("connection_revisions", {}).get(cid) != conn["revision"]
-                or plans[0].get("connection_revision") != conn["revision"]):
+                or plan.get("connection_revision") != conn["revision"]):
             raise _denied()
-        verified = set()
-        def readable(completion):
-            return _require_provenance(service, conv["id"], user["id"], source_id, completion, verified)
-        text = summarize(events, source_id, tool, conn["revision"], readable)
-        if text is None:
-            raise AppError(409, "RECOVERY_RECEIPT_INCOMPLETE", "上次的查询项目和返回结果无法一一核对。请查看上次的业务结果。")
-        return text
+        return tool, conn["revision"]
     raise _denied()

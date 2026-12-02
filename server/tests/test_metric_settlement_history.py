@@ -1,0 +1,153 @@
+"""A local count settlement inherits its exact query grants on ordinary conversation continuation."""
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.db import dump, uid
+from app.huawi_receipt_resume import _require_provenance, require_readable_receipt_history
+from app.main import create_app
+from app.mcp_tools import external_tool_name
+from app.private_metric_batch import CANONICAL, MetricBatch
+from app.security import AppError
+from test_api import FakeRuntime, PASSWORD, login, poll
+from test_huawi_receipt_resume import completed_run, history, registered
+from test_metric_recovery import receipts
+
+
+def settled(run_id, connection_id):
+    events = receipts(run_id, connection_id, filtered=True)[:-1]
+    args = events[0]["data"]["arguments"]
+    tool = external_tool_name(f"mcp__c{connection_id}__query")
+    tools = {tool: SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
+    batch = MetricBatch()
+    batch.execute(run_id, args, tools)
+    query = args["metrics"][0]["query"]
+    item = batch.register_call(run_id, tool, query, "count")
+    result = {"dataset": query["dataset"], "columns": [{"name": "total", "label": "数量", "type": "int"}],
+              "data": [[0]], "page": 1, "rows": 20, "has_more": False}
+    batch.finish_call(item, True, {"structuredContent": result})
+    settlement = batch.execute(run_id, {"operation": "settle"}, tools)["structuredContent"]
+    events[-1]["data"]["source_ids"] = []
+    for kind, details in (("started", {"arguments": {"operation": "settle"}, "dispatch_tracked": True,
+                                        "requires_approval": False}), ("dispatched", {}),
+                          ("completed", {"success": True, "source_ids": [],
+                                         **batch.completion_metadata("settle", settlement)})):
+        events.append({"id": len(events) + 1, "run_id": run_id, "type": "tool." + kind,
+                       "data": {"tool_call_id": "local-settle", "tool_name": CANONICAL, **details}})
+    return events
+
+
+def persist(service, rid, events):
+    for event in events:
+        service.db.event(rid, event["type"], event["data"])
+
+
+@pytest.mark.parametrize("case", [
+    "valid_empty_sources", "valid_registered_source", "mismatched_cell", "changed_label", "substituted_call",
+    "wrong_alias", "wrong_revision", "query_revoked", "revoke_binding", "different_approval",
+    "discarded_after_settlement", "source_dropped", "source_swapped", "second_run", "missing_query",
+    "foreign_local_tool", "bad_card", "unproven_partial", "different_owner", "foreign_conversation",
+    "synthetic_count", "late_dispatch", "extra_settlement_fields", "unbound_receipt", "extra_frozen_field",
+])
+def test_settlement_history_rechecks_individual_calls_and_display(history, case):
+    h = history
+    db = h.service.db
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?", (dump(snapshot), rid))
+    events = settled(rid, h.first)
+    query, result = events[7]["data"], events[-1]["data"]
+    receipt = result["metric_batch_receipt"]
+    if case == "valid_registered_source":
+        sid = registered(h, rid, h.first)["id"]
+        query["source_ids"] = query["business_result"]["source_ids"] = [sid]
+    elif case == "mismatched_cell":
+        receipt["metrics"][0]["value"] = 1
+        result["business_result"]["rows"][0]["value"] = "1"
+    elif case == "changed_label":
+        receipt["metrics"][0]["label"] = result["business_result"]["rows"][0]["metric"] = "different label"
+    elif case == "substituted_call":
+        receipt["metrics"][0]["tool_call_id"] = "different"
+    elif case == "wrong_alias":
+        receipt["query_tool"] = external_tool_name(f"mcp__c{h.second}__query")
+    elif case == "wrong_revision":
+        db.execute("UPDATE connections SET revision=revision+1 WHERE id=?", (h.first,))
+    elif case == "query_revoked":
+        db.execute("UPDATE connections SET enabled=0 WHERE id=?", (h.first,))
+    elif case == "revoke_binding":
+        db.execute("UPDATE assistants SET connections=? WHERE id=?", (dump([h.bindings[1]]), h.assistant))
+    elif case == "different_approval":
+        events[5]["data"]["decision"] = "deny"
+    elif case == "discarded_after_settlement":
+        events.append({**events[7], "type": "tool.discarded"})
+    elif case == "source_dropped":
+        query["source_ids"] = [registered(h, rid, h.first)["id"]]
+    elif case == "source_swapped":
+        query["source_ids"] = query["business_result"]["source_ids"] = [registered(h, rid, h.second)["id"]]
+    elif case == "second_run":
+        persist(h.service, completed_run(h), events[3:8])
+        del events[3:8]
+    elif case == "missing_query":
+        del events[7]
+    elif case == "foreign_local_tool":
+        result["tool_name"] = "mcp__workspace__different"
+    elif case == "bad_card":
+        result["business_result"]["summary"] = "arbitrary content"
+    elif case == "unproven_partial":
+        receipt["complete"] = False
+    elif case == "unbound_receipt":
+        result["count_receipt"] = query["count_receipt"]
+    elif case == "extra_frozen_field":
+        events[2]["data"]["metric_batch_receipt"]["unbound"] = receipt["unbound"] = "other"
+    elif case == "synthetic_count":
+        query["business_result"]["synthetic"] = True
+    elif case == "late_dispatch":
+        events[6], events[7] = events[7], events[6]
+    elif case == "extra_settlement_fields":
+        events[-3]["data"]["arguments"]["other"] = "unsupported"
+    persist(h.service, rid, events)
+    if case in {"different_owner", "foreign_conversation"}:
+        # Direct provenance check cannot reuse a local card from an unrelated conversation, even on the same assistant.
+        from test_huawi_receipt_resume import conversation_for
+        other = (h.service.create_user({"username": "different", "display_name": "Other", "role": "member",
+                                    "password": PASSWORD}) if case == "different_owner" else h.owner)
+        fresh = conversation_for(h.service, other["id"], h.assistant)
+        assert not _require_provenance(h.service, fresh, other["id"], rid, result, set())
+    elif case.startswith("valid_"):
+        assert require_readable_receipt_history(h.service, h.cid, h.owner["id"]) is None
+    else:
+        with pytest.raises(AppError) as exc:
+            require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+        assert (exc.value.status, exc.value.code) == (409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION")
+
+
+def test_ordinary_member_followup_after_settlement_then_revocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
+    settings = Settings(data_dir=tmp_path, provider_settings="", runtime_type="harness",
+                        model="synthetic", origins=("http://testserver",), mcp_hosts=("127.0.0.1",))
+    with TestClient(create_app(settings, runtime_factory=FakeRuntime)) as client:
+        service, manager = client.app.state.service, client.app.state.manager
+        owner = service.create_user({"username": "ordinary", "display_name": "普通会员", "role": "member", "password": PASSWORD})
+        login(client, "ordinary")
+        conn = service.save_connection({"name": "业务数据", "scope": "private", "url": "http://127.0.0.1:18999/mcp"}, user=owner)["id"]
+        service.db.execute("UPDATE connections SET status='connected',tools=? WHERE id=?",
+                           (dump([{"name": "query", "inputSchema": {"type": "object"}}]), conn))
+        body = {"name": "会员查询", "scope": "private", "connections": [
+            {"connection_id": conn, "allowed_tools": ["query"], "auto_approved_tools": []}]}
+        aid = client.post("/api/v1/assistants", json=body).json()["id"]
+        cid = client.post("/api/v1/conversations", json={"assistant_id": aid}).json()["id"]
+        first, _ = service.prepare_run(cid, {"text": "查询数量", "file_ids": [], "client_request_id": uid()}, owner)
+        persist(service, first["run_id"], settled(first["run_id"], conn))
+        manager.finish(first["run_id"], "succeeded")
+        service.db.execute("UPDATE conversations SET harness_session_id=? WHERE id=?", ("workspace-" + cid, cid))
+        def followup():
+            return client.post(f"/api/v1/conversations/{cid}/messages", json={
+                "text": "请整理刚才的结果", "client_request_id": uid(), "file_ids": []})
+        response = followup()
+        assert response.status_code == 202, response.text
+        assert poll(client, response.json()["run_id"])["status"] == "succeeded"
+        service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (conn,))
+        denied = followup()
+        assert denied.status_code == 409 and "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION" in denied.text
