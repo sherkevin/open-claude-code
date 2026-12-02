@@ -74,3 +74,14 @@ def test_changed_document_and_unauthorized_context_fail_closed(member):
     e.service.db.execute("UPDATE knowledge_documents SET current_version=2 WHERE id=?",(e.doc["id"],))
     with pytest.raises(AppError):search(e.service,e.owner,e.aid,rid,uid(),{"query":"拼盒"})
     assert e.service.db.one("SELECT COUNT(*) n FROM manual_search_hits")["n"]==0
+
+def test_revocation_of_one_hit_cannot_be_hidden_by_another_live_binding(member):
+    e = member
+    assert e.client.put(e.endpoint,json=e.grant).status_code == 200
+    alternate = f"/api/v1/assistants/{e.aid}/manuals/{e.decoy['id']}"
+    assert e.client.put(alternate,json={**e.grant,"system":"ERP","sha256":e.decoy["sha256"]}).status_code == 200
+    cid,rid = prepare(e)
+    assert search(e.service,e.owner,e.aid,rid,uid(),{"query":"拼盒","system":"MES"})["status"] == "found"
+    assert e.client.delete(e.endpoint).status_code == 204
+    with pytest.raises(AppError,match="MANUAL_VERSION_CHANGED"):
+        e.service.authorize_tool(cid,"mcp__workspace__manual_search",{"query":"拼盒"})
