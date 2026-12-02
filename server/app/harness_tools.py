@@ -314,7 +314,10 @@ class HarnessToolBridge:
             except AppError as exc:
                 return {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         self.calls.add((run_id, call_id))
-        batch_metric = (self.metric_batch.register_call(run_id, name, payload["arguments"], event_id)
+        request_arguments = payload["arguments"]
+        if business and self.metric_batch is not None:
+            request_arguments = self.metric_batch.planned_count_arguments(run_id, payload["toolName"], request_arguments)
+        batch_metric = (self.metric_batch.register_call(run_id, name, request_arguments, event_id)
                         if business and self.metric_batch is not None else None)
         schedule_proposal = None
         if name in {harness_schedule.NAME,harness_schedule.EDIT_NAME}:
@@ -333,7 +336,7 @@ class HarnessToolBridge:
             except AppError as exc:
                 return {"is_error":True,"content":[{"type":"text","text":exc.message}]}
         else:
-            arguments = self.arguments(name, payload["arguments"])
+            arguments = self.arguments(name, request_arguments)
         started = time.monotonic()
         success = False
         sources = []
@@ -366,6 +369,7 @@ class HarnessToolBridge:
             await runtime.emit("tool.started", {"tool_call_id": event_id, "tool_name": tool_name,
                                "arguments": public_tool_arguments(tool_name, arguments), "requires_approval": not (automatic or session_decision) or review_required or dual,
                                **({"source_alias": private_display_option.CANONICAL} if button_lookup else {}),
+                               **({"restored_plan_fields": ["include_total"]} if request_arguments is not payload["arguments"] else {}),
                                "dispatch_tracked": True})
             review = await service.model_approval.review(run, tool_name, arguments)
             def schedule_approval_guard():

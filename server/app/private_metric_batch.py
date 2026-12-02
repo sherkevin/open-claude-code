@@ -240,6 +240,26 @@ class MetricBatch:
         self.run_id, self.source, self.source_revision = run_id, args["query_tool"], source_revision
         self.metrics = metrics
 
+    def planned_count_arguments(self, run_id, source, query):
+        """Restore an explicitly declined total before approval and dispatch.
+
+        Some clients omit false-valued optional switches. Use only the exact
+        frozen count on this source and run. Never infer a provider default or
+        reconcile different filters after the request has already been sent.
+        """
+        if run_id != self.run_id or source != self.source or not isinstance(query, dict) or "include_total" in query:
+            return query
+        try:
+            if canonical_query(query) in self.metrics:
+                return query
+            explicit = {**query, "include_total": False}
+            metric = self.metrics.get(canonical_query(explicit))
+        except (ValueError, TypeError, RecursionError):
+            return query
+        if metric is None or metric.query["select"][0]["aggregate"] not in {"count", "count_distinct"}:
+            return query
+        return explicit
+
     def register_call(self, run_id, source, query, event):
         if run_id != self.run_id or source != self.source:
             return None

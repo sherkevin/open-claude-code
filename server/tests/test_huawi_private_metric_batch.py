@@ -94,6 +94,8 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             task = asyncio.create_task(invoke(alias, key, args))
             approval = await pending_approval(SimpleNamespace(service=service, actor=actor))
             assert approval["tool_name"] == f"mcp__c{connection['id']}__query"
+            if key == "ok-0":
+                assert json.loads(approval["arguments"]) == metrics[0]["query"]
             service.db.execute("UPDATE approvals SET decided_by=? WHERE id=?", (owner["id"], approval["id"]))
             actor.manager.approvals[approval["id"]].set_result(decision)
             return await asyncio.wait_for(task, 8)
@@ -126,6 +128,7 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
         rt = prepare([])
         async def complete_batch():
             mcp_server.fail = False
+            metrics[0]["query"]["include_total"] = False
             amount_query = {"dataset":"orders","filters":[],
                             "select":[{"field":"amount","aggregate":"sum","alias":"qty"}]}
             wanted = [metrics[0], {"label":"Amount", "query":amount_query}]
@@ -134,12 +137,19 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
                 mcp_server.structured_override = scalar(metric["query"]["dataset"], 12.34 if index else 0)
                 if index:
                     mcp_server.structured_override["columns"][0].update(type="decimal", label="sum(金额)")
-                assert not (await decide(f"ok-{index}", metric["query"], "allow")).get("is_error")
+                sent = dict(metric["query"])
+                if index == 0:
+                    del sent["include_total"]
+                assert not (await decide(f"ok-{index}", sent, "allow")).get("is_error")
+            assert mcp_server.calls[-2]["arguments"] == metrics[0]["query"]
             settled = (await invoke(NAME, "new-settle", {"operation":"settle"}))["structuredContent"]
             assert settled["complete"] is True
             assert [item["value"] for item in settled["metrics"]] == [0, "12.34"]
             assert settled["metrics"][1]["value_precision"] == "upstream_text_decimal_literal"
             assert all(item["query_sha256"] and item["tool_call_id"] for item in settled["metrics"])
+            restored = [e["data"] for e in service.db.events(actor.current_run_id, 0)
+                        if e["type"] == "tool.started" and e["data"].get("restored_plan_fields")]
+            assert len(restored) == 1 and restored[0]["arguments"] == metrics[0]["query"]
             cards = [e["data"]["business_result"] for e in service.db.events(actor.current_run_id, 0)
                      if e["type"] == "tool.completed" and "metric_batch_receipt" in e["data"]
                      and "business_result" in e["data"]]
@@ -147,6 +157,25 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [r["value"] for r in cards[0]["rows"]] == ["0", "12.34"]
             assert [r["metric"] for r in cards[0]["rows"]] == ["Zero in period", "Amount"]
         asyncio.run(complete_batch())
+
+
+def test_only_restore_a_frozen_count_switch_on_its_own_run_and_connection():
+    request = query("items", [{"field":"active","op":"eq","value":"Y"}])
+    del request["include_total"]
+    frozen = {**request, "include_total": False}
+    batch = MetricBatch()
+    tools = {"source": SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
+    batch.start("one", {"operation":"begin","query_tool":"source","metrics":[{"label":"items","query":frozen}]}, tools)
+    assert batch.planned_count_arguments("one", "source", request) == frozen
+    for rid, source, args in [("two","source",request),("one","other",request),
+                              ("one","source",{**request, "filters":[]}), ("one","source",{**request, "page":1}),
+                              ("one","source",{**request,"include_total":True})]:
+        assert batch.planned_count_arguments(rid, source, args) is args
+    # A deliberately absent switch is its own exact plan, even if a second plan
+    # differs only by the explicit false switch.
+    batch.start("two", {"operation":"begin","query_tool":"source","metrics":[
+        {"label":"implicit","query":request},{"label":"explicit","query":frozen}]}, tools)
+    assert batch.planned_count_arguments("two", "source", request) is request
 
 
 def test_binding_duplicates_cross_run_and_result_shape():
