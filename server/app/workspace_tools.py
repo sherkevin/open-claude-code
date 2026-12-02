@@ -186,6 +186,16 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
         WorkspaceTool("generate_xlsx", "根据结构化表格生成可下载的 Excel 文件。仅写入当前会话产物目录，不调用外部服务。", {"filename": str, "sheets": list}, False, generate_xlsx),
         WorkspaceTool("generate_image", "按提示词生成图片。只有管理员配置并验收独立的图片模型适配器后才会执行；缺少授权时默认拒绝，不会伪造图片。", {"prompt": str, "model_id": str}, False, generate_image),
     ])
+    from . import manual_search
+    if (runtime.config.get("runtime_type") == "harness" and not runtime.config.get("subagent_child_id")
+            and deployment_allows(manual_search.NAME) and manual_search.registered(service, user, assistant["id"])):
+        async def search_manual(arguments):
+            return await invoke(manual_search.NAME, arguments, lambda active, current_user, run_id:
+                offload_write(manual_search.search, service, current_user, active["id"], run_id, TOOL_CALL_ID.get() or uid(), arguments))
+        tools.append(WorkspaceTool(manual_search.NAME,
+            "查本人已绑定的业务操作手册。系统已知时传 system，query 使用原始问题或功能词，top_k 默认3、最多5。"
+            "根据命中片段说明操作，保留前提。证据不足请说明，勿展示手册名、页码或检索参数。",
+            {"query": str, "system": str, "top_k": int}, True, search_manual))
     if assistant.get("knowledge_base_ids") not in (None, "[]", []):
         async def search(arguments):
             return await invoke("knowledge_search", arguments, lambda active, current_user, run_id:

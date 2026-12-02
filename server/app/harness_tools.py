@@ -104,6 +104,12 @@ class HarnessToolBridge:
                 for tool in self.tools.values()
                 if policy.tool_allowed(f"mcp__workspace__{tool.name}")]
         for definition in workspace:
+            if definition["name"] == "manual_search":
+                schema = definition["input_schema"]
+                schema["required"] = ["query"]
+                schema["properties"]["query"].update(minLength=1, maxLength=500)
+                schema["properties"]["system"].update(maxLength=80)
+                schema["properties"]["top_k"].update(minimum=1, maximum=5, default=3)
             if definition["name"] == "delegate_tasks":
                 schema = definition["input_schema"]
                 schema["required"] = ["tasks"]
@@ -148,6 +154,9 @@ class HarnessToolBridge:
                 or len(json.dumps(arguments, ensure_ascii=False)) > 512000
                 or any(type(value) is not tool.input_schema[key] for key, value in arguments.items())):
             raise AppError(422, "HARNESS_ARGUMENTS_INVALID", "工具参数无效或超出允许范围")
+        if name == "manual_search":
+            from .manual_search import arguments as manual_arguments
+            return manual_arguments(arguments)
         if name in {"knowledge_search", "knowledge_read"}:
             return knowledge_arguments(name, arguments)
         required = {

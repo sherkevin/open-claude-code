@@ -12,7 +12,7 @@ RECOVERABLE = {"failed", "cancelled", "interrupted"}
 READ_TOOLS = frozenset({
     "Read", "Glob", "Grep",
     *(f"mcp__workspace__{name}" for name in (
-        "file_read", "file_search", "knowledge_read", "knowledge_search",
+        "file_read", "file_search", "knowledge_read", "knowledge_search", "manual_search",
         "web_read", "web_search", "ocr", "image_search", "memory_read", "memory_list",
     )),
 })
