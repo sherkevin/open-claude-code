@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, ArrowUpRight, BookOpen, Clock3, Layers3, MessageSquare, Network, RefreshCw } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, BookOpen, Clock3, Layers3, MessageSquare, Network, RefreshCw, Sparkles } from 'lucide-react';
 import type { Assistant, Connection, Conversation } from './types';
 import { errorText, timeText } from './api';
 import { codexPhaseLabels, isLiveCodexPhase, useWorkspaceCodexPhases } from './useWorkspaceCodexPhases';
@@ -173,7 +173,11 @@ export default function WorkspacePage({
           {available.length ? <div className="wr-assistant-list">{available.map(assistant => <article className="wr-assistant" key={assistant.id}>
             <div className="wr-assistant-heading"><span className="wr-assistant-icon"><Layers3 size={19}/></span><button type="button" className="wr-title-link" title="查看能力" onClick={() => onAssistant(assistant)}><h3>{assistant.name}</h3><ArrowUpRight size={14}/></button></div>
             <p>{assistant.description || '查看助手能力，开始新的会话。'}</p>
-            <div className="wr-assistant-capabilities"><span><BookOpen size={14}/>{assistant.knowledge_base_ids?.length || 0} 个知识库</span><span><Network size={14}/>已配置 {assistant.connections.length} 个 MCP</span></div>
+            <div className="wr-assistant-capabilities">
+              <span><BookOpen size={14}/>{assistant.knowledge_base_ids?.length || 0} 个知识库</span>
+              <span><Network size={14}/>已配置 {assistant.connections.length} 个 MCP</span>
+              <span><Sparkles size={14}/>{assistant.skill_ids?.length ?? 0} 个 Skills</span>
+            </div>
             <div className="wr-assistant-footer">{canCreate && onNew && <Button variant="secondary" onClick={() => onNew(assistant)}>开始会话</Button>}</div>
           </article>)}</div> : assistantsRead.loaded && !assistantsRead.loading && !assistantsRead.error ? <div className="wr-empty-panel"><EmptyState icon={<Layers3 size={26}/>} title="还没有可用助手" description={canManage ? '先配置一个助手，再开始业务会话。' : '管理员开放助手后，可以在这里开始工作。'} action={canManage ? <Button onClick={() => onNavigate('assistants')}>配置助手</Button> : undefined}/></div> : null}
         </section>
