@@ -202,3 +202,36 @@ def test_native_shape_decimal_witness_and_sixteen_limit():
         else:
             got = result["metrics"][0]
             assert result["complete"] is True and (got["value"],got["value_precision"]) == expected
+
+
+def test_settle_accepts_only_equivalent_restatements_of_the_frozen_plan():
+    from copy import deepcopy
+
+    tools = {"source": SimpleNamespace(server_tool="query", current=lambda: {"revision": 7})}
+    batch = MetricBatch()
+    metrics = [{"label": "current", "query": query("ledger", [{"field":"month","op":"eq","value":1}])},
+               {"label": "orders", "query": query("orders")}]
+    batch.execute("run", {"operation":"begin", "query_tool":"source", "metrics":metrics}, tools)
+    for n, item in enumerate(metrics):
+        metric = batch.register_call("run", "source", item["query"], str(n))
+        batch.finish_call(metric, True, {"structuredContent": scalar(item["query"]["dataset"], n)})
+    minimal = {"operation": "settle"}
+    initial = batch.execute("run", minimal, tools)["structuredContent"]
+    for echo in ({"query_tool":"source"}, {"metrics":list(reversed(metrics))},
+                 {"query_tool":"source", "metrics":metrics}):
+        assert batch.execute("run", {**minimal, **echo}, tools)["structuredContent"] == initial
+    altered = deepcopy(metrics)
+    altered[0]["query"]["filters"][0]["value"] = True  # JSON true and 1 are different.
+    relabeled = deepcopy(metrics)
+    relabeled[0]["label"] = "replacement"
+    for extra in ({"query_tool":"other"}, {"query_tool":None}, {"metrics":None},
+                  {"metrics":altered}, {"metrics":relabeled}, {"metrics":metrics[:1]},
+                  {"metrics":[metrics[0], metrics[0]]}, {"metrics":[*metrics, metrics[0]]},
+                  {"metrics":[{**metrics[0],"value":30}, metrics[1]]}, {"anything":True}):
+        with pytest.raises(AppError) as error:
+            batch.execute("run", {**minimal, **extra}, tools)
+        assert error.value.code == "METRIC_BATCH_INVALID"
+    with pytest.raises(AppError) as error:
+        batch.execute("other-run", {**minimal,"query_tool":"source","metrics":metrics}, tools)
+    assert error.value.code == "METRIC_BATCH_INVALID"
+    assert batch.execute("run", minimal, tools)["structuredContent"] == initial

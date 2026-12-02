@@ -50,7 +50,7 @@ def require_selected(service, conversation, user, assistant):
 
 
 def definition(query_names):
-    return {"name": NAME, "description": "先用 begin 冻结指标和各自的一笔 query，再用 settle 核对当前任务真实返回的单值。此工具不向 ERP 发请求。",
+    return {"name": NAME, "description": '先用 begin 冻结指标和各自的一笔 query。读取结束后，只需传 {"operation":"settle"} 结算本轮实际返回的数值。此工具不向 ERP 发请求。',
             "input_schema": {"type": "object", "additionalProperties": False, "required": ["operation"],
                 "properties": {"operation": {"type": "string", "enum": ["begin", "settle"]},
                                "query_tool": {"type": "string", "enum": sorted(query_names)},
@@ -311,13 +311,34 @@ class MetricBatch:
             metadata["business_result"] = projection
         return metadata
 
+    def validate_settlement(self, run_id, args):
+        if (args.get("operation") != "settle" or run_id != self.run_id or not self.metrics
+                or set(args) - {"operation", "query_tool", "metrics"}
+                or ("query_tool" in args and args["query_tool"] != self.source)):
+            raise invalid()
+        if "metrics" not in args:
+            return
+        items = args["metrics"]
+        if not isinstance(items, list) or len(items) != len(self.metrics):
+            raise invalid()
+        # Compare lossless JSON by label and full query. An optional echo can
+        # reorder metrics or object keys without changing the frozen display order.
+        expected = {canonical_query({"label": metric.label, "query": metric.query})
+                    for metric in self.metrics.values()}
+        try:
+            actual = {canonical_query(item) for item in items}
+        except (ValueError, TypeError, RecursionError):
+            raise invalid() from None
+        if actual != expected:
+            raise invalid()
+
     def execute(self, run_id, args, tools):
         if not isinstance(args, dict):
             raise invalid()
         if args.get("operation") == "begin":
             self.start(run_id, args, tools)
-        elif args != {"operation": "settle"} or run_id != self.run_id:
-            raise invalid()
+        else:
+            self.validate_settlement(run_id, args)
         current_tool = tools.get(self.source)
         if current_tool is None or current_tool.current()["revision"] != self.source_revision:
             raise AppError(409, "METRIC_BATCH_SOURCE_CHANGED", "本轮数据源授权或版本已变化，不能合并原回执")
