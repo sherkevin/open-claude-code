@@ -1,6 +1,7 @@
 """Recover incomplete chat turns using the host's durable tool receipts."""
 from __future__ import annotations
 
+import html
 import json
 import re
 
@@ -142,6 +143,6 @@ _RECOVERY_MARKUP = re.compile(
 
 
 def readable_recovery_answer(text):
-    if not text.strip() or _RECOVERY_MARKUP.search(text):
+    if not text.strip() or _RECOVERY_MARKUP.search(html.unescape(text)):
         raise AppError(502, "RECOVERY_ANSWER_UNREADABLE", "整理未生成可读答复。请查看上轮业务结果；本次没有执行工具。")
     return text

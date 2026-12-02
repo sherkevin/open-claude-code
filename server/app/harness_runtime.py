@@ -1019,6 +1019,10 @@ class HarnessRuntime(WorkspaceRuntime):
                         message_data = data.get("message") or data
                         text = "".join(block.get("text", "") for block in message_data.get("content", []) if block.get("type") == "text")
                         prior = streams.get(active_step, "")
+                        if answer_only and prior and not text.startswith(prior):
+                            # The provider's committed message contradicts the stream. Neither
+                            # representation is safe to publish as an answer to a recovery.
+                            raise AppError(502, "RECOVERY_ANSWER_UNREADABLE", "模型前后返回的答复不一致。请查看上轮业务结果，本次没有执行工具。")
                         remainder = text[len(prior):] if text.startswith(prior) else ("" if prior else text)
                         await emit_step_text(active_step or ("commit", seq), remainder)
                         active_step = None

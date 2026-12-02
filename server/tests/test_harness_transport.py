@@ -124,24 +124,25 @@ def test_idle_or_partial_text_cannot_replace_a_successful_terminal(finish, obser
     assert all(method[0] != "session/wait" for method in methods)
 
 
-@pytest.mark.parametrize("invalid", [True, False])
-def test_answer_only_keeps_protocol_fragments_out_of_public_events(invalid):
+@pytest.mark.parametrize("mode", ["split", "divergent", "escaped", "ordinary"])
+def test_answer_only_keeps_protocol_fragments_out_of_public_events(mode):
     from app.db import dump
     runtime, emitted, _ = adapter()
     get_frame = runtime.client.next_notification
     def next_frame():
         frame = get_frame()
         if frame.method == "workspace.stream" and frame.payload.get("text") == "answer":
-            frame.payload["text"] = "前文<｜" if invalid else "现有回执"
+            frame.payload["text"] = {"split": "前文<｜", "escaped": "&lt;tool", "divergent": "可读片段", "ordinary": "现有回执"}[mode]
         if frame.method == "session.event" and frame.payload["event"]["type"] == "assistant/message":
-            full = "前文<｜｜DSML｜｜ tool_calls>模型控制字段" if invalid else "现有回执已整理。"
+            full = {"split": "前文<｜｜DSML｜｜ tool_calls>模型控制字段", "divergent": "<tool_call>模型控制字段",
+                    "escaped": "&lt;tool_call&gt;模型控制字段", "ordinary": "现有回执已整理。"}[mode]
             frame.payload["event"]["data"]["message"]["content"][0]["text"] = full
         return frame
     runtime.client.next_notification = next_frame
     operation = runtime._execute_owned(
         {"id": "run", "assistant_message_id": "answer", "created_at": "2026-11-10T00:00:00+00:00",
          "execution_meta": dump({"recovery_mode": "answer_only"})}, {"text": "继续整理上一轮已有的结果", "file_ids": "[]"})
-    if invalid:
+    if mode != "ordinary":
         with pytest.raises(AppError) as exc:
             asyncio.run(operation)
         assert exc.value.code == "RECOVERY_ANSWER_UNREADABLE"
