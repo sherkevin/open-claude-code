@@ -118,6 +118,12 @@ def bindings_for_run(service, user, aid, run_id):
                 or row["kb_id"] != version["kb_id"] or version["sha256"] != row["sha256"]
                 or version["status"] != "ready" or kb["scope"] != "private" or kb["owner_id"] != user["id"]):
             raise AppError(409, "MANUAL_VERSION_CHANGED", "手册或其可见范围已经变化，请重新核对")
+    # The Harness rechecks this permission at dispatch and before it accepts a result.
+    # Any earlier hit in this run must still refer to the same approved document.
+    allowed = {(row["document_id"], row["version"], row["sha256"]) for row in links}
+    for hit in service.db.all("SELECT DISTINCT document_id,version,sha256 FROM manual_search_hits WHERE run_id=?", (run_id,)):
+        if (hit["document_id"], hit["version"], hit["sha256"]) not in allowed:
+            raise AppError(409, "MANUAL_VERSION_CHANGED", "查询使用的手册已撤销，请重新开始任务")
     return links
 
 
