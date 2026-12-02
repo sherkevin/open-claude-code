@@ -112,7 +112,15 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert settled["metrics"][0]["tool_call_id"] != settled["metrics"][1]["tool_call_id"]
             assert [call["arguments"] for call in mcp_server.calls] == [m["query"] for m in metrics[:2]]
             events = service.db.events(actor.current_run_id, 0)
-            assert any(e["data"].get("metric_batch_receipt") == settled for e in events if e["type"] == "tool.completed")
+            completions = [e["data"] for e in events if e["type"] == "tool.completed"
+                           and "metric_batch_receipt" in e["data"]]
+            assert len(completions) == 2 and "business_result" not in completions[0]
+            assert completions[1]["metric_batch_receipt"] == settled
+            card = completions[1]["business_result"]
+            assert card["title"] == "本次指标" and card["complete"] is False
+            assert [row["value"] for row in card["rows"]] == ["0", None, None]
+            assert [row["status"] for row in card["rows"]] == ["已取得", "未取齐", "未取齐"]
+            assert [row["note"] for row in card["rows"]][1:] == ["查询未成功，未取得数值", "本次查询未获批准"]
         asyncio.run(scenario())
 
         rt = prepare([])
@@ -132,6 +140,12 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [item["value"] for item in settled["metrics"]] == [0, "12.34"]
             assert settled["metrics"][1]["value_precision"] == "upstream_text_decimal_literal"
             assert all(item["query_sha256"] and item["tool_call_id"] for item in settled["metrics"])
+            cards = [e["data"]["business_result"] for e in service.db.events(actor.current_run_id, 0)
+                     if e["type"] == "tool.completed" and "metric_batch_receipt" in e["data"]
+                     and "business_result" in e["data"]]
+            assert len(cards) == 1 and cards[0]["complete"] is True
+            assert [r["value"] for r in cards[0]["rows"]] == ["0", "12.34"]
+            assert [r["metric"] for r in cards[0]["rows"]] == ["Zero in period", "Amount"]
         asyncio.run(complete_batch())
 
 

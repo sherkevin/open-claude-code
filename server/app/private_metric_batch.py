@@ -161,6 +161,7 @@ class Metric:
     decimal_text: str | None = None
     precision: str | None = None
     conflicting_decimal: bool = False
+    approval_denied: bool = False
 
     def observe_raw_scalar(self, body):
         # Only one number is retained. The actual SDK structured cell remains mandatory.
@@ -254,7 +255,7 @@ class MetricBatch:
         metric.state, metric.event = "pending", event
         return metric
 
-    def finish_call(self, metric, success, result):
+    def finish_call(self, metric, success, result, *, approval_denied=False):
         if metric is None or metric.state != "pending":
             return
         metric.value = reported_scalar(metric.query, result) if success and not metric.conflicting_decimal else None
@@ -270,10 +271,45 @@ class MetricBatch:
                 metric.precision = "structured_integer"
         if not success:
             metric.state = "failed"
+            metric.approval_denied = approval_denied
         elif metric.value is None:
             metric.state = "unverified"
         else:
             metric.state = "returned"
+
+    def completion_metadata(self, operation, receipt):
+        metadata = {"metric_batch_receipt": receipt}
+        if operation != "settle":
+            return metadata
+        from .business_results import project_business_result
+        reasons = {
+            "not_called": "尚未发起该项查询",
+            "pending": "查询尚未完成",
+            "failed": "查询未成功，未取得数值",
+            "multiple_calls": "同一指标有多次调用，无法唯一绑定",
+            "unverified": "返回内容未能核对为该指标的唯一数值",
+        }
+        denied = {item.label for item in self.metrics.values() if item.approval_denied}
+        rows = []
+        for item in receipt["metrics"]:
+            returned = item["status"] == "returned"
+            note = reasons.get(item["status"])
+            if item["status"] == "failed" and item["label"] in denied:
+                note = "本次查询未获批准"
+            if item.get("value_precision") == "sdk_decoded_number":
+                note = "按接口解码数值显示，原始小数位数未提供"
+            rows.append({"metric": item["label"], "status": "已取得" if returned else "未取齐",
+                         "value": str(item["value"]) if returned else None, "note": note})
+        acquired = sum(row["status"] == "已取得" for row in rows)
+        table = {"title": "本次指标", "complete": receipt["complete"], "total_rows": len(rows),
+                 "summary": f"本次查询取得 {acquired}/{len(rows)} 项指标。",
+                 "columns": [{"key": key, "label": label, "type": "string"} for key, label in
+                             (("metric", "指标"), ("status", "状态"), ("value", "数值"), ("note", "说明"))],
+                 "rows": rows}
+        projection = project_business_result({"structuredContent": table})
+        if projection is not None:
+            metadata["business_result"] = projection
+        return metadata
 
     def execute(self, run_id, args, tools):
         if not isinstance(args, dict):

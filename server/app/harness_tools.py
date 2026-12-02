@@ -512,7 +512,7 @@ class HarnessToolBridge:
                                **({"_expected_tool_call_id": call_id} if success else {}),
                                "success": success, "duration_ms": round((time.monotonic() - started) * 1000),
                                **(error or {}),
-                               **({"metric_batch_receipt": result["structuredContent"]}
+                               **(self.metric_batch.completion_metadata(arguments["operation"], result["structuredContent"])
                                   if success and name == private_metric_batch.NAME else {}),
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
                                **result_fact_metadata(success, locals().get("result"), sources,
@@ -539,5 +539,6 @@ class HarnessToolBridge:
             elif staged_page is not None:
                 self.paged_counts.cancel(count_binding)
             if batch_metric is not None:
-                self.metric_batch.finish_call(batch_metric, success, result)
+                self.metric_batch.finish_call(batch_metric, success, result,
+                    approval_denied=(error or {}).get("error_code") == "HARNESS_APPROVAL_DENIED")
             return result
