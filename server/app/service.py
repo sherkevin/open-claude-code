@@ -959,6 +959,14 @@ class Service:
         if tool_name == skill_discovery.CANONICAL:
             skill_discovery.checked_skill(self, conversation, assistant, user, arguments)
             return True
+        if tool_name == "mcp__workspace__manual_search":
+            from .manual_search import bindings_for_run, arguments as manual_arguments
+            manual_arguments(arguments)
+            if (conversation.get("runtime_type") != "harness" or not conversation.get("active_run_id")
+                    or conversation["archived"]):
+                raise AppError(403, "MANUAL_SCOPE_DENIED", "当前会话没有可用手册")
+            bindings_for_run(self, user, assistant["id"], conversation["active_run_id"])
+            return True
         if tool_name == private_metric_batch.CANONICAL:
             private_metric_batch.require_selected(self, conversation, user, assistant)
             return True

@@ -16,7 +16,7 @@ from typing import Literal
 from xml.etree import ElementTree
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .db import dump, now, uid
@@ -24,6 +24,7 @@ from .deepseek_api import DeepSeekAPI
 from .openai_visual import MAX_IMAGE_BYTES, call_visual_json
 from .usage_accounting import metered_post
 from .provider_policy import classify_provider_url
+from . import manual_search
 from .security import AppError, safe_name
 from .vision import IMAGE_SUFFIXES, VisionRuntime
 
@@ -474,7 +475,7 @@ class KnowledgeService:
             # Knowledge schema bootstrap follows the same rule as the main
             # database: one transaction, so synchronous=FULL fsyncs the
             # migration once instead of once per CREATE/ALTER statement.
-            self.db.conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+            self.db.conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + manual_search.SCHEMA + "\nCOMMIT;")
             self.db.conn.execute("BEGIN IMMEDIATE")
             # Visual tables were introduced after the first knowledge release.
             # Add provenance columns in place so existing local indexes gain
@@ -2045,6 +2046,15 @@ class KnowledgeService:
 
 def create_knowledge_router(svc, authenticated):
     router = APIRouter(prefix="/api/v1")
+    @router.put("/assistants/{aid}/manuals/{did}")
+    def bind_manual(aid: str, did: str, data: manual_search.ManualBinding, user=Depends(authenticated), service=Depends(svc)):
+        return manual_search.bind(service, user, aid, did, data)
+
+    @router.delete("/assistants/{aid}/manuals/{did}", status_code=204)
+    def remove_manual(aid: str, did: str, user=Depends(authenticated), service=Depends(svc)):
+        manual_search.bind(service, user, aid, did, None)
+        return Response(status_code=204)
+
     @router.get("/knowledge-bases")
     def bases(user=Depends(authenticated), service=Depends(svc)):
         return service.knowledge.list(user)
