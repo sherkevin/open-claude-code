@@ -943,6 +943,7 @@ class HarnessRuntime(WorkspaceRuntime):
 
     async def _execute_chat(self, run, message, attachments):
         self.bridge.calls.clear()
+        self.bridge.paged_counts.reset()
         client = self.client
         prompt = prompt_with_selected_skills(recovery_prompt(run, message["text"]),
                                            json.loads(run.get("skill_snapshots") or "[]"))
@@ -1071,6 +1072,7 @@ class HarnessRuntime(WorkspaceRuntime):
                 raise asyncio.CancelledError() from None
             raise
         finally:
+            self.bridge.paged_counts.reset()
             self.current_run = None
 
     async def _compact_before(self):

@@ -13,6 +13,7 @@ import threading
 import time
 
 from .db import offload_write, uid
+from .paged_counts import PagedCounts
 from .business_results import count_presentation_receipt, presentation_receipt, count_absence_presentation
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
@@ -81,6 +82,7 @@ class HarnessToolBridge:
         self.memory = HarnessMemoryTools(self)
         self.schedule_enabled = not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id") and runtime.config.get("runtime_type")=="harness"
         self.calls = set()
+        self.paged_counts = PagedCounts()
         self.response_guards = {}
         self.child_call_events = {}
 
@@ -303,6 +305,10 @@ class HarnessToolBridge:
         sources = []
         error = None
         model_input_bytes = None
+        count_binding = None
+        staged_page = None
+        aggregate_refused = False
+        count_metadata = {}
         result = {"is_error": True, "content": [{"type": "text", "text": "工具调用未完成"}]}
         recheck = None
         try:
@@ -383,6 +389,10 @@ class HarnessToolBridge:
                 receipt=await asyncio.to_thread(harness_schedule.read,runtime,run_id,name,arguments,recheck)
                 result={"content":[{"type":"text","text":json.dumps(receipt,ensure_ascii=False)}]}
             elif business:
+                if business.server_tool in {"query", "describe"}:
+                    current = business.current()
+                    if current and isinstance(current.get("revision"), int):
+                        count_binding = (run_id, run["user_id"], business.connection_id, current["revision"])
                 result = await business.invoke(arguments, recheck)
             else:
                 # The real host callId is unique and auditable; never synthesize
@@ -396,8 +406,25 @@ class HarnessToolBridge:
                     APPROVAL_ID.reset(approval_token)
                     TOOL_CALL_ID.reset(token)
             recheck()
+            page_result = None
+            if count_binding and business.server_tool == "query" and not result.get("is_error") and not result.get("isError"):
+                if business.current().get("revision") == count_binding[-1]:
+                    page_result = self.paged_counts.observe(count_binding, arguments, result, event_id)
+                else:
+                    self.paged_counts.cancel(count_binding)
             if not result.get("is_error") and not result.get("isError"):
-                if business:
+                if page_result is not None:
+                    message, count_metadata, staged_page = page_result
+                    if count_metadata:
+                        count_metadata["paged_count_receipt"].update(
+                            connection_id=business.connection_id, connection_revision=count_binding[-1],
+                            run_id=run_id)
+                    # Only the host count and continuation are sent to the model.
+                    # The successful business operation has already passed its own
+                    # approval, route checks and raw transport budgets.
+                    result = {"content": [{"type": "text", "text": message}]}
+                    model_input_bytes = enforce_model_result_budget(result)
+                elif business:
                     # Also guard injected/custom adapters, before source registration.
                     enforce_model_result_budget(result)
                     registered = service.evidence.register_mcp(run_id, business.connection_id, result, tool_name=business.server_tool)
@@ -437,6 +464,10 @@ class HarnessToolBridge:
             error = {"error_code": exc.code, "error_message": exc.message}
             if isinstance(exc, MCPUpstreamToolError):
                 error.update(exc.public_receipt())
+            if business and business.server_tool == "query":
+                self.paged_counts.cancel_connection(run_id, business.connection_id)
+                aggregate_refused = (count_binding is not None and isinstance(exc, MCPUpstreamToolError)
+                                     and exc.upstream_code == "QUERY_NOT_SUPPORTED")
             result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         finally:
             # Failure to persist completion also fails the RPC; the child must
@@ -448,7 +479,11 @@ class HarnessToolBridge:
                 try:
                     with service.db.lock:
                         recheck()
+                        if ((count_metadata or staged_page is not None) and
+                                business.current().get("revision") != count_binding[-1]):
+                            raise AppError(409, "MCP_RESULT_STALE", "业务连接版本已变化，分页统计无效")
                 except AppError as exc:
+                    self.paged_counts.cancel(count_binding)
                     success, sources = False, []
                     error = {"error_code": exc.code, "error_message": exc.message}
                     result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
@@ -459,12 +494,24 @@ class HarnessToolBridge:
                                **(error or {}),
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
                                **result_fact_metadata(success, locals().get("result"), sources,
-                                                      locals().get("arguments") if business and business.server_tool == "query" else None)})
+                                                      locals().get("arguments") if business and business.server_tool == "query" else None),
+                               **(count_metadata if success else {})})
         with service.db.lock:
             try:
                 if success:
                     recheck()
                 self.active(run_id)
             except AppError as exc:
+                self.paged_counts.cancel(count_binding)
                 return self.discard(run_id, event_id, tool_name, exc)
+            if success:
+                self.paged_counts.commit(count_binding, staged_page)
+                if count_binding and business.server_tool == "describe" and business.current().get("revision") == count_binding[-1]:
+                    self.paged_counts.remember(count_binding, arguments, result)
+            elif aggregate_refused and business.current().get("revision") == count_binding[-1]:
+                notice = self.paged_counts.refused(count_binding, arguments, event_id, business.arguments)
+                if notice:
+                    result["content"].append({"type": "text", "text": notice})
+            elif staged_page is not None:
+                self.paged_counts.cancel(count_binding)
             return result
