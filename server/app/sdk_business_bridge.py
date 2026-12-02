@@ -26,7 +26,8 @@ def sdk_business_failure_notice(error):
     if isinstance(error, MCPUpstreamToolError) and code == "HARNESS_MCP_TOOL_ERROR":
         # A typed host receipt has already checked the allowlist, UUID and
         # credential overlap. Rebuild its fixed message, not arbitrary text.
-        return {"error_code": code, "error_message": error.public_message() + " 不得将失败解释为零。"}
+        return {"error_code": code, "error_message": error.public_message() + " 不得将失败解释为零。",
+                **error.public_receipt()}
     return {"error_code": code, "error_message": detail + " 本次未自动重试，不得将失败解释为零。"}
 
 
