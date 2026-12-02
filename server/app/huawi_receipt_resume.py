@@ -123,6 +123,10 @@ def _event_tool_name(service, run_id, data):
 
 def _require_provenance(service, conversation_id, user_id, run_id, data, verified):
     tool_name = _event_tool_name(service, run_id, data)
+    from .private_metric_batch import CANONICAL
+    if tool_name == CANONICAL:
+        from .metric_settlement_history import readable_settlement
+        return readable_settlement(service, conversation_id, user_id, run_id, data, verified)
     event_ids = _identifiers(data.get("source_ids"))
     card = data.get("business_result")
     if card is not None and not isinstance(card, dict):
