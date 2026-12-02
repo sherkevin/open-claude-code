@@ -188,6 +188,8 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
     ])
     from . import manual_search
     if (runtime.config.get("runtime_type") == "harness" and not runtime.config.get("subagent_child_id")
+            and not runtime.config.get("recovery_only") and assistant.get("scope") == "private"
+            and assistant.get("owner_id") == user["id"] and assistant.get("knowledge_base_ids") not in (None, "[]", [])
             and deployment_allows(manual_search.NAME) and manual_search.registered(service, user, assistant["id"])):
         async def search_manual(arguments):
             return await invoke(manual_search.NAME, arguments, lambda active, current_user, run_id:
