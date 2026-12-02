@@ -145,15 +145,20 @@ class Plan:
             else:
                 raise UnverifiedPage
         require(len({k[0] for k in keys if k[0]}) <= 1)
-        # A single complete reply needs no ordering assumption. Across pages
-        # require an observed ascending order and a distinct, advancing boundary.
+        # A repeated boundary value may represent another row. Require the
+        # new page to advance beyond the previous maximum: a replay, or a
+        # constant page indistinguishable from one, cannot prove progress.
+        shared_distinct = 0
         if more or self.pages:
             require(all(a <= b for a, b in zip(keys, keys[1:])))
-            require(self.last is None or (keys and self.last < keys[0] and
-                    (self.last[0] == 0 or keys[0][0] == self.last[0])))
+            if self.last is not None:
+                require(keys and self.last <= keys[0] and self.last < keys[-1])
+                require(self.last[0] == 0 or keys[0][0] == self.last[0])
+                if self.last == keys[0] and self.last[0] != 0:
+                    shared_distinct = 1
         nonnull = [key for key in keys if key[0]]
         return replace(self, pages=query["page"], size=query["rows"], row_count=observed_rows,
-                       nonnull=self.nonnull + len(nonnull), distinct=self.distinct + len(set(nonnull)),
+                       nonnull=self.nonnull + len(nonnull), distinct=self.distinct + len(set(nonnull)) - shared_distinct,
                        total=total, schema=schema, last=keys[-1] if keys else None, ask_total=query.get("include_total"),
                        first_receipt=self.first_receipt or event_id, page_shape=shape,
                        page_calls=(*self.page_calls, event_id)), more

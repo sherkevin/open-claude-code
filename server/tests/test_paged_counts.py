@@ -102,6 +102,26 @@ def test_continuation_preserves_optional_total_and_rejects_incomplete_aggregate_
         assert pending.arguments(2, 2) == dict(example, page=2)
 
 
+@pytest.mark.parametrize("last_values,expected", [
+    (["B", "B", "C"], {"records": 6, "codes": 3}),
+    (["A", "B", "B"], None),  # Whole first page delivered again with a new page number.
+    (["B", "B", "B"], None),  # No observable progress beyond the previous maximum.
+])
+def test_distinct_key_across_page_boundary(last_values, expected):
+    counts = PagedCounts()
+    counts.refused("scope", QUERY, "refused")
+    plan = count_plan(QUERY)
+    first, second = plan.arguments(1, 3), plan.arguments(2, 3)
+    _, _, next_page = counts.observe("scope", first, page(first, ["A", "B", "B"], True, 6), "first")
+    counts.commit("scope", next_page)
+    _, metadata, _ = counts.observe("scope", second, page(second, last_values, False, 6), "last")
+    if expected is None:
+        assert not metadata
+    else:
+        assert metadata["business_result"]["rows"] == [expected]
+        assert metadata["paged_count_receipt"]["snapshot_verified"] is False
+
+
 @pytest.mark.parametrize("fault", ["missing_first", "changed_total", "duplicate_page", "changed_size", "overlap", "wrong_column", "partial", "same_page_renumbered"])
 def test_incomplete_or_ambiguous_pages_never_complete(fault):
     counts = PagedCounts()
@@ -115,7 +135,7 @@ def test_incomplete_or_ambiguous_pages_never_complete(fault):
         second["rows"] = 3
     if fault == "duplicate_page":
         second["page"] = 1
-    vals = ["A", "B"] if fault == "same_page_renumbered" else ["B", "D"] if fault == "overlap" else ["C", "D"]
+    vals = ["A", "B"] if fault == "same_page_renumbered" else ["A", "D"] if fault == "overlap" else ["C", "D"]
     body = page(second, vals, False, 5 if fault == "changed_total" else 4)
     if fault == "wrong_column":
         body["structuredContent"]["columns"][0]["name"] = "other"
