@@ -405,14 +405,15 @@ class HarnessToolBridge:
                 result={"content":[{"type":"text","text":json.dumps(receipt,ensure_ascii=False)}]}
             elif name == private_metric_batch.NAME:
                 result = self.metric_batch.execute(run_id, arguments, self.business_tools)
-            elif batch_metric is not None:
-                result = await business.invoke(arguments, recheck, observe_raw_scalar=batch_metric.observe_raw_scalar)
             elif business:
                 if business.server_tool in {"query", "describe"}:
                     current = business.current()
                     if current and isinstance(current.get("revision"), int):
                         count_binding = (run_id, run["user_id"], business.connection_id, current["revision"])
-                result = await business.invoke(arguments, recheck)
+                if batch_metric is not None:
+                    result = await business.invoke(arguments, recheck, observe_raw_scalar=batch_metric.observe_raw_scalar)
+                else:
+                    result = await business.invoke(arguments, recheck)
             else:
                 # The real host callId is unique and auditable; never synthesize
                 # run+tool identity for capability execution.  The approval
