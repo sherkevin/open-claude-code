@@ -677,6 +677,7 @@ def test_business_tool_error_projects_only_known_code_and_verified_request_id(sy
     event = completed(system)
     assert event["success"] is False and event["source_ids"] == []
     assert event["error_code"] == "HARNESS_MCP_TOOL_ERROR"
+    assert event["upstream_error"] == {"code": upstream_code, "request_id": KNOWN_REQUEST_ID}
     assert f"错误码 {upstream_code}，请求号 {KNOWN_REQUEST_ID}" in event["error_message"]
     assert KNOWN_REQUEST_ID in event["error_message"]
     public = dump({"result": result, "event": event})
@@ -684,6 +685,45 @@ def test_business_tool_error_projects_only_known_code_and_verified_request_id(sy
     assert "private business record" not in public
     assert SYNTHETIC_CREDENTIAL not in public
     assert not system.service.db.all("SELECT * FROM evidence_sources")
+
+
+@pytest.mark.parametrize(("upstream_code", "host_code", "expected_receipt"), [
+    ("QUERY_NOT_SUPPORTED", "HARNESS_MCP_TOOL_ERROR",
+     {"code": "QUERY_NOT_SUPPORTED", "request_id": KNOWN_REQUEST_ID}),
+    ("PRIVATE_UPSTREAM_CODE", "HARNESS_MCP_TOOL_ERROR", None),
+    (None, "HARNESS_MCP_TOOL_FAILED", None),
+])
+def test_session_teardown_failure_preserves_only_received_business_errors(
+    system, monkeypatch, upstream_code, host_code, expected_receipt
+):
+    from mcp import ClientSession
+
+    if upstream_code is not None:
+        system.server.failure_payload = {
+            "code": upstream_code, "request_id": KNOWN_REQUEST_ID,
+            "message": "PRIVATE_UPSTREAM_BODY",
+        }
+
+    close_session = ClientSession.__aexit__
+
+    async def close_with_failure(session, *exc_info):
+        await close_session(session, *exc_info)
+        raise RuntimeError(f"PRIVATE_CLEANUP_BODY {SYNTHETIC_CREDENTIAL}")
+
+    monkeypatch.setattr(ClientSession, "__aexit__", close_with_failure)
+    result = asyncio.run(system.runtime.bridge.invoke(request(system)))
+    event = completed(system)
+    assert len(system.server.calls) == 1
+    assert result["is_error"] and event["success"] is False
+    assert event["error_code"] == host_code
+    assert event.get("upstream_error") == expected_receipt
+    assert event["source_ids"] == [] and "business_result" not in event
+    public = dump({"result": result, "event": event})
+    for private in ("PRIVATE_UPSTREAM_CODE", "PRIVATE_UPSTREAM_BODY", "PRIVATE_CLEANUP_BODY",
+                    SYNTHETIC_CREDENTIAL):
+        assert private not in public
+    if expected_receipt is None:
+        assert KNOWN_REQUEST_ID not in public
 
 
 def test_business_tool_error_does_not_echo_unverified_code_or_request_id(system):

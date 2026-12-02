@@ -322,6 +322,15 @@ class MCPUpstreamToolError(AppError):
                                     and UPSTREAM_REQUEST_ID.fullmatch(request_id) else None)
         super().__init__(502, "HARNESS_MCP_TOOL_ERROR", self.public_message())
 
+    def public_receipt(self):
+        """Structured equivalent of the already-validated error facts for result cards."""
+        if not self.upstream_code:
+            return {}
+        receipt = {"code": self.upstream_code}
+        if self.upstream_request_id:
+            receipt["request_id"] = self.upstream_request_id
+        return {"upstream_error": receipt}
+
     def public_message(self):
         code, request_id = self.upstream_code, self.upstream_request_id
         detail = f"错误码 {code}" if code else "isError=true"
@@ -595,6 +604,7 @@ class MCPBusinessTool:
         row = self.current()
         recheck()
         transport_evidence = MCPTransportEvidence()
+        tool_failure = None
 
         async def response_hook(response):
             await bound_response(response, transport_evidence)
@@ -651,8 +661,11 @@ class MCPBusinessTool:
                                 # exits and potentially wraps the original exception.
                                 transport_evidence.record(classify_mcp_failure(exc))
                                 raise
-            if result.isError:
-                raise tool_result_failure(result, self.credential, credential)
+                            if result.isError:
+                                # Capture the explicit reply before the SDK or transport can fail on exit.
+                                tool_failure = tool_result_failure(result, self.credential, credential)
+            if tool_failure is not None:
+                raise tool_failure
             try:
                 body = result.model_dump(mode="json", exclude_none=True)
                 if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
@@ -679,7 +692,7 @@ class MCPBusinessTool:
             raise
         except Exception as exc:
             # Never persist arbitrary remote exceptions, headers, URLs or bodies.
-            raise (transport_evidence.failure or classify_mcp_failure(exc)) from None
+            raise (tool_failure or transport_evidence.failure or classify_mcp_failure(exc)) from None
 
 
 def build_mcp_tools(runtime):

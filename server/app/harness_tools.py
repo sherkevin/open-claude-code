@@ -18,7 +18,7 @@ from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
 from . import harness_schedule
-from .mcp_tools import build_mcp_tools, enforce_model_result_budget
+from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
 from .runtime import result_fact_metadata
 from .run_recovery import record_dispatch, require_tool_execution
 from .security import AppError, public_tool_arguments
@@ -435,6 +435,8 @@ class HarnessToolBridge:
             raise
         except AppError as exc:
             error = {"error_code": exc.code, "error_message": exc.message}
+            if isinstance(exc, MCPUpstreamToolError):
+                error.update(exc.public_receipt())
             result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         finally:
             # Failure to persist completion also fails the RPC; the child must
