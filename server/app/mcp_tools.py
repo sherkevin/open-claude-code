@@ -596,7 +596,7 @@ class MCPBusinessTool:
         validate_mcp_url(self.route["url"], service.settings.mcp_hosts)
         return row
 
-    async def invoke(self, arguments, recheck):
+    async def invoke(self, arguments, recheck, *, observe_raw_scalar=None):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
@@ -673,6 +673,8 @@ class MCPBusinessTool:
                         "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。")
                 if any(item.get("type") != "text" for item in body.get("content", [])):
                     raise AppError(422, "HARNESS_MCP_RESULT_UNSUPPORTED", "此业务工具返回了尚未验收的非文本内容")
+                if observe_raw_scalar is not None:
+                    observe_raw_scalar(body)
                 body = include_structured_text(body)
                 # Decide equivalence before clean() normalizes JSON text, so a
                 # duplicate-key/precision ambiguity cannot become false equality.

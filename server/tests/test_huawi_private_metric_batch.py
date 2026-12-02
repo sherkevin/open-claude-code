@@ -118,13 +118,19 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
         rt = prepare([])
         async def complete_batch():
             mcp_server.fail = False
-            await invoke(NAME, "new-plan", {"operation":"begin", "query_tool":alias, "metrics":metrics[:2]})
-            for index, metric in enumerate(metrics[:2]):
-                mcp_server.structured_override = scalar(metric["query"]["dataset"], index)
+            amount_query = {"dataset":"orders","filters":[],
+                            "select":[{"field":"amount","aggregate":"sum","alias":"qty"}]}
+            wanted = [metrics[0], {"label":"Amount", "query":amount_query}]
+            await invoke(NAME, "new-plan", {"operation":"begin", "query_tool":alias, "metrics":wanted})
+            for index, metric in enumerate(wanted):
+                mcp_server.structured_override = scalar(metric["query"]["dataset"], 12.34 if index else 0)
+                if index:
+                    mcp_server.structured_override["columns"][0].update(type="decimal", label="sum(金额)")
                 assert not (await decide(f"ok-{index}", metric["query"], "allow")).get("is_error")
             settled = (await invoke(NAME, "new-settle", {"operation":"settle"}))["structuredContent"]
             assert settled["complete"] is True
-            assert [item["value"] for item in settled["metrics"]] == [0, 1]
+            assert [item["value"] for item in settled["metrics"]] == [0, "12.34"]
+            assert settled["metrics"][1]["value_precision"] == "upstream_text_decimal_literal"
             assert all(item["query_sha256"] and item["tool_call_id"] for item in settled["metrics"])
         asyncio.run(complete_batch())
 
@@ -155,3 +161,30 @@ def test_binding_duplicates_cross_run_and_result_shape():
     for change in [{"dataset":"other"},{"data":[[True]]},{"data":[[None]]},{"has_more":True},{"total":2},
                    {"page":2},{"truncated":True},{"data":[[3,4]]},{"columns":[{"name":"wrong","label":"x","type":"integer"}]}]:
         assert reported_scalar(spec,{"structuredContent":{**body["structuredContent"],**change}}) is None
+
+def test_native_shape_decimal_witness_and_sixteen_limit():
+    tools = {"source": SimpleNamespace(server_tool="query", current=lambda: {"revision":1})}
+    wanted = [{"label":str(i), "query":query("d" + str(i))} for i in range(16)]
+    batch = MetricBatch()
+    batch.execute("one",{"operation":"begin","query_tool":"source","metrics":wanted},tools)
+    with pytest.raises(AppError):
+        batch.execute("too-many",{"operation":"begin","query_tool":"source","metrics":[*wanted,wanted[0]]},tools)
+    spec = {"dataset":"amounts","select":[{"field":"amount","aggregate":"sum","alias":"qty"}], "filters":[]}
+    for run, raw, expected in [("preserved","12.3400",("12.3400","upstream_text_decimal_literal")),
+                               ("decoded",None,("12.34","sdk_decoded_number")),
+                               ("conflict","12.340000000000000000001",None)]:
+        args = {"operation":"begin","query_tool":"source","metrics":[{"label":"Amount","query":spec}]}
+        batch.execute(run,args,tools)
+        metric = batch.register_call(run,"source",spec,"unique")
+        structured = scalar("amounts",12.34)
+        structured["columns"][0].update(type="decimal", label="sum(金额)")
+        blocks = [] if raw is None else [{"type":"text","text":json.dumps(structured).replace("12.34",raw)}]
+        body = {"structuredContent":structured,"content":blocks}
+        metric.observe_raw_scalar(body)
+        batch.finish_call(metric, True, body)
+        result = batch.execute(run,{"operation":"settle"},tools)["structuredContent"]
+        if expected is None:
+            assert result["complete"] is False and "value" not in result["metrics"][0]
+        else:
+            got = result["metrics"][0]
+            assert result["complete"] is True and (got["value"],got["value_precision"]) == expected

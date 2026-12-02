@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+from decimal import Decimal, InvalidOperation
 import re
 from dataclasses import dataclass, field
 
@@ -10,7 +12,7 @@ from .security import AppError
 SKILL = "huawi-metric-batch"
 NAME = "metric_batch_receipt"
 CANONICAL = f"mcp__workspace__{NAME}"
-MAX_METRICS = 12
+MAX_METRICS = 16
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 AGGREGATES = {"count", "count_distinct", "sum", "avg", "min", "max"}
 
@@ -131,9 +133,22 @@ def reported_scalar(query, result):
         return cell if type(cell) is int and 0 <= cell <= 2**53 - 1 else None
     if type(cell) is int and abs(cell) <= 2**53 - 1:
         return cell
+    if type(cell) is float and math.isfinite(cell):
+        return repr(cell)
     if type(cell) is str and len(cell) <= 80 and re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", cell):
         return cell
     return None
+
+
+class NumberLiteral(str):
+    """JSON numeric token from an upstream text block before SDK-body normalization."""
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
 
 
 @dataclass
@@ -143,6 +158,52 @@ class Metric:
     state: str = "not_called"
     event: str | None = None
     value: int | str | None = None
+    decimal_text: str | None = None
+    precision: str | None = None
+    conflicting_decimal: bool = False
+
+    def observe_raw_scalar(self, body):
+        # Only one number is retained. The actual SDK structured cell remains mandatory.
+        if self.state != "pending" or reported_scalar(self.query, body) is None:
+            return
+        structured = body["structuredContent"]
+        cell = structured["data"][0][0]
+        if type(cell) is not float:
+            return
+        shape = {k: v for k, v in structured.items() if k != "data"}
+        for block in body.get("content", []):
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str) or len(text) > 12_000:
+                continue
+            try:
+                mirror = json.loads(text.removeprefix("structuredContent:").strip(),
+                                    parse_float=NumberLiteral, object_pairs_hook=unique_object)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(mirror, dict):
+                continue
+            try:
+                if canonical_query({k: v for k, v in mirror.items() if k != "data"}) != canonical_query(shape):
+                    continue
+            except (ValueError, TypeError, RecursionError):
+                continue
+            data = mirror.get("data")
+            if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], list) or len(data[0]) != 1:
+                self.conflicting_decimal = True
+                continue
+            raw = data[0][0]
+            if type(raw) is int and raw == cell:
+                continue
+            try:
+                agrees = type(raw) is NumberLiteral and len(raw) <= 80 and Decimal(raw) == Decimal(repr(cell))
+            except InvalidOperation:
+                agrees = False
+            if not agrees or (self.decimal_text is not None and self.decimal_text != raw):
+                self.conflicting_decimal = True
+                continue
+            self.decimal_text = str(raw)
 
 
 @dataclass
@@ -196,7 +257,17 @@ class MetricBatch:
     def finish_call(self, metric, success, result):
         if metric is None or metric.state != "pending":
             return
-        metric.value = reported_scalar(metric.query, result) if success else None
+        metric.value = reported_scalar(metric.query, result) if success and not metric.conflicting_decimal else None
+        if metric.value is not None:
+            cell = result["structuredContent"]["data"][0][0]
+            if type(cell) is float:
+                metric.precision = "sdk_decoded_number"
+                if metric.decimal_text is not None:
+                    metric.value, metric.precision = metric.decimal_text, "upstream_text_decimal_literal"
+            elif type(cell) is str:
+                metric.precision = "structured_numeric_string"
+            else:
+                metric.precision = "structured_integer"
         if not success:
             metric.state = "failed"
         elif metric.value is None:
@@ -225,6 +296,7 @@ class MetricBatch:
                 item["tool_call_id"] = metric.event
             if metric.state == "returned":
                 item["value"] = metric.value
+                item["value_precision"] = metric.precision
             entries.append(item)
         receipt = {"schema": "kaiwu-metric-batch/v1", "complete": all(m["status"] == "returned" for m in entries),
                    "query_tool": self.source, "connection_revision": self.source_revision, "metrics": entries, "erp_scope_verified": False}
