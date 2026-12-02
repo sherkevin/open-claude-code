@@ -613,9 +613,11 @@ class Service:
         result["timings"] = json.loads(row.get("timings") or "{}")
         metadata = json.loads(row.get("execution_meta") or "{}")
         product_metadata = metadata.get("execution_kind") == "product_metadata"
-        result["execution_kind"] = "product_metadata" if product_metadata else "model"
+        execution_kind = metadata.get("execution_kind")
+        local_reply = execution_kind in {"product_metadata", "private_reminder"}
+        result["execution_kind"] = execution_kind if local_reply else "model"
         result["identity_source"] = "run_selection" if product_metadata else None
-        result["model_call_count"] = 0 if product_metadata else None
+        result["model_call_count"] = 0 if local_reply else None
         from .run_recovery import recovery_view
         result["recovery"] = recovery_view(self, row)
         return result

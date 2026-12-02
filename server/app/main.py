@@ -281,6 +281,8 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
     if not policy.is_trial:
         from .conversation_fork import create_conversation_fork_router
         from .conversation_interactions import create_interaction_router
+        from .private_reminders import create_reminder_router
+        app.include_router(create_reminder_router(svc, authenticated))
         from .conversation_schedules import create_schedule_router
         from .conversation_feedback import create_feedback_router
         from .conversation_goal import create_goal_router
