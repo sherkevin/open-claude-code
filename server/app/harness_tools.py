@@ -18,7 +18,7 @@ from .business_results import count_presentation_receipt, presentation_receipt, 
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
-from . import harness_schedule
+from . import harness_schedule, private_metric_batch
 from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
 from .runtime import result_fact_metadata
 from .run_recovery import record_dispatch, require_tool_execution
@@ -79,6 +79,11 @@ class HarnessToolBridge:
             self.inherited_names = parent_bridge.runtime.mounted_tools.keys() - {"delegate_tasks"}
             self.business_tools = {name: tool for name, tool in parent_bridge.business_tools.items()
                                    if name in self.inherited_names}
+        self.metric_batch = None
+        if (not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id")
+                and private_metric_batch.selected(runtime.config.get("skill_snapshots", []), (runtime.config.get("user") or {}).get("id"))
+                and any(tool.server_tool == "query" for tool in self.business_tools.values())):
+            self.metric_batch = private_metric_batch.MetricBatch()
         self.memory = HarnessMemoryTools(self)
         self.schedule_enabled = not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id") and runtime.config.get("runtime_type")=="harness"
         self.calls = set()
@@ -109,6 +114,11 @@ class HarnessToolBridge:
         memory = [item for item in self.memory.definitions()
                   if policy.tool_allowed(f"mcp__workspace__{item['name']}")]
         definitions = workspace + business + memory
+        if self.metric_batch is not None and policy.tool_allowed(private_metric_batch.CANONICAL):
+            query_names = [name for name, tool in self.business_tools.items()
+                           if tool.server_tool == "query" and policy.tool_allowed(tool.canonical_name)]
+            if query_names:
+                definitions.append(private_metric_batch.definition(query_names))
         if self.schedule_enabled:
             definitions.extend(item for item in [harness_schedule.DEFINITION,harness_schedule.EDIT_DEFINITION,*harness_schedule.READ_DEFINITIONS]
                                if policy.tool_allowed(f"mcp__workspace__{item['name']}"))
@@ -264,7 +274,8 @@ class HarnessToolBridge:
         service.policy.require_tool(policy_name)
         if ((self.inherited_names is not None and name not in self.inherited_names)
                 or (name not in self.tools and name not in self.business_tools and name not in MEMORY_NAMES
-                    and not (self.schedule_enabled and name in harness_schedule.NAMES))
+                    and not (self.schedule_enabled and name in harness_schedule.NAMES)
+                    and not (self.metric_batch is not None and name == private_metric_batch.NAME))
                 or not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", call_id)
                 or (name not in MEMORY_NAMES and (run_id, call_id) in self.calls)):
             raise AppError(403, "HARNESS_TOOL_DENIED", "工具未注册或调用已处理")
@@ -284,6 +295,8 @@ class HarnessToolBridge:
             except AppError as exc:
                 return {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         self.calls.add((run_id, call_id))
+        batch_metric = (self.metric_batch.register_call(run_id, name, payload["arguments"], event_id)
+                        if business and self.metric_batch is not None else None)
         schedule_proposal = None
         if name in {harness_schedule.NAME,harness_schedule.EDIT_NAME}:
             try:
@@ -293,6 +306,8 @@ class HarnessToolBridge:
                 arguments = schedule_proposal[2]
             except AppError as exc:
                 return {"is_error":True,"content":[{"type":"text","text":exc.message}]}
+        elif name == private_metric_batch.NAME:
+            arguments = private_metric_batch.bounded_arguments(payload["arguments"])
         elif name in harness_schedule.READ_NAMES:
             try:
                 arguments=harness_schedule.read_arguments(name,payload["arguments"])
@@ -388,6 +403,8 @@ class HarnessToolBridge:
             elif name in harness_schedule.READ_NAMES:
                 receipt=await asyncio.to_thread(harness_schedule.read,runtime,run_id,name,arguments,recheck)
                 result={"content":[{"type":"text","text":json.dumps(receipt,ensure_ascii=False)}]}
+            elif name == private_metric_batch.NAME:
+                result = self.metric_batch.execute(run_id, arguments, self.business_tools)
             elif business:
                 if business.server_tool in {"query", "describe"}:
                     current = business.current()
@@ -492,6 +509,8 @@ class HarnessToolBridge:
                                **({"_expected_tool_call_id": call_id} if success else {}),
                                "success": success, "duration_ms": round((time.monotonic() - started) * 1000),
                                **(error or {}),
+                               **({"metric_batch_receipt": result["structuredContent"]}
+                                  if success and name == private_metric_batch.NAME else {}),
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
                                **result_fact_metadata(success, locals().get("result"), sources,
                                                       locals().get("arguments") if business and business.server_tool == "query" else None),
@@ -503,6 +522,8 @@ class HarnessToolBridge:
                 self.active(run_id)
             except AppError as exc:
                 self.paged_counts.cancel(count_binding)
+                if batch_metric is not None:
+                    self.metric_batch.finish_call(batch_metric, False, None)
                 return self.discard(run_id, event_id, tool_name, exc)
             if success:
                 self.paged_counts.commit(count_binding, staged_page)
@@ -514,4 +535,6 @@ class HarnessToolBridge:
                     result["content"].append({"type": "text", "text": notice})
             elif staged_page is not None:
                 self.paged_counts.cancel(count_binding)
+            if batch_metric is not None:
+                self.metric_batch.finish_call(batch_metric, success, result)
             return result

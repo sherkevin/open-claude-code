@@ -859,6 +859,10 @@ class Service:
                                  model_id=selection["model_id"], assistant=assistant)
             from .skills import selected_skills
             skills = selected_skills(self, assistant, user, data.get("skill_ids", []))
+            effective_skills = skills
+            if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
+                from .private_metric_batch import with_assistant_default
+                effective_skills = with_assistant_default(self, assistant, user, skills)
             snapshot = assistant_view(assistant, user)
             snapshot["connection_revisions"] = {binding["connection_id"]: self.require_resource("connections", binding["connection_id"], user)["revision"] for binding in snapshot["connections"]}
             from .tool_constraints import validate_definitions
@@ -882,7 +886,7 @@ class Service:
             self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at,skills) VALUES(?,?,?,?,?,?,?,?)", (message_id, conversation_id, "user", data["text"], dump(data["file_ids"]), run_id, timestamp, dump([{key: skill[key] for key in ("id", "name", "revision")} for skill in skills])))
             self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at) VALUES(?,?,?,?,?,?,?)", (assistant_message_id, conversation_id, "assistant", "", "[]", run_id, timestamp))
             self.db.execute("INSERT INTO runs(id,conversation_id,user_id,client_request_id,message_id,assistant_message_id,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)", (run_id, conversation_id, user["id"], data["client_request_id"], message_id, assistant_message_id, timestamp))
-            self.db.execute("UPDATE runs SET capability_snapshot=?,skill_snapshots=? WHERE id=?", (dump(snapshot), dump(skills), run_id))
+            self.db.execute("UPDATE runs SET capability_snapshot=?,skill_snapshots=? WHERE id=?", (dump(snapshot), dump(effective_skills), run_id))
             self.knowledge.snapshot_for_run(run_id, snapshot, user)
             from urllib.parse import urlsplit
             try:
@@ -929,6 +933,10 @@ class Service:
         if not user["enabled"]:
             raise AppError(403, "USER_DISABLED", "账号已停用")
         assistant = self.usable_assistant(conversation["assistant_id"], user)
+        from . import private_metric_batch
+        if tool_name == private_metric_batch.CANONICAL:
+            private_metric_batch.require_selected(self, conversation, user, assistant)
+            return True
         if tool_name in {"mcp__workspace__ask_user", "mcp__workspace__review_plan", DELEGATE_TASKS_TOOL}:
             if (conversation_runtime_type(conversation) != "harness" or conversation["archived"]
                     or not conversation["active_run_id"]):
