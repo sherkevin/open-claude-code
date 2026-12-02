@@ -10,6 +10,8 @@ import { unitContext } from './businessChartUnits';
 import { BusinessTrendChart, canShowDateTrend } from './BusinessTrendChart';
 import { matrixPageLabels } from './huawiMatrixPage';
 import { businessResultXLSX } from './businessResultExport';
+import {BusinessShareChart} from './BusinessShareChart';
+import {groupShareResults, type GroupShares} from './businessGroupShares';
 
 type Cell = string | number | boolean | null;
 export type ResultColumn = { key: string; label: string; type?: string; unit?: string };
@@ -272,9 +274,9 @@ export function BusinessResultChart({result, metric, label, style = 'bar'}: {
   }
   return <><p className="br-chart-caption">{caption}</p>{plot}</>;
 }
-export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, pageLabel, dashboard = false, groupBy, requestedChart, suppressChart = false, preferTable = false}: {
+export function BusinessResultCard({result, runId, eventId, question = '', answerIncomplete = false, pageLabel, dashboard = false, groupBy, requestedChart, requestedShare = false, share, suppressChart = false, preferTable = false}: {
   result: BusinessResult; runId: string; eventId: number; question?: string; answerIncomplete?: boolean; pageLabel?: string;
-  dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; suppressChart?: boolean; preferTable?: boolean;
+  dashboard?: boolean; groupBy?: string[]; requestedChart?: ComparisonStyle | 'auto'; requestedShare?: boolean; share?: GroupShares; suppressChart?: boolean; preferTable?: boolean;
 }) {
   const measureColumns = result.columns.filter(column => !identifierColumn(column.key) && !groupBy?.includes(column.key));
   const numeric = measureColumns.filter(column => (column.type === 'number' || result.rows.some(row => typeof row[column.key] === 'number'))
@@ -310,9 +312,9 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
   const onlyOneMeasure = chartMetrics.length === 1 && numeric.length === 1;
   const namedOrUnambiguous = !!groupBy || !!requestedMetric || !!selectedMetric || onlyOneMeasure;
   const safeMetric = !!selectedColumn && (emptyMetric || chartMetrics.includes(selectedColumn));
-  const mayPlot = safeMetric && namedOrUnambiguous && units.comparable && canChart;
+  const mayPlot = requestedShare ? !!share : safeMetric && namedOrUnambiguous && units.comparable && canChart;
   const readyToPlot = !suppressChart && mayPlot && (chartStyle !== 'line' || canTrend);
-  const defaultView = preferTable ? 'table' : dashboard || requestedChart ? (readyToPlot ? 'chart' : compactView) : 'objects';
+  const defaultView = preferTable ? 'table' : requestedShare ? (readyToPlot ? 'chart' : 'table') : dashboard || requestedChart ? (readyToPlot ? 'chart' : compactView) : 'objects';
   const view = selectedView === 'chart' && !mayPlot ? 'table' : selectedView ?? defaultView;
   const scope=Object.entries(result.scope||{});
   const timeScope=scope.filter(([key])=>['date','date_from','date_to','time_range'].includes(key));
@@ -328,8 +330,11 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
     {!!primaryScope.length&&<div className="br-condition-tags" aria-label="主要查询条件">{primaryScope.map(([key,value])=><span key={key}><small>{scopeLabel[key]||key}</small>{scopeText(value)}</span>)}</div>}
     {result.summary&&<p className="br-summary">{result.summary}</p>}
     <p className="br-coverage">{pageLabel && <>{pageLabel} · </>}已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
-    {!!result.warnings.length&&<div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>}
-    {!suppressChart && (dashboard || requestedChart) && (!mayPlot || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
+    {!!result.warnings.length && (requestedShare && share && view==='chart'
+      ? <details className="br-share-notes"><summary>查看数据源的查询说明（{result.warnings.length}）</summary><div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div></details>
+      : <div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>)}
+    {requestedShare && !share && !preferTable && !suppressChart && result.rows.length>0 && <p className="br-coverage">当前回执不能核实可绘制的构成。环形图需要同一次查询的一组或多组记录数，最多 12 组，合计须大于零。请按原表核对。</p>}
+    {!requestedShare && !suppressChart && (dashboard || requestedChart) && (!mayPlot || (chartStyle === 'line' && !canTrend)) && result.rows.length > 1 && <p className="br-coverage">{
       selectedColumn && !units.comparable ? '返回行的币种或计量单位不一致或未提供，请按原表核对。'
       : groupBy?.length === 0 || !completeLabel || !namedOrUnambiguous ? '这份回执未提供完整分组列，显示原表。'
       : requestedMetric && !safeMetric ? `所选字段 ${selectedColumn?.label || requestedMetric} 无法作为可比较的数值指标，显示原表。`
@@ -343,7 +348,7 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
         return <article className="br-object" key={index}><h4>{preview.title}</h4><dl className="br-object-fields">{preview.fields.slice(0,3).map(column=>field(column,row))}</dl>{preview.fields.length>3&&<details className="br-field-details"><summary>查看全部 {result.columns.length} 个字段<ChevronDown size={14}/></summary><dl className="br-object-fields">{result.columns.map(column=>field(column,row))}</dl></details>}</article>;
       })}</div>
       {result.rows.length>visibleObjects&&<div className="br-more"><span>已显示 {visibleObjects} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleObjects(count=>count+6)}>再显示 {Math.min(6,result.rows.length-visibleObjects)} 行<ChevronDown size={14}/></button></div>}
-    </>:view==='table'?<><div className="br-table-scroll" tabIndex={0} aria-label="业务结果表格，可横向滚动"><table><thead><tr>{result.columns.map(c=><th key={c.key} scope="col">{c.label}{c.unit&&<small>（{c.unit}）</small>}</th>)}</tr></thead><tbody>{result.rows.slice(0,visibleTableRows).map((row,i)=><tr key={i}>{result.columns.map(c=><td key={c.key} className={typeof row[c.key]==='number'?'br-number':''}>{displayBusinessCell(row[c.key],c)}</td>)}</tr>)}</tbody></table></div>{result.rows.length>visibleTableRows&&<div className="br-more"><span>已显示 {visibleTableRows} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleTableRows(count=>count+20)}>再显示 {Math.min(20,result.rows.length-visibleTableRows)} 行<ChevronDown size={14}/></button></div>}</>:<div className="br-chart"><div className="br-chart-options">{groupBy ? <span className="br-fixed-group">分组 · {groupBy.map(key => result.columns.find(column => column.key === key)?.label).join(' / ')}</span> : <label>分组<select aria-label="图表分组" value={label} onChange={e=>setLabel(e.target.value)}>{labels.map(c=><option value={c.key} key={c.key}>{c.label}</option>)}</select></label>}<label>指标<select aria-label="图表指标" value={metric} onChange={e=>setMetric(e.target.value)}>{metricOptions.map(c=><option value={c.key} key={c.key}>{c.label}{c.unit?`（${c.unit}）`:''}</option>)}</select></label>
+    </>:view==='table'?<><div className="br-table-scroll" tabIndex={0} aria-label="业务结果表格，可横向滚动"><table><thead><tr>{result.columns.map(c=><th key={c.key} scope="col">{c.label}{c.unit&&<small>（{c.unit}）</small>}</th>)}</tr></thead><tbody>{result.rows.slice(0,visibleTableRows).map((row,i)=><tr key={i}>{result.columns.map(c=><td key={c.key} className={typeof row[c.key]==='number'?'br-number':''}>{displayBusinessCell(row[c.key],c)}</td>)}</tr>)}</tbody></table></div>{result.rows.length>visibleTableRows&&<div className="br-more"><span>已显示 {visibleTableRows} / {result.rows.length} 行已返回结果</span><button type="button" onClick={()=>setVisibleTableRows(count=>count+20)}>再显示 {Math.min(20,result.rows.length-visibleTableRows)} 行<ChevronDown size={14}/></button></div>}</>:requestedShare && share ? <BusinessShareChart data={share}/> : <div className="br-chart"><div className="br-chart-options">{groupBy ? <span className="br-fixed-group">分组 · {groupBy.map(key => result.columns.find(column => column.key === key)?.label).join(' / ')}</span> : <label>分组<select aria-label="图表分组" value={label} onChange={e=>setLabel(e.target.value)}>{labels.map(c=><option value={c.key} key={c.key}>{c.label}</option>)}</select></label>}<label>指标<select aria-label="图表指标" value={metric} onChange={e=>setMetric(e.target.value)}>{metricOptions.map(c=><option value={c.key} key={c.key}>{c.label}{c.unit?`（${c.unit}）`:''}</option>)}</select></label>
       <label>图形<select aria-label="图表类型" value={chartStyle} onChange={e => setChartStyle(e.target.value as ComparisonStyle)}>
         <option value="bar">条形图</option><option value="column">柱状图</option>
         {(canTrend || chartStyle === 'line') && <option value="line" disabled={!canTrend}>日期折线图</option>}
@@ -363,19 +368,21 @@ function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[]
   if (!results.length && !notices.length) return null;
   return <>
     {notices.map(notice => <section key={`notice-${notice.eventId}`} className="br-business-notice" role="status" aria-label={notice.title}><strong>{notice.title}</strong><p>{notice.detail}</p><small>工具事件 {notice.eventId} · 未核验不代表数量为零。</small></section>)}
-    {results.length > 0 && <RunResultViews key={runId} runId={runId} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>}
+    {results.length > 0 && <RunResultViews key={runId} runId={runId} events={events} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>}
   </>;
 }
 
-function RunResultViews({runId, results, pageLabels, question, answerIncomplete}: {
-  runId: string; results: ReturnType<typeof resultsFromEvents>; pageLabels: Map<number, string>; question: string; answerIncomplete: boolean;
+function RunResultViews({runId, events, results, pageLabels, question, answerIncomplete}: {
+  runId: string; events: StreamEvent[]; results: ReturnType<typeof resultsFromEvents>; pageLabels: Map<number, string>; question: string; answerIncomplete: boolean;
 }) {
   const [selectedDashboard, setDashboard] = useState<boolean>();
   const display = requestedDisplay(question);
   const dashboard = selectedDashboard ?? display.dashboard;
+  const wantsShare = display.chart === 'donut' && !display.table && !display.suppressChart;
+  const shares = useMemo(() => wantsShare ? groupShareResults(events,runId,results) : new Map<number,GroupShares>(),[wantsShare,events,runId,results]);
   const cards = results.map(({event, result}) => <BusinessResultCard key={event.id}
     result={result} runId={runId} eventId={event.id} pageLabel={pageLabels.get(event.id)} question={question} answerIncomplete={answerIncomplete}
-    dashboard={dashboard} requestedChart={display.chart} suppressChart={display.suppressChart} preferTable={display.table} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
+    dashboard={dashboard} requestedChart={display.chart==='donut'?undefined:display.chart} requestedShare={wantsShare} share={shares.get(event.id)} suppressChart={display.suppressChart} preferTable={display.table} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
   return <>
     <div className="br-view-controls">
       {dashboard && <h3>业务结果看板</h3>}
