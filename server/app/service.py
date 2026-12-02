@@ -1052,6 +1052,16 @@ class Service:
             return CapabilityPolicy(self).authorize(
                 conversation_id, tool_name, arguments, conversation=conversation,
                 user=user, assistant=assistant, snapshot=snapshot)
+        if tool_name == "mcp__workspace__erp_report_export":
+            from .private_detail_export import CANONICAL, SKILL, check_request
+            check_request(self, conversation, user)
+            matches = [item for item in (snapshot or {}).get("discoverable_skills", []) if item.get("name") == SKILL]
+            if len(matches) != 1:
+                raise AppError(403, "ERP_EXPORT_UNAVAILABLE", "当前助手没有绑定明细导出")
+            skill = skill_discovery.checked_skill(self, conversation, assistant, user, {"skill_id": matches[0]["id"]})
+            if CANONICAL not in json.loads(skill["required_tools"]):
+                raise AppError(403, "ERP_EXPORT_UNAVAILABLE", "当前助手没有启用明细导出")
+            return False
         if tool_name == "mcp__workspace__generate_xlsx":
             # Local export is intentionally never auto-approved: it creates a
             # durable user-visible artifact and must pass the normal approval
@@ -1304,7 +1314,7 @@ class Service:
             except (OSError, AppError):
                 continue
 
-    def _publish_artifact(self, conversation, run_id, name, payload):
+    def _publish_artifact(self, conversation, run_id, name, payload, *, recheck=None):
         conversation_id, owner_id = conversation["id"], conversation["user_id"]
         digest = hashlib.sha256(payload).hexdigest()
         directory = self.settings.data_dir / "files"
@@ -1316,6 +1326,8 @@ class Service:
                 if (run["conversation_id"] != conversation_id or run["user_id"] != owner_id
                         or run["status"] != "running" or current["active_run_id"] != run_id):
                     return
+                if recheck is not None:
+                    recheck()
                 message = self.require("messages", run["assistant_message_id"])
                 ids = json.loads(message["file_ids"])
                 prior = self.db.one(
@@ -1341,6 +1353,7 @@ class Service:
                     ids.append(file["id"])
                     self.db.execute("UPDATE messages SET file_ids=? WHERE id=?", (dump(ids), message["id"]))
                     self.db.event(run_id, "artifact.created", file_view(file))
+                return file_view(file)
         except BaseException:
             if stored is not None:
                 stored.unlink(missing_ok=True)

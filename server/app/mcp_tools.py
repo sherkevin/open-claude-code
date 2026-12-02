@@ -596,7 +596,7 @@ class MCPBusinessTool:
         validate_mcp_url(self.route["url"], service.settings.mcp_hosts)
         return row
 
-    async def invoke(self, arguments, recheck, *, observe_raw_scalar=None):
+    async def invoke(self, arguments, recheck, *, observe_raw_scalar=None, project_export_page=None):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
@@ -673,6 +673,13 @@ class MCPBusinessTool:
                         "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。")
                 if any(item.get("type") != "text" for item in body.get("content", [])):
                     raise AppError(422, "HARNESS_MCP_RESULT_UNSUPPORTED", "此业务工具返回了尚未验收的非文本内容")
+                if project_export_page is not None:
+                    from .export_response import confirmed_export_page
+                    recheck()
+                    page = confirmed_export_page(body, self.credential, credential)
+                    receipt = project_export_page(page)
+                    enforce_model_result_budget(receipt)
+                    return receipt
                 if observe_raw_scalar is not None:
                     observe_raw_scalar(body)
                 body = include_structured_text(body)
