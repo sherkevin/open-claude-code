@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -122,7 +123,9 @@ func New(opts Options) (*Server, error) {
 		allowed[item] = true
 	}
 	if opts.Signing != nil {
-		if err := huaweiauth.Validate(*opts.Signing); err != nil {
+		profile := *opts.Signing
+		opts.Signing = &profile
+		if err := huaweiauth.Validate(profile); err != nil {
 			return nil, err
 		}
 	}
@@ -191,6 +194,7 @@ func (s *Server) UpdateUpstream(raw string) error {
 	}
 	s.mu.Lock()
 	s.upstream = upstream
+	s.opts.UpstreamURL = raw
 	s.sessions = map[string]session{}
 	s.mu.Unlock()
 	return nil
@@ -204,6 +208,33 @@ func (s *Server) UpstreamURL() string {
 		return ""
 	}
 	return s.upstream.String()
+}
+
+// HasSigningProfile reports whether this source requires a principal-bound approval.
+func (s *Server) HasSigningProfile() bool { return s.opts.Signing != nil }
+
+// TargetBindingDigest identifies the configured route and signing principal, independently
+// of credential rotations. Unsigned sources retain their existing URL-only approval.
+func (s *Server) TargetBindingDigest() string {
+	s.mu.Lock()
+	target := s.opts.UpstreamURL
+	s.mu.Unlock()
+	return TargetBindingDigest(target, s.opts.Signing)
+}
+
+// TargetBindingDigest uses the same wire format for saved and active source settings.
+func TargetBindingDigest(target string, identity *huaweiauth.Profile) string {
+	target = strings.TrimRight(target, "/")
+	if identity == nil {
+		sum := sha256.Sum256([]byte(target))
+		return hex.EncodeToString(sum[:])
+	}
+	digest := sha256.New()
+	io.WriteString(digest, "kaiwu-source-principal-v1\x00")
+	for _, value := range []string{target, identity.AppID, identity.Channel, identity.UserID} {
+		fmt.Fprintf(digest, "%d:%s", len(value), value)
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // Endpoint returns the loopback host and port used by frpc.

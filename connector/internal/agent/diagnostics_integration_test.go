@@ -323,7 +323,7 @@ func TestDiagnosticUploadSanitizesUnregisteredSourceThenCarriesRegisteredScope(t
 	}
 
 	upstreamDown.Store(false)
-	if err := instance.registerSources(ctx, instance.runtimeSourcesLocked(), instance.proxies); err != nil {
+	if _, err := instance.registerSources(ctx, instance.runtimeSourcesLocked(), instance.proxies); err != nil {
 		t.Fatal(err)
 	}
 	recorded := instance.recordDiagnostic(diagnostics.Record{

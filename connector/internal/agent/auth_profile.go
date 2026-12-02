@@ -72,18 +72,20 @@ func (a *Agent) SetAuthProfile(sourceID string, profile huaweiauth.Profile, tool
 		return a.Status(), errors.New("请先在 MCP 配置中导入 Authorization 固定 Bearer")
 	}
 
-	a.config.Sources[index].ToolAllowlist = allowed
-	a.profiles[sourceID] = profile
-	if err := a.store.WriteJSON(fileConfig, a.config); err != nil {
+	nextConfig := a.config
+	nextConfig.Sources = append([]config.Source(nil), a.config.Sources...)
+	nextConfig.Sources[index].ToolAllowlist = allowed
+	nextProfiles := cloneProfiles(a.profiles)
+	nextProfiles[sourceID] = profile
+	if err := a.writeSourceFilesLocked(nextConfig, a.secrets, nextProfiles); err != nil {
 		a.mu.Unlock()
 		return a.Status(), err
 	}
-	if err := a.store.WriteProtectedJSON(fileAuth, a.profiles); err != nil {
-		a.mu.Unlock()
-		return a.Status(), err
-	}
+	a.config, a.profiles = nextConfig, nextProfiles
+	stale := a.detachStaleSourceBindingsLocked()
 	status = a.statusLocked()
 	a.mu.Unlock()
+	closeProxies(stale)
 	a.syncDiagnosticApprovals()
 	return status, nil
 }

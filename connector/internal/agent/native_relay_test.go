@@ -14,7 +14,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/sherkevin/open-claude-code/connector/internal/authproxy"
 	"github.com/sherkevin/open-claude-code/connector/internal/cloud"
+	"github.com/sherkevin/open-claude-code/connector/internal/config"
 	"github.com/sherkevin/open-claude-code/connector/internal/state"
 )
 
@@ -28,7 +30,7 @@ func TestNativeConnectReconnectsWithoutFRPAndPauseStopsIt(t *testing.T) {
 	var rejectRegistration, denyExport atomic.Bool
 	const traceID = "kwtr_0123456789abcdef0123456789abcdef"
 	const privateCanary = "SYNTHETIC_PRIVATE_EXPORT_TOKEN"
-	peers := make(chan *websocket.Conn, 2)
+	peers := make(chan *websocket.Conn, 5)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer device-token" || r.Header.Get("X-Kaiwu-Signature") == "" {
 			t.Error("device credentials were absent from the cloud request")
@@ -60,6 +62,12 @@ func TestNativeConnectReconnectsWithoutFRPAndPauseStopsIt(t *testing.T) {
 				return
 			}
 			mu.Lock()
+			if old, exists := registered[source.SourceID]; exists && old.TargetBindingSHA256 != source.TargetBindingSHA256 {
+				mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"code":"SOURCE_CONFIG_CONFLICT","message":"review required"}}`))
+				return
+			}
 			registered[source.SourceID] = cloud.DesiredSource{
 				SourceID: source.SourceID, Transport: source.Transport, AllowedTools: source.AllowedTools,
 				TargetBindingSHA256: source.TargetBindingSHA256, ToolSchemaSHA256: source.ToolSchemaSHA256,
@@ -104,6 +112,8 @@ func TestNativeConnectReconnectsWithoutFRPAndPauseStopsIt(t *testing.T) {
 	instance.state.Transition(state.Configuring, "test identity")
 	result, err := instance.SaveSourceAndConnect(ctx, SourceInput{
 		DisplayName: "库存", UpstreamURL: upstream.URL, Tools: []string{"stock"},
+		BearerToken: "fixture-bearer", DynamicAuth: true, AppID: "MCP", Channel: "fixture",
+		UserID: "fixture-original", HMACKey: "fixture-signing-key",
 	})
 	if err != nil || result.ConnectionError != "" {
 		t.Fatalf("save/connect failed: %v / %s", err, result.ConnectionError)
@@ -204,4 +214,71 @@ func TestNativeConnectReconnectsWithoutFRPAndPauseStopsIt(t *testing.T) {
 		t.Fatalf("source conflict event lost safe metadata: %+v", event)
 	}
 	assertNoDiagnosticValues(t, instance, privateCanary, upstream.URL)
+
+	rejectRegistration.Store(false)
+	other, err := instance.SaveSourceAndConnect(ctx, SourceInput{
+		DisplayName: "other", UpstreamURL: upstream.URL, Tools: []string{"stock"},
+	})
+	if err != nil || other.ConnectionError != "" {
+		t.Fatalf("could not establish the unrelated source: %v / %s", err, other.ConnectionError)
+	}
+	changed, err := instance.SaveSourceAndConnect(ctx, SourceInput{
+		SourceID: result.Source.SourceID, DynamicAuth: true, UserID: "fixture-replacement", Tools: []string{"stock"},
+	})
+	if err != nil || !strings.Contains(changed.ConnectionError, "重新审核") {
+		t.Fatalf("changed source must report its own approval conflict: %v / %s", err, changed.ConnectionError)
+	}
+	instance.mu.RLock()
+	affected := instance.native.routes[result.Source.SourceID]
+	unaffected := instance.native.routes[other.Source.SourceID]
+	instance.mu.RUnlock()
+	if affected != nil || unaffected == nil || !changed.Status.TunnelConnected {
+		t.Fatal("the unrelated source must remain connected while the changed source awaits approval")
+	}
+}
+
+func TestNativeRelayRetainsOnlyApprovedSources(t *testing.T) {
+	var sources []config.Source
+	var desired cloud.DesiredState
+	proxies := make(map[string]*authproxy.Server)
+	for _, id := range []string{"inventory", "sales", "finance"} {
+		source := config.Source{SourceID: id, Transport: config.TransportStreamableHTTP, UpstreamURL: "http://127.0.0.1/mcp"}
+		proxy, err := authproxy.New(authproxy.Options{
+			SourceID: id, UpstreamURL: source.UpstreamURL, ToolAllowlist: []string{"query"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxies[id] = proxy
+		sources = append(sources, source)
+		desired.Sources = append(desired.Sources, cloud.DesiredSource{
+			SourceID: id, Transport: source.Transport, AllowedTools: []string{"query"},
+			TargetBindingSHA256: sourceBindingDigest(source, "", proxy),
+		})
+	}
+	original, err := nativeRoutes(sources, proxies, desired, "")
+	if err != nil || len(original) != 3 {
+		t.Fatalf("expected three approved routes, got %d: %v", len(original), err)
+	}
+
+	// The control plane no longer lists finance, and sales needs a fresh review.
+	desired.Sources = desired.Sources[:2]
+	desired.Sources[1].TargetBindingSHA256 = "pending-review"
+	initial, err := nativeRoutes(sources, proxies, desired, "")
+	if err != nil || len(initial) != 1 || initial["inventory"] != proxies["inventory"] {
+		t.Fatalf("initial connect must retain only inventory: %v", err)
+	}
+
+	session := &nativeRelay{routes: original}
+	instance := &Agent{native: session}
+	instance.config.Sources = sources
+	if !instance.retainApprovedNativeRoutes(session, desired) || len(session.routes) != 1 || session.routes["inventory"] != proxies["inventory"] {
+		t.Fatal("reconnect must remove stale approvals while preserving the approved route")
+	}
+	if instance.retainApprovedNativeRoutes(session, cloud.DesiredState{}) || len(session.routes) != 0 {
+		t.Fatal("a session without a matching approval must not reconnect")
+	}
+	if _, err := nativeRoutes(sources, proxies, cloud.DesiredState{}, ""); err == nil {
+		t.Fatal("a new connection without a matching approval must fail")
+	}
 }

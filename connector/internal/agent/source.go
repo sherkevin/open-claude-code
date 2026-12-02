@@ -83,6 +83,8 @@ func (a *Agent) SaveSourceAndConnect(ctx context.Context, input SourceInput) (So
 	return a.saveSource(ctx, input, true)
 }
 
+const sourceReviewRequired = "当前来源没有匹配的云端授权，请重新审核该来源配置"
+
 func (a *Agent) saveSource(ctx context.Context, input SourceInput, connect bool) (result SourceConnectionResult, err error) {
 	started := time.Now()
 	operationID := diagnostics.NewOperationID()
@@ -187,8 +189,10 @@ func (a *Agent) saveSource(ctx context.Context, input SourceInput, connect bool)
 	a.config = nextConfig
 	a.secrets = nextSecrets
 	a.profiles = nextProfiles
+	stale := a.detachStaleSourceBindingsLocked()
 	status := a.statusLocked()
 	a.mu.Unlock()
+	closeProxies(stale)
 
 	if status.State == state.Unpaired {
 		a.state.Transition(state.Configuring, "已保存 MCP 服务配置")
@@ -196,6 +200,13 @@ func (a *Agent) saveSource(ctx context.Context, input SourceInput, connect bool)
 	}
 	a.syncDiagnosticApprovals()
 	result.SourceSaveResult = SourceSaveResult{Created: prepared.created, Source: prepared.source, Status: status}
+	if stale[prepared.source.SourceID] != nil {
+		// A previously approved source cannot acquire a different principal in place.
+		// Leave healthy routes running until a separately approved route is available.
+		result.ConnectionError = sourceReviewRequired
+		a.recordOperationDiagnostic("connection_source_conflict", operationID, prepared.source.SourceID, started, nil)
+		return result, nil
+	}
 	if !connect || prepared.source.Disabled || status.State == state.Paused ||
 		!status.Bound || !status.CloudConfigured {
 		return result, nil
@@ -209,6 +220,9 @@ func (a *Agent) saveSource(ctx context.Context, input SourceInput, connect bool)
 			err = a.saveTunnelChoice(tunnelConnected, state.Ready)
 			if err == nil {
 				a.startupConnectPending = false
+				if a.activeSourceProxiesLocked()[prepared.source.SourceID] == nil {
+					result.ConnectionError = sourceReviewRequired
+				}
 			}
 		} else {
 			err = errTunnelSelectionSuperseded

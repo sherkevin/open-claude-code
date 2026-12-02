@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -77,7 +76,8 @@ func (a *Agent) establishNativeRelay(ctx context.Context, client *cloud.Client, 
 
 	// The signed upgrade marks this server-side device as native before source
 	// registration can allocate any legacy FRP visitor ports.
-	if err := a.registerSources(ctx, sources, proxies); err != nil {
+	registered, err := a.registerSources(ctx, sources, proxies)
+	if err != nil {
 		if cloudRevokedDevice(err) {
 			return a.revokeFromCloud(ctx, connectorID)
 		}
@@ -90,13 +90,19 @@ func (a *Agent) establishNativeRelay(ctx context.Context, client *cloud.Client, 
 	if err != nil {
 		return a.nativeRelayFailure(demoOnly, state.DegradedRelay, errors.New("获取原生中继来源状态失败"))
 	}
-	routes, err := nativeRoutes(sources, proxies, desired, builtinID)
+	routes, err := nativeRoutes(registered, proxies, desired, builtinID)
 	if err != nil {
 		return a.nativeRelayFailure(demoOnly, state.DegradedRelay, err)
 	}
-	reports, err := a.Diagnose(ctx, demoID, "")
-	if err != nil || !allOK(reports) {
-		return a.nativeRelayFailure(demoOnly, state.DegradedUpstream, errors.New("内网来源检查未通过"))
+	for _, source := range registered {
+		if routes[source.SourceID] == nil {
+			a.discardPreparedSource(source.SourceID, proxies[source.SourceID])
+			continue
+		}
+		reports, err := a.Diagnose(ctx, source.SourceID, "")
+		if err != nil || !allOK(reports) {
+			return a.nativeRelayFailure(demoOnly, state.DegradedUpstream, errors.New("内网来源检查未通过"))
+		}
 	}
 
 	a.lifecycleMu.Lock()
@@ -156,16 +162,18 @@ func nativeRoutes(sources []config.Source, proxies map[string]*authproxy.Server,
 	for _, source := range sources {
 		approved := byID[source.SourceID]
 		proxy := proxies[source.SourceID]
-		if !nativeApprovalMatches(source, approved, proxy, demoID) {
-			return nil, fmt.Errorf("来源 %s 的云端授权与本机配置不一致", source.DisplayName)
+		if nativeApprovalMatches(source, approved, proxy, demoID) {
+			routes[source.SourceID] = proxy
 		}
-		routes[source.SourceID] = proxy
+	}
+	if len(routes) == 0 {
+		return nil, errors.New("没有与本机配置匹配的云端授权来源")
 	}
 	return routes, nil
 }
 
 func nativeApprovalMatches(source config.Source, approved cloud.DesiredSource, proxy *authproxy.Server, demoID string) bool {
-	if source.Disabled || proxy == nil || approved.SourceID != source.SourceID || source.Transport != config.TransportStreamableHTTP || approved.Transport != source.Transport || approved.TargetBindingSHA256 != sourceBindingDigest(source, demoID) {
+	if source.Disabled || proxy == nil || approved.SourceID != source.SourceID || source.Transport != config.TransportStreamableHTTP || approved.Transport != source.Transport || approved.TargetBindingSHA256 != sourceBindingDigest(source, demoID, proxy) {
 		return false
 	}
 	tools, err := normalizeTools(approved.AllowedTools)
@@ -259,7 +267,7 @@ func (a *Agent) runNativeRelay(ctx context.Context, session *nativeRelay, client
 				a.finishNativeDisposition(ctx, session, connectorID, disposition)
 				return
 			}
-			if err == nil && a.nativeRoutesStillApproved(session, desired) {
+			if err == nil && a.retainApprovedNativeRoutes(session, desired) {
 				socket, err = openNativeRelay(attemptCtx, client, connectorID)
 				if err == nil {
 					cancel()
@@ -287,27 +295,30 @@ func waitNativeRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (a *Agent) nativeRoutesStillApproved(session *nativeRelay, desired cloud.DesiredState) bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+// Serve has stopped and canceled calls on the disconnected socket. Only
+// routes approved for their original local proxies may accept fresh calls.
+func (a *Agent) retainApprovedNativeRoutes(session *nativeRelay, desired cloud.DesiredState) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.native != session {
 		return false
 	}
 	for id, proxy := range session.routes {
 		position := slices.IndexFunc(a.config.Sources, func(item config.Source) bool { return item.SourceID == id })
-		if position < 0 {
-			return false
-		}
-		source := a.config.Sources[position]
-		if source.Disabled && id == a.demoState.SourceID {
-			continue
-		}
 		index := slices.IndexFunc(desired.Sources, func(item cloud.DesiredSource) bool { return item.SourceID == id })
-		if index < 0 || !nativeApprovalMatches(source, desired.Sources[index], proxy, a.demoState.SourceID) {
-			return false
+		if position >= 0 && index >= 0 {
+			source := a.config.Sources[position]
+			if id == a.demoState.SourceID {
+				// A stopped demo cannot dispatch. Keep its verified route for a local restart.
+				source.Disabled = false
+			}
+			if nativeApprovalMatches(source, desired.Sources[index], proxy, a.demoState.SourceID) {
+				continue
+			}
 		}
+		delete(session.routes, id)
 	}
-	return true
+	return len(session.routes) > 0
 }
 
 func (a *Agent) setNativeConnectivity(session *nativeRelay, isConnected bool) bool {

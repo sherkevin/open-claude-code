@@ -844,7 +844,9 @@ func (a *Agent) ImportConfig(ctx context.Context, raw []byte) (config.ImportRepo
 			delete(a.profiles, sourceID)
 		}
 	}
+	stale := a.detachStaleSourceBindingsLocked()
 	a.mu.Unlock()
+	closeProxies(stale)
 	if err := a.store.WriteJSON(fileConfig, a.config); err != nil {
 		a.recordDiagnostic(diagnostics.Record{EventCode: "config_import_failed", OperationID: operationID, DurationMS: diagnosticDuration(started)})
 		return report, err
@@ -1078,56 +1080,125 @@ func (err *sourceRegistrationError) Unwrap() error { return err.cause }
 
 // registerSources publishes only opaque source metadata to the control plane.
 // Customer URLs, credentials and local proxy targets remain local.
-func (a *Agent) registerSources(ctx context.Context, sources []config.Source, proxies map[string]*authproxy.Server) error {
+func (a *Agent) registerSources(ctx context.Context, sources []config.Source, proxies map[string]*authproxy.Server) ([]config.Source, error) {
 	a.mu.RLock()
 	demoID := a.demoState.SourceID
 	a.mu.RUnlock()
 	if a.cloud == nil {
-		return errors.New("请先绑定企业")
+		return nil, errors.New("请先绑定企业")
 	}
 	if len(sources) == 0 {
-		return errors.New("没有启用的 MCP 服务，请至少启用一个来源")
+		return nil, errors.New("没有启用的 MCP 服务，请至少启用一个来源")
 	}
+	var registered []config.Source
+	var conflict *sourceRegistrationError
 	for _, source := range sources {
+		registrationStarted := time.Now()
 		allowedTools, err := normalizeTools(source.ToolAllowlist)
 		if err != nil {
-			return fmt.Errorf("来源 %s 的工具允许列表无效: %w", source.DisplayName, err)
+			return nil, fmt.Errorf("来源 %s 的工具允许列表无效: %w", source.DisplayName, err)
 		}
 		if len(allowedTools) == 0 {
-			return fmt.Errorf("来源 %s 未设置当前服务器的只读工具允许列表", source.DisplayName)
+			return nil, fmt.Errorf("来源 %s 未设置当前服务器的只读工具允许列表", source.DisplayName)
 		}
 		proxy := proxies[source.SourceID]
 		if proxy == nil {
-			return fmt.Errorf("来源 %s 缺少本机认证代理", source.DisplayName)
+			return nil, fmt.Errorf("来源 %s 缺少本机认证代理", source.DisplayName)
 		}
 		schemaDigest, err := discoverToolSchemaDigest(ctx, proxy, allowedTools)
 		if err != nil {
-			return fmt.Errorf("来源 %s 的工具 schema 发现失败: %w", source.DisplayName, err)
+			return nil, fmt.Errorf("来源 %s 的工具 schema 发现失败: %w", source.DisplayName, err)
 		}
 		if _, fail := a.cloud.RegisterSource(ctx, cloud.SourceRegistration{
 			SourceID:            source.SourceID,
 			DisplayName:         source.DisplayName,
 			AllowedTools:        allowedTools,
 			ToolSchemaSHA256:    schemaDigest,
-			TargetBindingSHA256: sourceBindingDigest(source, demoID),
+			TargetBindingSHA256: sourceBindingDigest(source, demoID, proxy),
 			Transport:           source.Transport,
 		}); fail != nil {
-			return &sourceRegistrationError{
+			registrationErr := &sourceRegistrationError{
 				sourceID: source.SourceID,
 				cause:    fmt.Errorf("登记来源 %s 失败: %w", source.DisplayName, fail),
 			}
+			var apiErr *cloud.APIError
+			if !errors.As(fail, &apiErr) || apiErr.Code != "SOURCE_CONFIG_CONFLICT" {
+				return nil, registrationErr
+			}
+			a.recordOperationDiagnostic("connection_source_conflict", diagnostics.NewOperationID(), source.SourceID, registrationStarted, registrationErr)
+			a.rejectConflictingSource(source.SourceID, proxy)
+			conflict = registrationErr
+			continue
 		}
+		registered = append(registered, source)
 		a.markSourceRegistered(source.SourceID, allowedTools)
 	}
-	return nil
+	if len(registered) == 0 && conflict != nil {
+		return nil, conflict
+	}
+	return registered, nil
 }
 
-func sourceBindingDigest(source config.Source, demoID string) string {
-	if source.SourceID == demoID {
+// A control-plane conflict withdraws this source even if a previous FRP
+// supervisor survives a failed reconnect. Other active bindings can continue.
+func (a *Agent) rejectConflictingSource(id string, candidate *authproxy.Server) {
+	a.discardPreparedSource(id, candidate)
+	a.mu.Lock()
+	current := a.detachActiveSourceLocked(id)
+	a.mu.Unlock()
+	if current != nil {
+		closeProxies(map[string]*authproxy.Server{id: current})
+	}
+}
+
+func (a *Agent) detachActiveSourceLocked(id string) *authproxy.Server {
+	current := a.proxies[id]
+	delete(a.proxies, id)
+	if a.native != nil {
+		delete(a.native.routes, id)
+	}
+	return current
+}
+
+// Reconcile immediately when publishing new local settings, before discovery or
+// registration can fail. The old listeners may still serve via a previous FRP process.
+func (a *Agent) detachStaleSourceBindingsLocked() map[string]*authproxy.Server {
+	stale := map[string]*authproxy.Server{}
+	expected := map[string]string{}
+	for _, src := range a.config.Sources {
+		var identity *huaweiauth.Profile
+		if profile, ok := a.profiles[src.SourceID]; ok {
+			identity = &profile
+		}
+		expected[src.SourceID] = authproxy.TargetBindingDigest(src.UpstreamURL, identity)
+	}
+	for id, proxy := range a.proxies {
+		if id != a.demoState.SourceID && proxy.TargetBindingDigest() != expected[id] {
+			stale[id] = a.detachActiveSourceLocked(id)
+		}
+	}
+	return stale
+}
+
+// A failed candidate must not close an already serving proxy for the same source.
+func (a *Agent) discardPreparedSource(id string, candidate *authproxy.Server) {
+	a.mu.Lock()
+	prepared := candidate != nil && a.preparedProxies[id] == candidate
+	if prepared {
+		delete(a.preparedProxies, id)
+	}
+	a.mu.Unlock()
+	if prepared {
+		closeProxies(map[string]*authproxy.Server{id: candidate})
+	}
+}
+
+func sourceBindingDigest(source config.Source, demoID string, proxy *authproxy.Server) string {
+	if source.SourceID == demoID && !proxy.HasSigningProfile() {
 		// Each process chooses a new loopback port for the same bundled service.
 		return digestString(builtinDemoProtocolProfile + ":" + demoID)
 	}
-	return digestString(strings.TrimRight(source.UpstreamURL, "/"))
+	return proxy.TargetBindingDigest()
 }
 
 func discoverToolSchemaDigest(ctx context.Context, proxy *authproxy.Server, allowlist []string) (string, error) {
@@ -1250,7 +1321,8 @@ func (a *Agent) establishTunnel(ctx context.Context, demoOnly, automatic bool) (
 			sourceID = registrationErr.sourceID
 			var apiErr *cloud.APIError
 			if errors.As(registrationErr, &apiErr) && apiErr.Code == "SOURCE_CONFIG_CONFLICT" {
-				code = "connection_source_conflict"
+				// The registration reports each conflicting source separately.
+				return
 			}
 		}
 		a.recordOperationDiagnostic(code, operationID, sourceID, started, err)
@@ -1335,10 +1407,10 @@ func (a *Agent) establishTunnel(ctx context.Context, demoOnly, automatic bool) (
 		if sourceErr != nil {
 			registrationErr = sourceErr
 		} else {
-			registrationErr = a.registerSources(ctx, []config.Source{source}, proxies)
+			_, registrationErr = a.registerSources(ctx, []config.Source{source}, proxies)
 		}
 	} else {
-		registrationErr = a.registerSources(ctx, sources, proxies)
+		sources, registrationErr = a.registerSources(ctx, sources, proxies)
 	}
 	if registrationErr != nil {
 		if cloudRevokedDevice(registrationErr) {
@@ -1393,7 +1465,7 @@ func (a *Agent) establishTunnel(ctx context.Context, demoOnly, automatic bool) (
 	}
 	desired = mergeSecrets(desired, secretsState)
 
-	generated, err := a.buildFrpcConfig(desired, proxies)
+	generated, err := a.buildFrpcConfig(desired, proxies, sources)
 	if err != nil {
 		cleanupProxies()
 		if !demoOnly {
@@ -1559,11 +1631,19 @@ func (a *Agent) establishTunnel(ctx context.Context, demoOnly, automatic bool) (
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	diagnoseSourceID := ""
-	if demoOnly {
-		diagnoseSourceID = demoID
+	var reports []diag.Report
+	var diagErr error
+	for _, route := range generated.Proxies {
+		if demoOnly && route.Name != demoID {
+			continue
+		}
+		var result []diag.Report
+		result, diagErr = a.Diagnose(ctx, route.Name, "")
+		if diagErr != nil {
+			break
+		}
+		reports = append(reports, result...)
 	}
-	reports, diagErr := a.Diagnose(ctx, diagnoseSourceID, "")
 	if err := ctx.Err(); err != nil {
 		return a.statusSnapshot(), err
 	}
@@ -1722,9 +1802,8 @@ func (a *Agent) Export() ([]byte, error) {
 	return config.BuildPlatformConfig(business, edgeBase, "")
 }
 
-func (a *Agent) buildFrpcConfig(desired cloud.DesiredState, proxies map[string]*authproxy.Server) (frpc.Config, error) {
+func (a *Agent) buildFrpcConfig(desired cloud.DesiredState, proxies map[string]*authproxy.Server, sources []config.Source) (frpc.Config, error) {
 	a.mu.RLock()
-	sources := append([]config.Source(nil), a.config.Sources...)
 	demoID := a.demoState.SourceID
 	a.mu.RUnlock()
 
@@ -1751,13 +1830,14 @@ func (a *Agent) buildFrpcConfig(desired cloud.DesiredState, proxies map[string]*
 		generated.User = a.identity.Relay.User
 	}
 
-	byID := map[string]cloud.DesiredSource{}
-	for _, item := range desired.Sources {
-		byID[item.SourceID] = item
-	}
 	localByID := map[string]config.Source{}
 	for _, source := range sources {
 		localByID[source.SourceID] = source
+	}
+	// The remaining entries after the loop were not returned in desired state.
+	withoutApproval := make(map[string]*authproxy.Server)
+	for _, source := range sources {
+		withoutApproval[source.SourceID] = proxies[source.SourceID]
 	}
 	for _, item := range desired.Sources {
 		source, ok := localByID[item.SourceID]
@@ -1777,10 +1857,16 @@ func (a *Agent) buildFrpcConfig(desired cloud.DesiredState, proxies map[string]*
 			}
 			return generated, fmt.Errorf("来源 %s 缺少本机认证代理", source.DisplayName)
 		}
+		// Older FRP desired states may omit the digest for URL-only sources.
+		// A signing principal always requires an explicit, matching approval.
+		if (item.TargetBindingSHA256 != "" || proxy.HasSigningProfile()) && item.TargetBindingSHA256 != sourceBindingDigest(source, demoID, proxy) {
+			continue
+		}
 		host, port, err := proxy.Endpoint()
 		if err != nil {
 			return generated, err
 		}
+		delete(withoutApproval, source.SourceID)
 		generated.Proxies = append(generated.Proxies, frpc.Proxy{
 			Name:       source.SourceID,
 			SecretKey:  item.STCPSecret,
@@ -1788,6 +1874,9 @@ func (a *Agent) buildFrpcConfig(desired cloud.DesiredState, proxies map[string]*
 			LocalPort:  port,
 			AllowUsers: item.AllowUsers,
 		})
+	}
+	for id, proxy := range withoutApproval {
+		a.discardPreparedSource(id, proxy)
 	}
 	if len(generated.Proxies) == 0 {
 		return generated, errors.New("云端尚未批准任何可用来源")
@@ -1851,10 +1940,18 @@ func (a *Agent) startHeartbeat(s *supervisor.Supervisor) {
 	}()
 }
 
+func (a *Agent) activeSourceProxiesLocked() map[string]*authproxy.Server {
+	if a.native != nil {
+		return a.native.routes
+	}
+	return a.proxies
+}
+
 func (a *Agent) heartbeatPayload(status Status) cloud.Heartbeat {
 	a.mu.RLock()
-	activeSources := make([]string, 0, len(a.proxies))
-	for sourceID := range a.proxies {
+	routes := a.activeSourceProxiesLocked()
+	activeSources := make([]string, 0, len(routes))
+	for sourceID := range routes {
 		activeSources = append(activeSources, sourceID)
 	}
 	a.mu.RUnlock()

@@ -687,7 +687,7 @@ func TestBuildFrpcConfigStartsOnlyCloudApprovedSources(t *testing.T) {
 		UpstreamURL:   "http://10.0.0.8:8000/mcp",
 		ToolAllowlist: []string{"query_orders"},
 	}}
-	if _, err := instance.buildFrpcConfig(cloud.DesiredState{Revision: 1}, instance.proxies); err == nil ||
+	if _, err := instance.buildFrpcConfig(cloud.DesiredState{Revision: 1}, instance.proxies, instance.runtimeSourcesLocked()); err == nil ||
 		!strings.Contains(err.Error(), "尚未批准任何可用来源") {
 		t.Fatalf("未获云端批准的来源不能启动通道: %v", err)
 	}
@@ -876,7 +876,7 @@ func TestDisabledSourceDoesNotBlockEnabledSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	instance.cloud = client
-	if err := instance.registerSources(context.Background(), instance.runtimeSourcesLocked(), instance.proxies); err != nil {
+	if _, err := instance.registerSources(context.Background(), instance.runtimeSourcesLocked(), instance.proxies); err != nil {
 		t.Fatalf("云端来源登记不应被停用来源阻断: %v", err)
 	}
 	if got := len(registrations); got != 1 {
@@ -894,10 +894,10 @@ func TestDisabledSourceDoesNotBlockEnabledSource(t *testing.T) {
 		},
 		Sources: []cloud.DesiredSource{
 			{SourceID: legacy.Source.SourceID, STCPSecret: "legacy-stcp"},
-			{SourceID: current.Source.SourceID, STCPSecret: "current-stcp", AllowUsers: []string{"kaiwu"}},
+			{SourceID: current.Source.SourceID, STCPSecret: "current-stcp", AllowUsers: []string{"kaiwu"}, TargetBindingSHA256: registration.TargetBindingSHA256},
 		},
 	}
-	generated, err := instance.buildFrpcConfig(desired, instance.proxies)
+	generated, err := instance.buildFrpcConfig(desired, instance.proxies, instance.runtimeSourcesLocked())
 	if err != nil {
 		t.Fatalf("生成专属 FRP 配置失败: %v", err)
 	}
