@@ -109,9 +109,8 @@ class HarnessToolBridge:
             if definition["name"] == "manual_search":
                 schema = definition["input_schema"]
                 schema["required"] = ["query"]
-                schema["properties"]["query"].update(minLength=1, maxLength=500)
-                schema["properties"]["system"].update(maxLength=80)
-                schema["properties"]["top_k"].update(minimum=1, maximum=5, default=3)
+                # The pinned Node schema subset accepts primitive types and required keys.
+                # The host validates lengths and the 1–5 result bound in manual_search.arguments.
             if definition["name"] == "delegate_tasks":
                 schema = definition["input_schema"]
                 schema["required"] = ["tasks"]
