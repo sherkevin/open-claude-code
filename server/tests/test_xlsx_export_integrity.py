@@ -14,12 +14,38 @@ from app.security import AppError
 from test_api import PASSWORD, login
 
 
-def read_rows(payload):
+def read_cells(payload):
     namespace = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with ZipFile(BytesIO(payload)) as workbook:
         sheet = ET.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
-    return [[cell.text for cell in row.findall(".//s:t", namespace)]
-            for row in sheet.findall(".//s:row", namespace)]
+    assert sheet.find(".//s:f", namespace) is None
+    rows = []
+    for row in sheet.findall(".//s:row", namespace):
+        cells = []
+        for cell in row.findall("s:c", namespace):
+            kind = cell.get("t")
+            value = cell.find("s:v" if kind == "n" else "s:is/s:t", namespace)
+            assert value is not None
+            cells.append((kind, value.text))
+        rows.append(cells)
+    return rows
+
+
+def read_rows(payload):
+    return [[value for _, value in row] for row in read_cells(payload)]
+
+
+def test_typed_counts_keep_identifiers_formulas_and_high_precision_as_text():
+    sample = [3, 0, -12.375, 0.1, 999_999_999_999_999, 1_234_567_890_123_456,
+              1.2345678901234567, 5e-324, "0003", "=1+2", "-3", None, True]
+    cells = read_cells(xlsx_bytes([{"rows": [sample]}]))[1]
+    assert cells == [
+        ("n", "3"), ("n", "0"), ("n", "-12.375"), ("n", "0.1"),
+        ("n", "999999999999999"), ("inlineStr", "1234567890123456"),
+        ("inlineStr", "1.2345678901234567"), ("inlineStr", "5e-324"),
+        ("inlineStr", "0003"), ("inlineStr", "'=1+2"), ("inlineStr", "'-3"),
+        ("inlineStr", None), ("inlineStr", "TRUE"),
+    ]
 
 
 def test_column_limit_preserves_explicit_projection_and_first_seen_order():

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
+import sys
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -47,6 +49,14 @@ def _safe_cell(value) -> tuple[str, str]:
     text = _cell_text(value)
     if len(text) > MAX_CELL_CHARS:
         raise AppError(422, "ARTIFACT_CELL_TOO_LARGE", "Excel 单元格内容超过大小限制")
+    # Excel retains 15 decimal digits and does not support subnormal numbers.
+    # Preserve more precise values as text instead of quietly rounding them.
+    if type(value) is int and len(text.lstrip("-")) <= 15:
+        return text, "n"
+    if type(value) is float and math.isfinite(value) and (value == 0 or abs(value) >= sys.float_info.min):
+        numeric_text = format(value, ".15g")
+        if float(numeric_text) == value:
+            return numeric_text, "n"
     # Never let a generated export turn user/model text into a spreadsheet
     # formula.  A leading apostrophe is rendered as ordinary text by Excel.
     if not isinstance(value, (int, float)) and FORMULA_PREFIX.match(text):
@@ -121,7 +131,10 @@ def xlsx_bytes(sheets: list[dict]) -> bytes:
             for column_number, value in enumerate(row, 1):
                 text, cell_type = _safe_cell(value)
                 cell_ref = f"{_column_name(column_number)}{row_number}"
-                cells.append(f'<c r={quoteattr(cell_ref)} t="{cell_type}"><is><t xml:space="preserve">{escape(text)}</t></is></c>')
+                if cell_type == "n":
+                    cells.append(f'<c r={quoteattr(cell_ref)} t="n"><v>{text}</v></c>')
+                else:
+                    cells.append(f'<c r={quoteattr(cell_ref)} t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>')
             sheet_rows.append(f'<row r="{row_number}">' + "".join(cells) + "</row>")
         worksheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
