@@ -12,8 +12,10 @@ QUOTED = re.compile(
 FILE = r"(?:excel|xlsx|电子表格|表格文件|工作簿)"
 CN_ACTION = rf"(?:导出|下载|(?:生成|创建|做|制作|整理成|存为|保存为|给我|发我|发给我).{{0,20}}?{FILE})"
 EN_FILE = r"(?:excel|xlsx|spreadsheet|workbook)"
+# Clause boundaries distinguish a command such as “别导出” from the operand “类别目录”.
 NEGATIVE = re.compile(
-    rf"(?:不(?:要|用|必|想|打算|需要|允许|希望)|无需|禁止|别|暂缓|取消|停止|先不|勿|不能)"
+    rf"(?:不(?:要|用|必|想|打算|需要|允许|希望)|无需|禁止|先不|勿|不能|"
+    rf"(?:^|[。！？；;，,\s]|请|你|您|先|还是|千万|暂时|然后|但)(?:别|取消|暂缓|停止))"
     rf"[^。！？；;，,\n]{{0,28}}?(?:导出|下载|附件|{FILE})|"
     rf"\b(?:do\s+not|don[’']t|never|without|no\s+need\s+to|avoid|stop|cancel)\b"
     rf"[^.!?;\n]{{0,60}}?\b(?:export(?:ing)?|download(?:ing)?|attachment|{EN_FILE})\b", re.I)

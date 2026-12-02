@@ -34,3 +34,15 @@ def test_affirmative_detail_export(text):
 ])
 def test_non_requests_and_incomplete_input(text):
     assert not requested_file(text)
+
+@pytest.mark.parametrize("question,expected", [
+    ("请把当前账号可见的固定资产类别目录导出为 Excel 附件，只要类别编号和类别名称两列，按类别编号升序，包含全部类别。", True),
+    ("请把费用类别、级别和名称导出为 Excel", True),
+    ("请把已取消的订单导出为 Excel", True),
+    ("请把设备类别导出，先别发给我 Excel", False),
+    ("别导出任何目录，先看总数", False),
+    ("请先别导出这次的数据", False),
+    ("查完总数，还是别导出 Excel", False),
+])
+def test_nominal_category_and_level_are_not_a_negative_command(question, expected):
+    assert requested_file(question) is expected
