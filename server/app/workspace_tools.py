@@ -183,7 +183,7 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
         return await invoke("generate_image", arguments, unavailable)
 
     tools.extend([
-        WorkspaceTool("generate_xlsx", "根据结构化表格生成可下载的 Excel 文件。仅写入当前会话产物目录，不调用外部服务。", {"filename": str, "sheets": list}, False, generate_xlsx),
+        WorkspaceTool("generate_xlsx", "在当前会话生成可下载的 Excel 文件。传入 filename 和 sheets，每张工作表用 name、columns（列标题，也接受 headers）、rows（各行值）。数字用数值，编号用文本。", {"filename": str, "sheets": list}, False, generate_xlsx),
         WorkspaceTool("generate_image", "按提示词生成图片。只有管理员配置并验收独立的图片模型适配器后才会执行；缺少授权时默认拒绝，不会伪造图片。", {"prompt": str, "model_id": str}, False, generate_image),
     ])
     from . import manual_search

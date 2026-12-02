@@ -78,7 +78,9 @@ def _normalise_sheet(sheet: dict, index: int) -> tuple[str, list[str], list[list
     raw_rows = sheet.get("rows") or []
     if not isinstance(raw_rows, list):
         raise AppError(422, "ARTIFACT_ROWS_INVALID", "Excel 工作表 rows 必须是数组")
-    columns = sheet.get("columns") or []
+    if "columns" in sheet and "headers" in sheet:
+        raise AppError(422, "ARTIFACT_COLUMNS_INVALID", "工作表表头请只提供 columns 或 headers 中的一项")
+    columns = sheet.get("columns", sheet.get("headers")) or []
     if not isinstance(columns, list) or any(not isinstance(value, str) or not value.strip() for value in columns):
         raise AppError(422, "ARTIFACT_COLUMNS_INVALID", "Excel columns 必须是非空字符串数组")
     columns = [value.strip()[:MAX_CELL_CHARS] for value in columns]

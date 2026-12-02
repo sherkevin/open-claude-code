@@ -48,6 +48,21 @@ def test_typed_counts_keep_identifiers_formulas_and_high_precision_as_text():
     ]
 
 
+def test_headers_alias_uses_the_supplied_titles_on_workspace_and_api_inputs():
+    from app.models import XlsxSheet
+
+    alias = {"name": "汇总", "headers": ["业务目录", "记录数"], "rows": [["费用类型", 3]]}
+    canonical = XlsxSheet(**alias).model_dump()
+    assert canonical["columns"] == alias["headers"]
+    assert read_cells(xlsx_bytes([alias])) == read_cells(xlsx_bytes([canonical])) == [
+        [("inlineStr", "业务目录"), ("inlineStr", "记录数")],
+        [("inlineStr", "费用类型"), ("n", "3")],
+    ]
+    with pytest.raises(AppError) as conflict:
+        xlsx_bytes([{**alias, "columns": ["其他列"]}])
+    assert conflict.value.code == "ARTIFACT_COLUMNS_INVALID"
+
+
 def test_column_limit_preserves_explicit_projection_and_first_seen_order():
     first = {f"字段{i}": i for i in range(MAX_COLUMNS - 1)}
     rows = [first, {"末列": 0}, {"额外列": 1}]
