@@ -52,9 +52,9 @@ def require_selected(service, conversation, user, assistant):
 def definition(query_names):
     return {"name": NAME, "description": "先用 begin 冻结指标和各自的一笔 query，再用 settle 核对当前任务真实返回的单值。此工具不向 ERP 发请求。",
             "input_schema": {"type": "object", "additionalProperties": False, "required": ["operation"],
-                "properties": {"operation": {"enum": ["begin", "settle"]},
+                "properties": {"operation": {"type": "string", "enum": ["begin", "settle"]},
                                "query_tool": {"type": "string", "enum": sorted(query_names)},
-                               "metrics": {"type": "array", "minItems": 1, "maxItems": MAX_METRICS,
+                               "metrics": {"type": "array", "description": f"申报 1 至 {MAX_METRICS} 个指标",
                                    "items": {"type": "object", "additionalProperties": False,
                                        "required": ["label", "query"], "properties": {
                                            "label": {"type": "string"}, "query": {"type": "object"}}}}}}}

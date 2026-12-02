@@ -19,7 +19,7 @@ const ALLOWED_TOOLS = new Set([
   'file_read', 'file_write', 'file_search',
   'ocr', 'image_search',
   'memory_list', 'memory_read', 'memory_write',
-  'ask_user', 'review_plan',
+  'ask_user', 'review_plan', 'metric_batch_receipt',
   'delegate_tasks', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
 ])
 const EXTERNAL_TOOL_NAME = /^external_[0-9a-f]{32}$/
