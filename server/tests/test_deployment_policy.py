@@ -48,6 +48,7 @@ EXPECTED_TRIAL_ROUTES = {
     ("POST", "/api/v1/auth/register"),
     ("POST", "/api/v1/auth/logout"),
     ("GET", "/api/v1/auth/me"),
+    ("PUT", "/api/v1/auth/me/default-assistant"),
     ("GET", "/api/v1/config"),
     ("GET", "/api/v1/models"),
     ("POST", "/api/v1/models/complete"),
@@ -518,6 +519,9 @@ def test_trial_exact_allowlist_routes_are_usable(trial_system):
     assert hit("GET", "/api/v1/health/live", "/api/v1/health/live").status_code == 200
     assert hit("GET", "/api/v1/health/ready", "/api/v1/health/ready").status_code == 200
     assert hit("GET", "/api/v1/auth/me", "/api/v1/auth/me").status_code == 200
+    setting_route = "/api/v1/auth/me/default-assistant"
+    setting = hit("PUT", setting_route, setting_route, json={"assistant_id": system.assistant["id"]})
+    assert setting.status_code == 200 and setting.json()["default_assistant_id"] == system.assistant["id"]
     assert hit("GET", "/api/v1/config", "/api/v1/config").status_code == 200
     assert hit("GET", "/api/v1/models", "/api/v1/models").status_code == 200
     completion = hit(

@@ -475,11 +475,15 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
         service.db.execute("DELETE FROM sessions WHERE expires_at<?", (now(),))
         service.db.execute("INSERT INTO sessions VALUES(?,?,?)", (token_hash(token), user["id"], (datetime.now(timezone.utc) + timedelta(hours=settings.session_hours)).isoformat()))
         response.set_cookie(settings.session_cookie_name, token, httponly=True, secure=settings.cookie_secure, samesite="lax", max_age=settings.session_hours * 3600, path=settings.cookie_path)
-        return user_view(user)
+        return service.session_user_view(user)
 
     @app.get(prefix + "/auth/me")
-    def me(user=Depends(authenticated)):
-        return user_view(user)
+    def me(user=Depends(authenticated), service: Service = Depends(svc)):
+        return service.session_user_view(user)
+
+    @app.put(prefix + "/auth/me/default-assistant")
+    def set_default_assistant(data: DefaultAssistantSelection, user=Depends(authenticated), service: Service = Depends(svc)):
+        return service.set_default_assistant(user, data.assistant_id)
 
     @app.post(prefix + "/auth/logout")
     def logout(request: Request, response: Response, service: Service = Depends(svc)):

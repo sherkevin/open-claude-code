@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ArrowRight, ArrowUpRight, BookOpen, Clock3, Layers3, MessageSquare, Network, RefreshCw } from 'lucide-react';
 import type { Assistant, Connection, Conversation } from './types';
-import { timeText } from './api';
+import { errorText, timeText } from './api';
 import { codexPhaseLabels, isLiveCodexPhase, useWorkspaceCodexPhases } from './useWorkspaceCodexPhases';
 import { Button, EmptyState } from './components';
 import AiIdentity from './AiIdentity';
@@ -18,6 +18,8 @@ export function WorkspaceReadNotice({ state, label, onRetry }: { state: Workspac
 
 type Props = {
   assistants: Assistant[];
+  defaultAssistantId?: string;
+  onSaveDefault?: (assistantId: string | null) => Promise<void>;
   conversations: Conversation[];
   codexEnabled?: boolean;
   assistantsRead?: WorkspaceReadState;
@@ -72,20 +74,39 @@ function updatedTime(value: string) {
   return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-export function defaultConversationAssistant(assistants: Assistant[]) {
+export function defaultConversationAssistant(assistants: Assistant[], preferredId?: string) {
   const available = assistants.filter(assistant => assistant.enabled);
+  if (preferredId) return available.find(assistant => assistant.id === preferredId);
   return available.find(assistant => assistant.name === '工业业务助手') || available[0];
 }
 
 export default function WorkspacePage({
-  assistants, conversations, assistantsRead = readyRead, conversationsRead = readyRead, onReload, onAssistant, onConversation, onNew, onStart, onEngineering, onNavigate,
+  assistants, conversations, defaultAssistantId, onSaveDefault, assistantsRead = readyRead, conversationsRead = readyRead, onReload, onAssistant, onConversation, onNew, onStart, onEngineering, onNavigate,
   starting = false, startingEngineering = false, canCreate = true, canManage = true, canReadSessions = true, codexEnabled = false,
 }: Props) {
   const [question, setQuestion] = useState('');
   const [assistantId, setAssistantId] = useState('');
   const available = assistants.filter(assistant => assistant.enabled);
-  const selectedAssistant = assistantId ? available.find(assistant => assistant.id === assistantId) : defaultConversationAssistant(available);
-  const selectionUnavailable = Boolean(assistantId && !selectedAssistant);
+  const requestedId = assistantId || defaultAssistantId;
+  const selectedAssistant = defaultConversationAssistant(available, requestedId);
+  const selectionUnavailable = Boolean(requestedId && !selectedAssistant);
+  const [savingDefault, setSavingDefault] = useState(false);
+  const [defaultError, setDefaultError] = useState('');
+  const clearDefault = Boolean(defaultAssistantId && requestedId === defaultAssistantId);
+  async function saveDefault() {
+    const nextId = clearDefault ? null : selectedAssistant?.id;
+    if (!onSaveDefault || savingDefault || nextId === undefined) return;
+    setSavingDefault(true);
+    setDefaultError('');
+    try {
+      await onSaveDefault(nextId);
+      if (clearDefault) setAssistantId('');
+    } catch (error) {
+      setDefaultError(errorText(error));
+    } finally {
+      setSavingDefault(false);
+    }
+  }
   const recent = canReadSessions ? conversations.filter(conversation => !conversation.archived)
     .sort((a, b) => updatedTime(b.updated_at) - updatedTime(a.updated_at)).slice(0, 5) : [];
   const codexPhases = useWorkspaceCodexPhases(codexEnabled && conversationsRead.loaded
@@ -114,10 +135,15 @@ export default function WorkspacePage({
           <label className="wr-sr-only" htmlFor="wr-question">业务问题</label>
           <textarea id="wr-question" rows={1} value={question} readOnly={starting} onChange={event => setQuestion(event.target.value)} placeholder="输入业务问题，或描述需要查阅的资料"/>
           <div className="wr-question-footer">
-            <label className="wr-assistant-select"><Layers3 size={16}/><span className="wr-sr-only">使用助手</span><select value={selectedAssistant?.id || assistantId} disabled={starting} onChange={event => setAssistantId(event.target.value)}>
-              {selectionUnavailable && <option value={assistantId} disabled>原助手已不可用，请重新选择</option>}
+            <label className="wr-assistant-select"><Layers3 size={16}/><span className="wr-sr-only">使用助手</span><select value={selectedAssistant?.id || requestedId || ''} disabled={starting || savingDefault} onChange={event => setAssistantId(event.target.value)}>
+              {selectionUnavailable && <option value={requestedId} disabled>原助手已不可用，请重新选择</option>}
               {available.map(assistant => <option key={assistant.id} value={assistant.id}>{assistant.name}</option>)}
             </select></label>
+            {onSaveDefault && <Button type="button" variant="ghost" busy={savingDefault}
+              disabled={starting || (!selectedAssistant && !clearDefault)} onClick={() => void saveDefault()}>
+              {clearDefault ? '清除个人默认' : '设为个人默认'}
+            </Button>}
+            {defaultError && <span role="alert">{defaultError}</span>}
             {codexEnabled && onEngineering && <Button type="button" variant="secondary" busy={startingEngineering}
               disabled={starting || !selectedAssistant} onClick={() => { if (selectedAssistant) onEngineering(question, selectedAssistant); }}>工程任务</Button>}
             {onStart && <Button type="submit" busy={starting && !startingEngineering} disabled={starting || !question.trim() || selectionUnavailable}>{starting && !startingEngineering ? '正在发送' : '发送'}<ArrowRight size={16}/></Button>}

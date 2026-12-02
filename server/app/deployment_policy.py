@@ -74,6 +74,7 @@ _TRIAL_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/auth/register"): "auth",
     ("POST", "/api/v1/auth/logout"): "auth",
     ("GET", "/api/v1/auth/me"): "auth",
+    ("PUT", "/api/v1/auth/me/default-assistant"): "assistants.read",
     ("GET", "/api/v1/config"): "config",
     ("GET", "/api/v1/models"): "models.read",
     ("POST", "/api/v1/models/complete"): "models.complete",

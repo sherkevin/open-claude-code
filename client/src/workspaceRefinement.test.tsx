@@ -22,6 +22,17 @@ const render = (props: Partial<ComponentProps<typeof WorkspacePage>> = {}) => re
 );
 
 describe('workspace real state and access boundaries', () => {
+  it('prefers the account ID across mounts and blocks an unavailable saved choice', () => {
+    const choices = [{...assistant, id: 'legacy', name: '工业业务助手'}, assistant];
+    const show = (defaultAssistantId?: string) => render({
+      assistants: choices, defaultAssistantId, onStart: () => {}, onSaveDefault: async () => {},
+    });
+    expect(show()).toContain('value="legacy" selected');
+    expect(show(assistant.id)).toContain('value="purchasing" selected');
+    expect(show('revoked')).toContain('原助手已不可用');
+    expect(show('revoked')).not.toContain('value="legacy" selected');
+  });
+
   it('shows only real active runs and excludes archived work without claiming other runs completed', () => {
     const html = render({ conversations: [
       conversation('正在查采购', { active_run_id: 'run-1' }),

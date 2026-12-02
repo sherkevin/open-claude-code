@@ -28,6 +28,10 @@ class UserPatch(InputModel):
     password: str | None = None
 
 
+class DefaultAssistantSelection(InputModel):
+    assistant_id: str | None = Field(min_length=1, max_length=128)
+
+
 class ConnectionCreate(InputModel):
     name: str = Field(min_length=1, max_length=100)
     transport: Literal["http"] = "http"

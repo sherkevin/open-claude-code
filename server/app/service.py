@@ -370,6 +370,23 @@ class Service:
             raise AppError(403, "ASSISTANT_UNAVAILABLE", "此助手已停用或您没有使用权限")
         return assistant
 
+    def session_user_view(self, user):
+        view = user_view(user)
+        preference = self.db.one("SELECT assistant_id FROM user_default_assistants WHERE user_id=?", (user["id"],))
+        if preference:
+            view["default_assistant_id"] = preference["assistant_id"]
+        return view
+
+    def set_default_assistant(self, user, assistant_id):
+        with self.db.transaction():
+            if assistant_id is None:
+                self.db.execute("DELETE FROM user_default_assistants WHERE user_id=?", (user["id"],))
+            else:
+                self.usable_assistant(assistant_id, user)
+                self.db.execute("""INSERT INTO user_default_assistants(user_id, assistant_id) VALUES(?,?)
+                    ON CONFLICT(user_id) DO UPDATE SET assistant_id=excluded.assistant_id""", (user["id"], assistant_id))
+            return self.session_user_view(user)
+
     def create_user(self, data):
         if self.db.one("SELECT id FROM users WHERE username=?", (data["username"],)):
             raise AppError(409, "USERNAME_EXISTS", "用户名已存在")

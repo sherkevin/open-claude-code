@@ -21,11 +21,11 @@ export async function createNewSession(trial:boolean,assistantId:string,selectio
   if(connectionSetup){const current=await loadConnectionHandoff(connectionSetup.id,assistantId);if(!current.ready)throw new Error(current.message);}
   return post<Conversation>('/conversations',{...newSessionPayload(trial,assistantId,selection,automatic),...(project.trim()?{category:project.trim()}:{})});
 }
-export default function NewSession({assistants,initialAssistant,initialSelection,initialQuestion,initialProject,projects=[],connectionSetup,config,models,modelsLoading,modelsError,onReloadModels,onClose,onCreated}:{assistants:Assistant[];initialAssistant?:Assistant;initialSelection?:ModelSelection;initialQuestion?:string;initialProject?:string;projects?:string[];connectionSetup?:Readonly<ConnectionSetupContext>;config:AppConfig;models:ModelOption[];modelsLoading:boolean;modelsError:string;onReloadModels:()=>void;onClose:()=>void;onCreated:(conversation:Conversation)=>void}) {
+export default function NewSession({assistants,defaultAssistantId,initialAssistant,initialSelection,initialQuestion,initialProject,projects=[],connectionSetup,config,models,modelsLoading,modelsError,onReloadModels,onClose,onCreated}:{assistants:Assistant[];defaultAssistantId?:string;initialAssistant?:Assistant;initialSelection?:ModelSelection;initialQuestion?:string;initialProject?:string;projects?:string[];connectionSetup?:Readonly<ConnectionSetupContext>;config:AppConfig;models:ModelOption[];modelsLoading:boolean;modelsError:string;onReloadModels:()=>void;onClose:()=>void;onCreated:(conversation:Conversation)=>void}) {
   const [project,setProject]=useState(initialProject||'');
   const [automatic,setAutomatic]=useState(!initialSelection&&config.deployment_mode!=='trial');
   const [chosenAssistantId,setAssistantId]=useState(initialAssistant?.id||'');
-  const assistantId=chosenAssistantId || defaultConversationAssistant(assistants)?.id || '';
+  const assistantId=chosenAssistantId || defaultAssistantId || defaultConversationAssistant(assistants)?.id || '';
   const [selectionOverride,setSelectionOverride]=useState<ModelSelection>();
   const [loaded,setLoaded]=useState<Assistant|null>(null);
   const [loading,setLoading]=useState(Boolean(assistantId));
