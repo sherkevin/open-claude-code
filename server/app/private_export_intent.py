@@ -12,10 +12,14 @@ QUOTED = re.compile(
 FILE = r"(?:excel|xlsx|电子表格|表格文件|工作簿)"
 CN_ACTION = rf"(?:导出|下载|(?:生成|创建|做|制作|整理成|存为|保存为|给我|发我|发给我).{{0,20}}?{FILE})"
 EN_FILE = r"(?:excel|xlsx|spreadsheet|workbook)"
-# Clause boundaries distinguish a command such as “别导出” from the operand “类别目录”.
+# Mask common noun phrases only for the negation check. An unrecognized “别”
+# stays negative wherever the speaker puts it, including “这次别导出”.
+NOMINAL = re.compile(
+    r"类别|级别|区别|识别|鉴别|辨别|判别|甄别|个别|分别|差别|性别|组别|派别|别名|别称|"
+    r"(?:已|被)(?:取消|暂缓|停止)(?:的)?(?=订单|单据|合同|设备|记录)"
+)
 NEGATIVE = re.compile(
-    rf"(?:不(?:要|用|必|想|打算|需要|允许|希望)|无需|禁止|先不|勿|不能|"
-    rf"(?:^|[。！？；;，,\s]|请|你|您|先|还是|千万|暂时|然后|但)(?:别|取消|暂缓|停止))"
+    rf"(?:不(?:要|用|必|想|打算|需要|允许|希望)|无需|禁止|别|暂缓|取消|停止|先不|勿|不能)"
     rf"[^。！？；;，,\n]{{0,28}}?(?:导出|下载|附件|{FILE})|"
     rf"\b(?:do\s+not|don[’']t|never|without|no\s+need\s+to|avoid|stop|cancel)\b"
     rf"[^.!?;\n]{{0,60}}?\b(?:export(?:ing)?|download(?:ing)?|attachment|{EN_FILE})\b", re.I)
@@ -64,7 +68,7 @@ def requested_file(text):
     # Keep a placeholder so a quoted dataset name remains a valid operand,
     # while a quoted action can never trigger the export.
     text = QUOTED.sub(" 资料 ", text).strip()
-    if not text or any(pattern.search(text) for pattern in (NEGATIVE, META, OLD_FILE, SUMMARY_ONLY)):
+    if not text or NEGATIVE.search(NOMINAL.sub("资料",text)) or any(pattern.search(text) for pattern in (META, OLD_FILE, SUMMARY_ONLY)):
         return False
     if re.search(r"(?:导出|下载)[^。！？;\n]{0,12}汇总(?:表|结果|数据)?[。！？!?.\s]*$", text) and "明细" not in text:
         return False
