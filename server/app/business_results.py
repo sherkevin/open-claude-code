@@ -108,6 +108,11 @@ def count_presentation_receipt(receipt):
                 or item.get("aggregate") not in ("count", "count_distinct")):
             return None
         pairs.append(f"{item['alias']}={item['value']}（{item['aggregate']}）")
+    if receipt.get("applied_filters_status") == "not_reported":
+        return ("【工作台显示回执 工具报告聚合值】本次带筛选条件的查询已经返回计数，结果卡为 "
+                + "、".join(pairs)
+                + "。可按用户所问的指标直接报告本次工具返回的数值。业务系统未回显实际生效的筛选条件，"
+                "如需说明核验边界，用这句话即可。此回执不证明账号的全部可见范围。")
     return ("【工作台显示回执 工具报告聚合值】本次同一条已授权查询的聚合单元格已作为结果卡提供："
             + "；".join(pairs) + "。这些数值由业务工具报告；宿主只核对了请求与结果的同一 dataset、"
             "唯一别名、单行、无分组或过滤、page=1 和 has_more=false。"

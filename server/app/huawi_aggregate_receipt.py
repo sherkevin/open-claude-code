@@ -6,11 +6,13 @@ Only a real ``structuredContent`` result with the observed name/label/type
 columns and positional data matrix qualifies; model or tool text is never
 parsed into counts. The positional matrix is observed in the customer test
 trace; other representations remain synthetic compatibility hypotheses.
-Filtered, grouped and ordered counts have no call-bound proof that the
-provider executed the approved request. :func:`count_receipt_absence` reports
-that limitation with fixed reason codes; it never creates a card.
+A filtered request may report a single integer count. Its request digest
+binds the reported cell to the arguments without asserting applied filters.
+Grouped or ordered counts still need a distinct result contract.
 This does not establish source completeness, business meaning or access scope.
 """
+import hashlib
+import json
 import re
 
 from .business_results import MAX_COLUMNS, project_business_result, scalar
@@ -29,6 +31,33 @@ def _name(value):
 
 def _int(value, low, high):
     return type(value) is int and low <= value <= high and scalar(value)
+
+
+def _filtered_count_request_digest(query, payload, alias):
+    """Only the observed typed single-cell matrix qualifies for this receipt."""
+    columns = payload.get("columns")
+    data = payload.get("data")
+    if (not isinstance(columns, list) or len(columns) != 1
+            or not isinstance(columns[0], dict) or columns[0].get("name") != alias
+            or columns[0].get("type") not in ("integer", "int", "long", "bigint")
+            or not isinstance(data, list) or len(data) != 1
+            or not isinstance(data[0], list) or len(data[0]) != 1):
+        return None
+    # Authorization/schema validation already ran on these exact arguments.
+    # Do not embed raw filter values in the public receipt or presentation.
+    for condition in query["filters"]:
+        if (not isinstance(condition, dict) or set(condition) - {"field", "op", "value"}
+                or not _name(condition.get("field")) or not _name(condition.get("op"))):
+            return None
+        # Missing operands are valid only for null predicates.
+        if "value" not in condition and condition["op"] not in ("is_null", "not_null"):
+            return None
+    try:
+        encoded = json.dumps(query, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                             ensure_ascii=True).encode("ascii")
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _request(query):
@@ -73,9 +102,7 @@ def project_count_receipt(query, result):
     request = _request(query)
     if request is None:
         return None
-    # Filtered/grouped/ordered counts have no call-bound execution evidence in
-    # the result envelope; the request alone must never be treated as proof.
-    if request["filters"] or request["group_by"] or request["order_by"]:
+    if request["group_by"] or request["order_by"]:
         return None
     dataset, wanted = request["dataset"], request["wanted"]
     if not isinstance(result, dict):
@@ -136,7 +163,7 @@ def project_count_receipt(query, result):
         return None
     if not all(_int(value, 0, _MAX_SAFE_INTEGER) for value in values):
         return None
-    return {
+    receipt = {
         "dataset": dataset,
         "receipt_kind": "tool_reported_count_cells",
         "returned_aggregate_rows": 1,
@@ -147,6 +174,15 @@ def project_count_receipt(query, result):
             for alias, value in zip(keys, values)
         ],
     }
+    if request["filters"]:
+        if len(keys) != 1:
+            return None
+        digest = _filtered_count_request_digest(query, payload, keys[0])
+        if digest is None:
+            return None
+        receipt.update(requested_filter_count=len(request["filters"]),
+                       request_sha256=digest, applied_filters_status="not_reported")
+    return receipt
 
 
 def count_result_card(receipt, source_ids=()):
@@ -164,12 +200,13 @@ def count_result_card(receipt, source_ids=()):
                 or not _name(item.get("alias"))
                 or not _int(item.get("value"), 0, _MAX_SAFE_INTEGER)):
             return None
+    filtered = receipt.get("applied_filters_status") == "not_reported"
     payload = {
         "title": "工具报告聚合值",
         "columns": [{"key": item["alias"], "label": item["alias"], "type": "number"}
                     for item in counts],
         "rows": [{item["alias"]: item["value"] for item in counts}],
-        "warnings": [
+        "warnings": ["本次请求包含筛选条件。数值由业务系统返回，业务系统未回显实际生效的筛选条件。"] if filtered else [
             "该数值由业务工具在同一次已授权查询中报告；宿主仅核对结构、唯一别名、"
             "单行、请求绑定与当前任务有效性，不是独立真值，也不证明数据完整性或权限范围。"
         ],

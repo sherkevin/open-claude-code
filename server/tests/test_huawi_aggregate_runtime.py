@@ -328,3 +328,31 @@ def test_harness_filtered_count_exposes_fixed_absence_to_model_and_event(tmp_pat
         assert all(value not in notes[0] for value in ["SYNTHETIC_ONLY", "fixture_status", "synthetic_table", "17", "cnt"])
     finally:
         system.service.db.close()
+
+
+@pytest.mark.parametrize("value", [0, 19])
+def test_harness_reports_single_filtered_count_without_claiming_applied_filters(
+        tmp_path, monkeypatch, mcp_server, value):
+    system = _build_count_system(tmp_path, monkeypatch, mcp_server, automatic=True, allow_filters=True)
+    try:
+        args = copy.deepcopy(COUNT_QUERY)
+        args["select"] = args["select"][:1]
+        args["filters"] = [{"field": "fixture_status", "op": "eq", "value": "ACTIVE"}]
+        structured = aggregate_payload(data=[[value]])
+        structured["columns"] = structured["columns"][:1]
+        system.server.structured_override = structured
+        result = asyncio.run(system.runtime.bridge.invoke(count_request(system, args)))
+        event = completed(system)
+        assert event["success"] and event["tool_name"].endswith("__query") and event["tool_call_id"]
+        assert len(system.server.calls) == 1
+        receipt, card = event["count_receipt"], event["business_result"]
+        assert receipt["counts"][0]["value"] == value and card["rows"] == [{"cnt": value}]
+        assert receipt["requested_filter_count"] == 1 and not receipt["scope_verified"]
+        assert receipt["applied_filters_status"] == "not_reported"
+        assert "ACTIVE" not in json.dumps(receipt)
+        assert "count_receipt_absence" not in event
+        assert "未回显" in card["warnings"][0]
+        notes = [b["text"] for b in result["content"] if "工作台显示回执" in b.get("text", "")]
+        assert len(notes) == 1 and f"cnt={value}" in notes[0] and "未回显" in notes[0]
+    finally:
+        system.service.db.close()

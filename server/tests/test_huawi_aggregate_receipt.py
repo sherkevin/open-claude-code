@@ -252,13 +252,33 @@ class CountReceiptAbsenceTests(unittest.TestCase):
         r = {"structuredContent": {
             "dataset": q["dataset"],
             "columns": [{"name": "sample_count", "label": "Synthetic label", "type": "int"}],
-            "data": [[15]], "rows": 20, "page": 1, "has_more": False,
+            "data": [[15]], "rows": 20, "page": 1, "has_more": True,
         }}
         self.assertIsNone(project_count_receipt(q, r))
         rendered = json.dumps(count_receipt_absence(q, r), ensure_ascii=False)
         for value in ("synthetic_dataset_name", "sample_count", "Synthetic label",
                       "synthetic_status", "SYNTH-STATUS-VALUE", "15"):
             self.assertNotIn(value, rendered)
+
+    def test_reported_filtered_count_requires_single_typed_complete_cell(self):
+        q, r = filtered_payload()
+        result = r["structuredContent"]
+        result["columns"][0]["label"] = "Count"
+        digest = project_count_receipt(q, r)["request_sha256"]
+        reordered = {key: q[key] for key in reversed(q)}
+        self.assertEqual(project_count_receipt(reordered, r)["request_sha256"], digest)
+        changed = copy.deepcopy(q)
+        changed["filters"][0]["value"] = "other"
+        self.assertNotEqual(project_count_receipt(changed, r)["request_sha256"], digest)
+        for update in ({"has_more": True}, {"data": []}, {"data": [[False]]},
+                       {"data": [[0], [0]]}, {"truncated": True}, {"total": 0},
+                       {"dataset": "different"}, {"applied_filters": []},
+                       {"columns": [{"name": "other", "label": "Count", "type": "int"}]}):
+            with self.subTest(update=update):
+                self.assertIsNone(project_count_receipt(q, {"structuredContent": {**result, **update}}))
+        self.assertIsNone(project_count_receipt(q, {**r, "isError": True}))
+        for invalid in ({"op": "eq", "value": "other"}, {"field": "status", "op": "eq"}):
+            self.assertIsNone(project_count_receipt({**q, "filters": [invalid]}, r))
 
     def test_absence_is_none_when_a_receipt_or_canonical_card_exists(self):
         q, r = example()

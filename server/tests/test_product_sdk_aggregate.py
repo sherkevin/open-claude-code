@@ -117,10 +117,12 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert "count_receipt" not in completions[0]
         elif case=="filtered":
             result=completions[0]
-            assert result["count_receipt_absence"]["reason"]=="filtered_count_requires_call_bound_execution_evidence"
-            assert "count_receipt" not in result and "business_result" not in result and "matrix_receipt" not in result
+            receipt=result["count_receipt"]
+            assert receipt["counts"][0]["value"]==value and receipt["scope_verified"] is False
+            assert receipt["applied_filters_status"]=="not_reported" and receipt["requested_filter_count"]==1
+            assert "business_result" in result and "count_receipt_absence" not in result
             requests=json.dumps(local_model_server.requests,ensure_ascii=False)
-            assert "工作台计数核验提示" in requests and "无法核验筛选后的计数" in requests
+            assert "工作台显示回执" in requests and "未回显" in requests
         else:
             receipt=completions[0].get("count_receipt")
             assert receipt is not None,"approved real SDK call has no public aggregate receipt"
