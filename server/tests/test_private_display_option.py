@@ -1,17 +1,23 @@
 import os
 import time
 import json
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import private_display_option as feature
+from app.config import Settings
+from app.harness_runtime import HarnessRuntime
 from app.main import create_app
+from app.runtime import SessionActor
+from app.service import Service
+from app.skills import save_skill
 from app.security import AppError
 from app.skill_discovery import CANONICAL as READ
 from test_api import PASSWORD, login, send
-from test_harness_mcp_tools import SYNTHETIC_CREDENTIAL, mcp_server
+from test_harness_mcp_tools import SYNTHETIC_CREDENTIAL, mcp_server, pending_approval
 from test_harness_real_runtime import image_fixture_settings, model_server, wait_run
 
 
@@ -72,6 +78,47 @@ def scripted():
         answer=sequence[pos];pos+=1
         return answer
     return respond
+
+
+def test_live_private_binding_revocation_stops_the_fixed_lookup_before_dispatch(tmp_path,monkeypatch,mcp_server):
+    monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL","local-lexical-v1")
+    svc=Service(Settings(data_dir=tmp_path,provider_settings="",model="synthetic",runtime_type="harness",approval_seconds=15,mcp_hosts=("127.0.0.1",)))
+    try:
+        user=svc.create_user({"username":"owner","role":"member","display_name":"Owner","password":PASSWORD})
+        mcp_server.tools=[{"name":"query","description":"Fixture","inputSchema":{"type":"object"}}]
+        mcp_server.structured_override=public_count(1)
+        source=svc.save_connection({"name":"Fixture ERP","scope":"private","url":mcp_server.url,"auth_type":"bearer","credential":SYNTHETIC_CREDENTIAL},user=user)
+        assert asyncio.run(svc.test_connection(source["id"],user=user))["status"]=="connected"
+        canonical=f"mcp__c{source['id']}__query"
+        skill=save_skill(svc,{"name":feature.SKILL,"instructions":"Check this setting.","description":"Fixture","scope":"private","required_tools":[READ,feature.CANONICAL,canonical]},user)
+        assistant=svc.save_assistant({"name":"Private","scope":"private","skill_ids":[skill["id"]],"connections":[{"connection_id":source["id"],"allowed_tools":["query"],"auto_approved_tools":[]}]},user=user)
+        cid=svc.create_conversation({"assistant_id":assistant["id"],"permission_mode":"manual"},user)["id"]
+        run,_=svc.prepare_run(cid,{"text":"Check the button","file_ids":[],"client_request_id":"option-binding"},user)
+        rid=run["run_id"]
+        svc.db.execute("UPDATE runs SET status='running' WHERE id=?",(rid,))
+        actor=SessionActor.__new__(SessionActor)
+        actor.service,actor.conversation_id,actor.current_run_id,actor.cancelled=svc,cid,rid,False
+        actor.manager=SimpleNamespace(service=svc,approvals={},context_requests={},maintenance_busy=lambda _:False)
+        svc.manager=actor.manager
+        runtime=HarnessRuntime(svc,cid,svc.runtime_config(cid),actor.approve,actor.emit)
+        actor.runtime,runtime.current_run=runtime,svc.require("runs",rid)
+        env=SimpleNamespace(service=svc,actor=actor)
+        async def run_approved(measure,revoke):
+            payload={"schema":"workspace-tool/v1","sessionId":runtime.session_id,"callId":measure,"toolName":feature.ALIAS,"arguments":{"measure":measure}}
+            task=asyncio.create_task(runtime.bridge.invoke(payload))
+            ap=await pending_approval(env)
+            assert ap["tool_name"]==canonical and json.loads(ap["arguments"])==feature.fixed_query({"measure":measure})
+            if revoke:
+                save_skill(svc,{"enabled":False,"expected_revision":skill["revision"]},user,skill["id"])
+            svc.db.execute("UPDATE approvals SET decided_by=?,decision_source='user' WHERE id=?",(user["id"],ap["id"]))
+            actor.manager.approvals[ap["id"]].set_result("allow")
+            return await task
+        first=asyncio.run(run_approved("registered",False))
+        assert first["structuredContent"]["data"]==[[1]]
+        denied=asyncio.run(run_approved("shown",True))
+        assert denied["is_error"] and len(mcp_server.calls)==1
+    finally:
+        svc.db.close()
 
 
 @pytest.mark.parametrize("model_server",[scripted],indirect=True)
