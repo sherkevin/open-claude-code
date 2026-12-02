@@ -23,6 +23,10 @@ ROOT = Path(__file__).resolve().parents[2]
 CANDIDATE = ROOT / "examples" / "huawi-parity-readonly" / "SKILL.md"
 FIXTURE_ROOT = ROOT / "fixtures" / "synthetic-industrial-v1"
 
+PUBLIC_TITLE = "# 查询华微 ERP 业务数据"
+PUBLIC_DESCRIPTION = "查询华微 ERP 的采购订单、库存和成本台账，说明统计范围。查不到时说明原因。"
+
+
 FULL_COPY_CLAIM = (
     "不是客户原始 SKILL.md、插件清单、提示词、运行配置、业务数据或答案的完整副本"
 )
@@ -105,8 +109,12 @@ def audit_candidate(text: str) -> list[str]:
     for code, pattern in REQUIRED_MARKERS:
         if not re.search(pattern, text):
             violations.append(code)
+    # Only the two approved display lines may identify the ERP by name.
+    audited_text = text
+    for display_line in (f"description: {PUBLIC_DESCRIPTION}", PUBLIC_TITLE):
+        audited_text = re.sub(rf"^{re.escape(display_line)}$", "", audited_text, count=1, flags=re.MULTILINE)
     for code, pattern in FORBIDDEN_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
+        if re.search(pattern, audited_text, re.IGNORECASE):
             violations.append(code)
     return violations
 
@@ -391,8 +399,8 @@ def test_candidate_parses_through_the_existing_skill_import_format():
     text = candidate_text()
     parsed = import_skill(SkillImport(markdown=text))
     assert parsed["name"] == "huawi-parity-readonly"
-    assert parsed["description"].startswith("受限的只读业务问答规则候选")
-    assert parsed["instructions"].startswith("# ")
+    assert parsed["description"] == PUBLIC_DESCRIPTION
+    assert parsed["instructions"].splitlines()[0] == PUBLIC_TITLE
     assert "---" not in parsed["instructions"].splitlines()[0]
     assert parsed["required_tools"] == []
     assert len(parsed["instructions"]) <= 50000
@@ -425,9 +433,10 @@ def test_audit_rejects_synthetic_negative_candidates():
         text + "\n参考 tenant-acme-0001 的配置。"
     )
 
-    mutated = text.replace("# 只读业务 Skill", "# 华微只读业务 Skill", 1)
+    mutated = text.replace(PUBLIC_TITLE, PUBLIC_TITLE + "（华微专属）", 1)
     assert mutated != text
     assert "customer_name" in audit_candidate(mutated)
+    assert "customer_name" in audit_candidate(text + "\n华微客户的内部记录")
 
     mutated = text.replace("order_by", "sort", 1)
     assert mutated != text

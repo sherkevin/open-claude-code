@@ -1,7 +1,7 @@
 ---
 name: huawi-metric-batch
 required_tools: [mcp__workspace__metric_batch_receipt]
-description: 对本次提出的一至十六项独立 ERP 指标逐项取数并根据宿主回执结算。
+description: 一次查询多个业务指标，逐项列出查到的结果，并说明哪些没有查到。
 ---
 
 逐项核实业务对象、字段、筛选维度和聚合已由当前连接的 describe 公布。需要多个指标时，先用 metric_batch_receipt 的 begin 操作列出所有指标。query_tool 填本次真实挂载的 query 工具名，metrics 中每项包含用户看得懂的 label 和完整查询 query。每个 query 只取一个带 alias 的聚合列，显式保留本次的筛选条件。
