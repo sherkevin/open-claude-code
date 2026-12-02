@@ -881,6 +881,11 @@ class Service:
                 from .private_metric_batch import with_assistant_default
                 effective_skills = with_assistant_default(self, assistant, user, skills)
             snapshot = assistant_view(assistant, user)
+            if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
+                from .skill_discovery import catalog_for_run
+                catalog = catalog_for_run(self, assistant, user)
+                if catalog:
+                    snapshot["discoverable_skills"] = catalog
             snapshot["connection_revisions"] = {binding["connection_id"]: self.require_resource("connections", binding["connection_id"], user)["revision"] for binding in snapshot["connections"]}
             from .tool_constraints import validate_definitions
             snapshot["argument_constraint_schemas"] = {}
@@ -950,7 +955,10 @@ class Service:
         if not user["enabled"]:
             raise AppError(403, "USER_DISABLED", "账号已停用")
         assistant = self.usable_assistant(conversation["assistant_id"], user)
-        from . import private_metric_batch
+        from . import private_metric_batch, skill_discovery
+        if tool_name == skill_discovery.CANONICAL:
+            skill_discovery.checked_skill(self, conversation, assistant, user, arguments)
+            return True
         if tool_name == private_metric_batch.CANONICAL:
             private_metric_batch.require_selected(self, conversation, user, assistant)
             return True
@@ -1149,6 +1157,13 @@ class Service:
         assistant = self.usable_assistant(conversation["assistant_id"], user)
         assistant_snapshot = json.loads(run.get("capability_snapshot") or "null") if run else None
         assistant_snapshot = assistant_snapshot or assistant_view(assistant, user)
+        pinned_catalog = assistant_snapshot.get("discoverable_skills")
+        if pinned_catalog:
+            from .skill_discovery import catalog_for_run
+            current = set() if self.policy.is_trial or recovery_only else {
+                (item["id"], item["revision"]) for item in catalog_for_run(self, assistant, user)}
+            assistant_snapshot["discoverable_skills"] = [item for item in pinned_catalog
+                if (item["id"], item["revision"]) in current]
         skill_snapshots = json.loads(run.get("skill_snapshots") or "[]") if run else []
         if self.policy.is_trial:
             # Trial runs never mount business MCP servers or skills, even for
@@ -1212,6 +1227,8 @@ class Service:
         else:
             versions.append(("memory", conversation_id, self.memory.revision(user["id"], conversation_id)["revision"]))
         memory = self.memory.root(user["id"], conversation_id)
+        if assistant_snapshot.get("discoverable_skills"):
+            versions.append(("skill_catalog", [(s["id"], s["revision"]) for s in assistant_snapshot["discoverable_skills"]]))
         versions.append(("model", selection))
         versions.append(("runtime", runtime_type))
         if goal_execution is not None:

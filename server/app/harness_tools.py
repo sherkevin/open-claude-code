@@ -104,6 +104,8 @@ class HarnessToolBridge:
                 for tool in self.tools.values()
                 if policy.tool_allowed(f"mcp__workspace__{tool.name}")]
         for definition in workspace:
+            if definition["name"] == "read_bound_skill":
+                definition["input_schema"]["required"] = ["skill_id"]
             if definition["name"] == "delegate_tasks":
                 schema = definition["input_schema"]
                 schema["required"] = ["tasks"]
@@ -158,6 +160,7 @@ class HarnessToolBridge:
             "generate_image": {"prompt"},
             "web_search": {"query"},
             "web_read": {"url"},
+            "read_bound_skill": {"skill_id"},
             "file_read": {"path"},
             "file_write": {"path", "content", "expected_revision"},
             "file_search": {"query"},

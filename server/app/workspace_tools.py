@@ -237,6 +237,26 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
             "检索外部图片（不是生成图片）。mode=text_search 使用公开检索词；mode=reverse_image 使用当前会话已授权图片附件的 file_id。结果分别给出原网页与原始图片链接；候选不代表正文已读、图片已下载或版权可用。",
             {"mode": str, "query": str, "file_id": str, "limit": int}, True, image_search))
 
+    catalog = assistant.get("discoverable_skills", [])
+    if (catalog and runtime.config.get("runtime_type") == "harness" and not runtime.config.get("subagent_child_id")
+            and not runtime.config.get("recovery_only") and not service.policy.is_trial):
+        from . import skill_discovery
+
+        async def read_bound_skill(arguments):
+            async def read(_active, current_user, _run_id):
+                current = service.require("conversations", runtime.conversation_id)
+                current_assistant = service.usable_assistant(current["assistant_id"], current_user)
+                skill = skill_discovery.checked_skill(service, current, current_assistant, current_user, arguments)
+                return skill_discovery.read_page(skill, arguments)
+            return await invoke(skill_discovery.NAME, arguments, read)
+
+        summary = [{"skill_id": s["id"], "name": s["name"], "description": s["description"]} for s in catalog]
+        tools.append(WorkspaceTool(
+            skill_discovery.NAME,
+            "用户的问题符合下列业务能力时，先按 skill_id 读取对应的操作说明，再调用本轮已授权的工具。"
+            "省略 resource 可读操作说明，参考资料名和后续位置随结果返回。目录：" + dump(summary),
+            {"skill_id": str, "resource": str, "offset": int}, True, read_bound_skill))
+
     async def file_read(arguments):
         async def read(_active, _current_user, run_id):
             path = arguments.get("path")
