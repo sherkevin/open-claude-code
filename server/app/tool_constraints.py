@@ -11,6 +11,8 @@ import math
 from functools import lru_cache
 
 from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import ValidationError
+from jsonschema.validators import extend
 
 from .security import AppError
 
@@ -30,6 +32,24 @@ _REMOTE_KEYWORDS = _KEYWORDS | frozenset({
     "prefixItems", "unevaluatedProperties", "unevaluatedItems", "contains", "minContains", "maxContains",
     "propertyNames", "if", "then", "else", "dependentSchemas", "dependentRequired",
 })
+# Some MCP providers use these exact, bounded formats for field and action IDs.
+# A binding must explicitly opt in. No other pattern is accepted in that mode.
+_IDENTIFIER_PATTERNS = frozenset({
+    r"^[A-Za-z_][A-Za-z0-9_]{0,49}$",
+    r"^(?:[A-Za-z_][A-Za-z0-9_]{0,49}|\*)$",
+    r"^[A-Za-z0-9_.-]{1,50}$",
+})
+_EQUAL_IDENTIFIER = "x-kaiwu-identifier-equals"
+
+
+def _identifier_equals(_validator, expected, value, _schema):
+    # Remote registries commonly compare identifiers without regard to case.
+    # This affects only a stated local comparison. The upstream request is intact.
+    if not isinstance(value, str) or not value.isascii() or value.strip().lower() != expected.lower():
+        yield ValidationError("Business identifier does not match the configured scope")
+
+
+_IdentifierValidator = extend(Draft202012Validator, {_EQUAL_IDENTIFIER: _identifier_equals})
 
 
 def _json(value):
@@ -62,10 +82,17 @@ def _bounded_json(value, depth=0):
     raise _invalid()
 
 
-def _schema_subset(schema, depth=0, budget=None):
+def _schema_subset(schema, depth=0, budget=None, *, bounded_identifiers=False):
     budget = [128] if budget is None else budget
     budget[0] -= 1
-    if depth > 8 or budget[0] < 0 or type(schema) is not dict or set(schema) - _KEYWORDS:
+    if depth > 8 or budget[0] < 0 or type(schema) is not dict:
+        raise _invalid()
+    extra = set(schema) - _KEYWORDS
+    if extra == {_EQUAL_IDENTIFIER} and bounded_identifiers and schema.get("type") == "string":
+        name = schema[_EQUAL_IDENTIFIER]
+        if isinstance(name, str) and name.isascii() and 1 <= len(name) <= 50 and all(ch.isalnum() or ch in "_.-" for ch in name):
+            extra.clear()
+    if extra:
         raise _invalid()
     # No refs, regexes, executable expressions or default injection. Restrict
     # combinators as well as serialized size so validation stays bounded.
@@ -75,15 +102,15 @@ def _schema_subset(schema, depth=0, budget=None):
             if not isinstance(items, list) or not 1 <= len(items) <= 8:
                 raise _invalid()
             for item in items:
-                _schema_subset(item, depth + 1, budget)
+                _schema_subset(item, depth + 1, budget, bounded_identifiers=bounded_identifiers)
     for key in ("items", "not"):
         if key in schema:
-            _schema_subset(schema[key], depth + 1, budget)
+            _schema_subset(schema[key], depth + 1, budget, bounded_identifiers=bounded_identifiers)
     if "properties" in schema:
         if type(schema["properties"]) is not dict:
             raise _invalid()
         for item in schema["properties"].values():
-            _schema_subset(item, depth + 1, budget)
+            _schema_subset(item, depth + 1, budget, bounded_identifiers=bounded_identifiers)
     if "additionalProperties" in schema and type(schema["additionalProperties"]) is not bool:
         raise _invalid()
     if "format" in schema and schema["format"] not in {"date", "date-time"}:
@@ -96,8 +123,8 @@ def _schema_subset(schema, depth=0, budget=None):
         raise _invalid()
 
 
-def _safe_remote_validation(schema, depth=0, budget=None):
-    """Additional local validation must not execute remote regexes/ref graphs."""
+def _safe_remote_validation(schema, depth=0, budget=None, *, bounded_identifiers=False):
+    """Only explicitly opted-in, known identifier formats can contain a regex."""
     budget = [128] if budget is None else budget
     budget[0] -= 1
     if depth > 12 or budget[0] < 0:
@@ -106,21 +133,24 @@ def _safe_remote_validation(schema, depth=0, budget=None):
         return
     if not isinstance(schema, dict):
         raise AppError(409, "TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", "工具参数定义未核验，无法启用请求约束")
-    if set(schema) - _REMOTE_KEYWORDS:
+    extra = set(schema) - _REMOTE_KEYWORDS
+    if extra == {"pattern"} and bounded_identifiers and schema.get("type") == "string" and schema["pattern"] in _IDENTIFIER_PATTERNS:
+        extra.clear()
+    if extra:
         raise AppError(409, "TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", "工具参数定义包含当前不支持本地约束验证的规则")
     if "$schema" in schema and schema["$schema"].rstrip("#") != Draft202012Validator.META_SCHEMA["$id"]:
         raise AppError(409, "TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", "请求约束当前仅支持 Draft 2020-12 工具参数定义")
     for key in ("properties", "dependentSchemas"):
         for child in (schema.get(key) or {}).values():
-            _safe_remote_validation(child, depth + 1, budget)
+            _safe_remote_validation(child, depth + 1, budget, bounded_identifiers=bounded_identifiers)
     for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
         for child in schema.get(key, []):
-            _safe_remote_validation(child, depth + 1, budget)
+            _safe_remote_validation(child, depth + 1, budget, bounded_identifiers=bounded_identifiers)
     for key in ("items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "propertyNames", "not", "if", "then", "else"):
         if key in schema:
             children = schema[key] if isinstance(schema[key], list) else [schema[key]]
             for child in children:
-                _safe_remote_validation(child, depth + 1, budget)
+                _safe_remote_validation(child, depth + 1, budget, bounded_identifiers=bounded_identifiers)
 
 
 def _bounded_arguments(arguments):
@@ -189,19 +219,23 @@ def _compiled_schemas(constraint_json, remote_json):
         _bounded_json(schema)
         if type(schema) is not dict or schema.get("type") != "object":
             raise _invalid()
-        _schema_subset(schema)
+        bounded_identifiers = "x-kaiwu-remote-identifiers" in schema
+        if bounded_identifiers and schema.pop("x-kaiwu-remote-identifiers") != "ascii-50":
+            raise _invalid()
+        _schema_subset(schema, bounded_identifiers=bounded_identifiers)
         Draft202012Validator.check_schema(schema)
     except AppError:
         raise
     except Exception:
         raise _invalid() from None
     try:
+        _safe_remote_validation(remote, bounded_identifiers=bounded_identifiers)
         remote_validator = schema_validator(remote)
-        _safe_remote_validation(remote)
     except Exception:
         raise AppError(409, "TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", "工具参数定义未核验或不受支持，无法启用请求约束") from None
     _declared_parameters(schema, remote)
-    return (Draft202012Validator(schema, format_checker=FormatChecker()), remote_validator,
+    local_validator = _IdentifierValidator if bounded_identifiers else Draft202012Validator
+    return (local_validator(schema, format_checker=FormatChecker()), remote_validator,
             hashlib.sha256(remote_json.encode()).hexdigest())
 
 

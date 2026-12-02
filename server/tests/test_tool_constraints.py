@@ -309,6 +309,52 @@ def test_remote_regex_or_unknown_dialect_is_not_executed_by_local_constraint_val
     assert_error("TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", lambda: patch_binding(env, {**env.binding, "argument_constraints": {"read_orders": {"type": "object"}}}))
 
 
+@pytest.mark.parametrize(("pattern", "good", "bad"), [
+    (r"^[A-Za-z_][A-Za-z0-9_]{0,49}$", "Field_1", "1field"),
+    (r"^(?:[A-Za-z_][A-Za-z0-9_]{0,49}|\*)$", "*", "**"),
+    (r"^[A-Za-z0-9_.-]{1,50}$", "action.v1", "A" * 51),
+])
+def test_explicit_binding_accepts_only_its_local_and_remote_identifier_intersection(env, pattern, good, bad):
+    remote = {"type": "object", "properties": {"key": {"type": "string", "pattern": pattern}}}
+    env.service.db.execute("UPDATE connections SET tools=? WHERE id=?", (dump([{"name": "read_orders", "inputSchema": remote}]), env.connection["id"]))
+    constraint = {"type": "object", "required": ["key"], "properties": {"key": {"enum": [good, bad]}}}
+    def bind(value):
+        return patch_binding(env, {**env.binding, "auto_approved_tools": [], "read_only_confirmations": {}, "argument_constraints": {"read_orders": value}})
+    assert_error("TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", lambda: bind(constraint))
+    assert_error("TOOL_CONSTRAINT_INVALID", lambda: bind({**constraint, "x-kaiwu-remote-identifiers": "any"}))
+    bind({**constraint, "x-kaiwu-remote-identifiers": "ascii-50"})
+    assert env.service.authorize_tool(env.conversation["id"], env.tool, {"key": good}) is False
+    for value in (bad, "OtherValidName"):
+        assert_error("TOOL_ARGUMENT_CONSTRAINT_VIOLATION", lambda: env.service.authorize_tool(env.conversation["id"], env.tool, {"key": value}))
+
+
+def test_identifier_binding_rejects_unlisted_and_nested_local_patterns(env):
+    remote = {"type":"object","properties":{"key":{"type":"string","pattern":r"^[A-Z]{1,51}$"}}}
+    env.service.db.execute("UPDATE connections SET tools=? WHERE id=?", (dump([{"name":"read_orders","inputSchema":remote}]), env.connection["id"]))
+    def bind(value):
+        return patch_binding(env, {**env.binding, "argument_constraints":{"read_orders":value}})
+    opted = {"type":"object","x-kaiwu-remote-identifiers":"ascii-50"}
+    assert_error("TOOL_CONSTRAINT_SCHEMA_UNVERIFIED", lambda: bind(opted))
+    assert_error("TOOL_CONSTRAINT_INVALID", lambda: bind({**opted,"properties":{"key":{"pattern":r"^[A-Z]{1,51}$"}}}))
+
+
+def test_opted_in_local_identifier_comparison_retains_original_values_and_matches_case(env):
+    match = {"type": "string", "x-kaiwu-identifier-equals": "Demo.Catalog"}
+    condition = {"type":"object","properties":{"factory":{"not":match}}}
+    def bind(rule):
+        return patch_binding(env, {**env.binding, "argument_constraints": {"read_orders":rule}})
+    assert_error("TOOL_CONSTRAINT_INVALID", lambda: bind(condition))
+    bind({**condition,"x-kaiwu-remote-identifiers":"ascii-50"})
+    for val in ("Demo.Catalog","DEMO.CATALOG"," Demo.Catalog "):
+        assert_error("TOOL_ARGUMENT_CONSTRAINT_VIOLATION", lambda: env.service.authorize_tool(env.conversation["id"], env.tool, {"factory":val}))
+    args={"factory":"PUBLIC.MixedName"}
+    assert env.service.authorize_tool(env.conversation["id"], env.tool, args) is True
+    assert args=={"factory":"PUBLIC.MixedName"}
+    for bad in ("", 13, "Bad Value", "A"*51):
+        invalid={"type":"object","x-kaiwu-remote-identifiers":"ascii-50","properties":{"factory":{**match,"x-kaiwu-identifier-equals":bad}}}
+        assert_error("TOOL_CONSTRAINT_INVALID", lambda: bind(invalid))
+
+
 def test_binding_total_size_is_bounded_even_when_each_schema_is_small(env):
     names = [f"tool_{index}" for index in range(40)]
     schema = {"type": "object", "description": "x" * 4000}
