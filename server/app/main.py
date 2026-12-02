@@ -245,6 +245,8 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
             app.include_router(create_kaiwu_assist_bridge_router(svc))
     from .skills import create_skill_router
     app.include_router(create_skill_router(svc, authenticated))
+    from .training_rules import router as create_training_router
+    app.include_router(create_training_router(svc, authenticated))
     from .plugins import create_plugin_router
     app.include_router(create_plugin_router(svc, admin))
     from .capability_settings import create_capability_settings_router

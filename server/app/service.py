@@ -879,7 +879,8 @@ class Service:
             effective_skills = skills
             if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
                 from .private_metric_batch import with_assistant_default
-                effective_skills = with_assistant_default(self, assistant, user, skills)
+                from .training_rules import defaults as training_defaults
+                effective_skills = training_defaults(self, assistant, user, with_assistant_default(self, assistant, user, skills))
             snapshot = assistant_view(assistant, user)
             if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
                 from .skill_discovery import catalog_for_run

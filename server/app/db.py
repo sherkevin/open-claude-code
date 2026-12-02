@@ -943,6 +943,12 @@ class Database:
 CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',instructions TEXT NOT NULL,required_tools TEXT NOT NULL DEFAULT '[]',resources TEXT NOT NULL DEFAULT '{}',owner_id TEXT,scope TEXT NOT NULL DEFAULT 'private',enabled INTEGER NOT NULL DEFAULT 1,revision INTEGER NOT NULL DEFAULT 1,deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS skill_versions(skill_id TEXT NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(skill_id,revision));
 CREATE INDEX IF NOT EXISTS skills_owner ON skills(owner_id,scope);
+CREATE TABLE IF NOT EXISTS private_chat_rules(
+    assistant_id TEXT NOT NULL REFERENCES assistants(id), topic TEXT NOT NULL,
+    skill_id TEXT NOT NULL REFERENCES skills(id), skill_revision INTEGER NOT NULL, choice TEXT NOT NULL,
+    source_conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, approved_at TEXT NOT NULL,
+    PRIMARY KEY(skill_id,skill_revision));
+CREATE INDEX IF NOT EXISTS private_chat_rules_assistant ON private_chat_rules(assistant_id,topic);
 CREATE TABLE IF NOT EXISTS conversation_memory_scopes(conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),revision INTEGER NOT NULL DEFAULT 0,digest TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'empty');
 CREATE TABLE IF NOT EXISTS workflows(
     id TEXT PRIMARY KEY,

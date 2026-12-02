@@ -1576,16 +1576,24 @@ class SessionActor:
                         has_attachments=bool(json.loads(message["file_ids"])),
                         has_skills=bool(json.loads(run.get("skill_snapshots") or "[]")),
                     ) if run.get("kind", "chat") == "chat" else None
-                    if identity:
+                    from .training_rules import requested, review_reply
+                    training = None
+                    if (not identity and not metadata.get("recovery_mode") and not metadata.get("goal_continuation")
+                            and run.get("kind", "chat") == "chat" and requested(message["text"])):
+                        training = await offload(review_reply, self.service, run, message)
+                    if identity or training:
                         # Product metadata is authoritative, not model inference.
                         # Recheck current authorization/configuration just as a
                         # native turn would; never fabricate an SDK history turn.
                         await offload(self.service.runtime_config, self.conversation_id)
-                        metadata.update(execution_kind="product_metadata", identity_source="run_selection", model_call_count=0)
+                        kind = "product_metadata" if identity else "private_rule_review"
+                        metadata.update(execution_kind=kind, model_call_count=0)
+                        if identity:
+                            metadata["identity_source"] = "run_selection"
                         await offload_write(self.service.db.execute, "UPDATE runs SET execution_meta=?,status='running' WHERE id=?", (dump(metadata), run_id))
-                        await self.emit("run.started", {"execution_kind": "product_metadata"})
-                        await self.emit("usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD", "cost_is_estimate": False, "source": "product_metadata", "model_call_count": 0})
-                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": identity["text"]})
+                        await self.emit("run.started", {"execution_kind": kind})
+                        await self.emit("usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD", "cost_is_estimate": False, "source": kind, "model_call_count": 0})
+                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": identity["text"] if identity else training})
                         continue
                     await self.emit("run.stage", {"stage": "initializing"})
                     await self.ensure_runtime()
