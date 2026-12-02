@@ -6,8 +6,8 @@ Only a real ``structuredContent`` result with the observed name/label/type
 columns and positional data matrix qualifies; model or tool text is never
 parsed into counts. The positional matrix is observed in the customer test
 trace; other representations remain synthetic compatibility hypotheses.
-A filtered request may report a single integer count. Its request digest
-binds the reported cell to the arguments without asserting applied filters.
+A filtered request may report one row of integer counts. Its request digest
+binds the reported cells to the arguments without asserting applied filters.
 Grouped or ordered counts still need a distinct result contract.
 This does not establish source completeness, business meaning or access scope.
 """
@@ -33,16 +33,7 @@ def _int(value, low, high):
     return type(value) is int and low <= value <= high and scalar(value)
 
 
-def _filtered_count_request_digest(query, payload, alias):
-    """Only the observed typed single-cell matrix qualifies for this receipt."""
-    columns = payload.get("columns")
-    data = payload.get("data")
-    if (not isinstance(columns, list) or len(columns) != 1
-            or not isinstance(columns[0], dict) or columns[0].get("name") != alias
-            or columns[0].get("type") not in ("integer", "int", "long", "bigint")
-            or not isinstance(data, list) or len(data) != 1
-            or not isinstance(data[0], list) or len(data[0]) != 1):
-        return None
+def _filtered_count_request_digest(query):
     # Authorization/schema validation already ran on these exact arguments.
     # Do not embed raw filter values in the public receipt or presentation.
     for condition in query["filters"]:
@@ -175,9 +166,13 @@ def project_count_receipt(query, result):
         ],
     }
     if request["filters"]:
-        if len(keys) != 1:
+        # Alias, width, count operations and every integer cell were checked
+        # above. The filtered contract additionally requires a typed matrix.
+        if not isinstance(row, list) or any(
+                not isinstance(column, dict) or column.get("type") not in ("integer", "int", "long", "bigint")
+                for column in columns):
             return None
-        digest = _filtered_count_request_digest(query, payload, keys[0])
+        digest = _filtered_count_request_digest(query)
         if digest is None:
             return None
         receipt.update(requested_filter_count=len(request["filters"]),

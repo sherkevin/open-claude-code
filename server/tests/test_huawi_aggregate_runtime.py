@@ -310,22 +310,29 @@ def test_harness_empty_structured_result_has_no_receipt(count_system):
     assert "count_receipt" not in event and "business_result" not in event
 
 
-def test_harness_filtered_count_exposes_fixed_absence_to_model_and_event(tmp_path, monkeypatch, mcp_server):
+def test_harness_filtered_counts_bind_each_alias_within_the_same_approved_call(tmp_path, monkeypatch, mcp_server):
     system = _build_count_system(tmp_path, monkeypatch, mcp_server, automatic=True, allow_filters=True)
     try:
-        system.server.structured_override = aggregate_payload(total=1)
+        payload = aggregate_payload(total=1)
+        # The MCP may choose a different output order from the approved select.
+        payload["columns"].reverse()
+        payload["data"] = [[5, 17]]
+        system.server.structured_override = payload
         args = copy.deepcopy(COUNT_QUERY)
         args["filters"] = [{"field": "fixture_status", "op": "eq", "value": "SYNTHETIC_ONLY"}]
         result = asyncio.run(system.runtime.bridge.invoke(count_request(system, args)))
         event = completed(system)
         assert event["success"] is True and not result.get("is_error")
         assert len(system.server.calls) == 1
-        assert event["count_receipt_absence"]["reason"] == "filtered_count_requires_call_bound_execution_evidence"
-        assert "business_result" not in event and "count_receipt" not in event and "matrix_receipt" not in event
-        notes = [block["text"] for block in result["content"] if block.get("type") == "text" and "【工作台计数核验提示】" in block.get("text", "")]
-        assert len(notes) == 1
-        assert "无法核验筛选后的计数" in notes[0] and "不得" in notes[0]
-        assert all(value not in notes[0] for value in ["SYNTHETIC_ONLY", "fixture_status", "synthetic_table", "17", "cnt"])
+        assert event["business_result"]["rows"] == [{"kinds": 5, "cnt": 17}]
+        receipt = event["count_receipt"]
+        assert receipt["scope_verified"] is False and receipt["applied_filters_status"] == "not_reported"
+        assert [(c["alias"], c["aggregate"], c["value"]) for c in receipt["counts"]] == [
+            ("kinds", "count_distinct", 5), ("cnt", "count", 17)]
+        assert "count_receipt_absence" not in event
+        notes = [b["text"] for b in result["content"] if "工作台显示回执" in b.get("text", "")]
+        assert len(notes) == 1 and all(part in notes[0] for part in ("cnt=17", "kinds=5", "未回显"))
+        assert all(value not in notes[0] for value in ("SYNTHETIC_ONLY", "fixture_status"))
     finally:
         system.service.db.close()
 
