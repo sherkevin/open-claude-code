@@ -18,7 +18,7 @@ from .business_results import count_presentation_receipt, presentation_receipt, 
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
-from . import harness_schedule, private_metric_batch
+from . import harness_schedule, private_display_option, private_metric_batch
 from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
 from .runtime import result_fact_metadata
 from .run_recovery import record_dispatch, require_tool_execution
@@ -79,6 +79,7 @@ class HarnessToolBridge:
             self.inherited_names = parent_bridge.runtime.mounted_tools.keys() - {"delegate_tasks"}
             self.business_tools = {name: tool for name, tool in parent_bridge.business_tools.items()
                                    if name in self.inherited_names}
+        self.button_lookup = private_display_option.binding(runtime, self.business_tools) if parent_bridge is None else None
         self.metric_batch = None
         if (not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id")
                 and private_metric_batch.selected(runtime.config.get("skill_snapshots", []), (runtime.config.get("user") or {}).get("id"))
@@ -121,6 +122,8 @@ class HarnessToolBridge:
         memory = [item for item in self.memory.definitions()
                   if policy.tool_allowed(f"mcp__workspace__{item['name']}")]
         definitions = workspace + business + memory
+        if self.button_lookup is not None:
+            definitions.append(self.button_lookup.definition())
         if self.metric_batch is not None and policy.tool_allowed(private_metric_batch.CANONICAL):
             query_names = [name for name, tool in self.business_tools.items()
                            if tool.server_tool == "query" and policy.tool_allowed(tool.canonical_name)]
@@ -280,6 +283,11 @@ class HarnessToolBridge:
                 or not run_id):
             raise AppError(403, "HARNESS_REQUEST_DENIED", "工具请求与当前会话不匹配")
         name, call_id = service.policy.require_tool_name(payload["toolName"]), payload["callId"]
+        button_lookup = self.button_lookup if name == private_display_option.ALIAS else None
+        if button_lookup is not None:
+            button_lookup.check(runtime)
+            payload = {**payload, "arguments": private_display_option.fixed_query(payload["arguments"])}
+            name = button_lookup.source.name
         candidate = self.business_tools.get(name)
         policy_name = candidate.canonical_name if candidate else f"mcp__workspace__{name}"
         service.policy.require_tool(policy_name)
@@ -357,6 +365,7 @@ class HarnessToolBridge:
             await runtime.emit("run.stage", {"stage": "tool", "tool_name": tool_name})
             await runtime.emit("tool.started", {"tool_call_id": event_id, "tool_name": tool_name,
                                "arguments": public_tool_arguments(tool_name, arguments), "requires_approval": not (automatic or session_decision) or review_required or dual,
+                               **({"source_alias": private_display_option.CANONICAL} if button_lookup else {}),
                                "dispatch_tracked": True})
             review = await service.model_approval.review(run, tool_name, arguments)
             def schedule_approval_guard():
@@ -371,6 +380,8 @@ class HarnessToolBridge:
             # An approval authorizes this exact operation only. It never makes
             # a revoked account, changed policy, or cancelled run executable.
             self.active(run_id)
+            if button_lookup:
+                button_lookup.check(runtime)
             runtime.check_tool(tool_name, arguments)
             self.unchanged_policy(policies)
             if not allowed:
@@ -384,6 +395,8 @@ class HarnessToolBridge:
                     service, run_id=run_id, tool_call_id=host_call_id, tool_name=tool_name,
                     arguments=arguments, receipt=allowed)
             def recheck():
+                if button_lookup:
+                    button_lookup.check(runtime)
                 runtime.check_tool(tool_name, arguments)
                 self.unchanged_policy(policies)
                 if business:
@@ -425,6 +438,8 @@ class HarnessToolBridge:
                     result = await business.invoke(arguments, recheck, observe_raw_scalar=batch_metric.observe_raw_scalar)
                 else:
                     result = await business.invoke(arguments, recheck)
+                if button_lookup:
+                    result = private_display_option.count_result(arguments, result)
             else:
                 # The real host callId is unique and auditable; never synthesize
                 # run+tool identity for capability execution.  The approval
