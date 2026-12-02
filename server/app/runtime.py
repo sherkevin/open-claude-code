@@ -1237,11 +1237,11 @@ class SessionActor:
         # is made less durable.
         await offload_write(self._emit, run_id, kind, data)
 
-    def _emit(self, run_id, kind, data):
+    def _emit(self, run_id, kind, data, *, in_transaction=False):
         # Keep each observed boundary, timing update and triggering event in
         # one transaction. Concurrent tool callbacks cannot lose milestones,
         # and a rejected event must not leave a successful timing behind.
-        with self.service.db.transaction():
+        with contextlib.nullcontext() if in_transaction else self.service.db.transaction():
             run = self.service.require("runs", run_id)
             data = dict(data)
             if kind == "message.delta" and (run["status"] in TERMINAL or run["status"] == "cancelling"):
@@ -1305,6 +1305,27 @@ class SessionActor:
             elif kind == "usage.updated":
                 self.service.db.execute("UPDATE runs SET usage=? WHERE id=?", (dump(data), run_id))
             self.service.db.event(run_id, kind, data)
+
+    def _recover_metric_counts(self, run_id):
+        from .metric_recovery import recovery_text
+        with self.service.db.transaction():
+            run = self.service.require("runs", run_id)
+            if run["status"] != "queued" or self.current_run_id != run_id:
+                return False
+            metadata = json.loads(run.get("execution_meta") or "{}")
+            if metadata.get("recovery_mode") != "answer_only":
+                return False
+            text = recovery_text(self.service, run, metadata)
+            if text is None:
+                return False
+            metadata.update(execution_kind="receipt_recovery", model_call_count=0)
+            self.service.db.execute("UPDATE runs SET execution_meta=?,status='running' WHERE id=?", (dump(metadata), run_id))
+            self._emit(run_id, "run.started", {"execution_kind": "receipt_recovery"}, in_transaction=True)
+            self._emit(run_id, "usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                       "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD",
+                       "cost_is_estimate": False, "source": "receipt_recovery", "model_call_count": 0}, in_transaction=True)
+            self._emit(run_id, "message.delta", {"message_id": run["assistant_message_id"], "text": text}, in_transaction=True)
+            return True
 
     async def _emit_tool_approval(self, run_id, child_id, kind, data):
         if child_id:
@@ -1546,6 +1567,8 @@ class SessionActor:
                     if metadata.get("goal_continuation") is True:
                         from .goal_execution import require_goal_round_start
                         await offload(require_goal_round_start, self.service, run_id)
+                    if metadata.get("recovery_mode") == "answer_only" and await offload_write(self._recover_metric_counts, run_id):
+                        continue
                     selection = metadata.get("selection") or {}
                     identity = identity_reply_for_message(
                         message["text"], public_model_id=selection.get("model_id", ""),

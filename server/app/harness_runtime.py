@@ -954,13 +954,19 @@ class HarnessRuntime(WorkspaceRuntime):
         incomplete_stream = False
         streams, committed, active_step = {}, set(), None
         published_steps = set()
+        answer_only = json.loads(run.get("execution_meta") or "{}").get("recovery_mode") == "answer_only"
+        recovery_chunks = []
 
         async def emit_step_text(step, text):
             if not text:
                 return
             separator = "\n\n" if published_steps and step not in published_steps else ""
             published_steps.add(step)
-            await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": separator + text})
+            if answer_only:
+                # Never publish a partial delimiter. Validate the complete no-tools answer first.
+                recovery_chunks.append(separator + text)
+            else:
+                await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": separator + text})
 
         # The child is legitimately silent while a person considers approval.
         # Do not expire a 600-second approval with a shorter transport timer.
@@ -1056,6 +1062,10 @@ class HarnessRuntime(WorkspaceRuntime):
                     if incomplete_stream:
                         raise AppError(502, "HARNESS_STREAM_INCOMPLETE", "模型回复提前结束，请查看任务的恢复选项。")
                     await asyncio.to_thread(client.request, "session/wait", {"sessionId": self.session_id}, response_model=_EmptyResult)
+                    if answer_only:
+                        from .run_recovery import readable_recovery_answer
+                        answer = readable_recovery_answer("".join(recovery_chunks))
+                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": answer})
                     # This host receipt authenticates the configuration of the
                     # successful request; never backfill it for older sessions.
                     metadata = json.loads((await offload(self.service.require, "runs", run["id"])).get("execution_meta") or "{}")
