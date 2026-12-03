@@ -22,6 +22,34 @@ const render = (props: Partial<ComponentProps<typeof WorkspacePage>> = {}) => re
 );
 
 describe('workspace real state and access boundaries', () => {
+
+  it('shows each assistant’s bound Skills alongside its knowledge and MCP counts', () => {
+    const html = render({ assistants: [
+      { ...assistant, skill_ids: ['query', 'metrics'] },
+      { ...assistant, id: 'empty', name: '空绑定助手', skill_ids: [] },
+      { ...assistant, id: 'legacy', name: '旧版助手' },
+    ] });
+    const cards = html.match(/<article class="wr-assistant"[\s\S]*?<\/article>/g) ?? [];
+    expect(cards).toHaveLength(3);
+    expect(cards[0]).toContain('采购助手');
+    expect(cards[0]).toContain('1 个知识库');
+    expect(cards[0]).toContain('已配置 1 个 MCP');
+    expect(cards[0]).toContain('2 个 Skills');
+    expect(cards[1]).toContain('0 个 Skills');
+    expect(cards[2]).toContain('0 个 Skills');
+  });
+
+  it('prefers the account ID across mounts and blocks an unavailable saved choice', () => {
+    const choices = [{...assistant, id: 'legacy', name: '工业业务助手'}, assistant];
+    const show = (defaultAssistantId?: string) => render({
+      assistants: choices, defaultAssistantId, onStart: () => {}, onSaveDefault: async () => {},
+    });
+    expect(show()).toContain('value="legacy" selected');
+    expect(show(assistant.id)).toContain('value="purchasing" selected');
+    expect(show('revoked')).toContain('原助手已不可用');
+    expect(show('revoked')).not.toContain('value="legacy" selected');
+  });
+
   it('shows only real active runs and excludes archived work without claiming other runs completed', () => {
     const html = render({ conversations: [
       conversation('正在查采购', { active_run_id: 'run-1' }),

@@ -23,6 +23,23 @@ describe('bounded customer-visible business diagnostics', () => {
     expect(render([event({success:false,error_code:'HARNESS_MCP_TOOL_ERROR',error_message:'UNTRUSTED_REMOTE_FAILURE_PAYLOAD'})])).toContain('上游业务工具明确报告执行失败');
     expect(render([event({success:false,error_code:'HARNESS_MCP_TOOL_ERROR',error_message:'UNTRUSTED_REMOTE_FAILURE_PAYLOAD'})])).not.toContain('UNTRUSTED_REMOTE_FAILURE_PAYLOAD');
   });
+  it('shows the verified failure reason and request reference for the failed query', () => {
+    const requestId = '12345678-1111-2222-3333-445566778899';
+    const view = (upstream: unknown, errorCode = 'HARNESS_MCP_TOOL_ERROR') => render([event({
+      success: false, error_code: errorCode, upstream_error: upstream, error_message: 'RAW_UNTRUSTED_MESSAGE'
+    })], 'failed');
+    const procurement = view({code: 'QUERY_NOT_SUPPORTED', request_id: requestId});
+    expect(procurement).toContain('上游不支持本次查询');
+    expect(procurement).toContain('QUERY_NOT_SUPPORTED');
+    expect(procurement).toContain(requestId);
+    expect(procurement).not.toContain('RAW_UNTRUSTED_MESSAGE');
+    expect(procurement).not.toContain('导出当前结果');
+    expect(view({code: 'EXECUTION_FAILED'})).toContain('上游执行失败（EXECUTION_FAILED）');
+    expect(view({code: 'EXECUTION_FAILED'})).not.toContain('请求号');
+    expect(view({code: 'UNKNOWN', request_id: requestId})).not.toContain(requestId);
+    expect(view({code: 'QUERY_NOT_SUPPORTED', request_id: 'PRIVATE_TEXT'})).not.toContain('PRIVATE_TEXT');
+    expect(view({code: 'QUERY_NOT_SUPPORTED', request_id: requestId}, 'HARNESS_MCP_TOOL_FAILED')).not.toContain(requestId);
+  });
   it('rejects malformed, conflicting, child, foreign, discarded and late events', () => {
     const terminal=event({status:'succeeded'},8,'run-1','run.completed');
     const call=event({success:true, count_receipt_absence:absence(),tool_call_id:'discarded-call'},5);

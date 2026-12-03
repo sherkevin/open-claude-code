@@ -78,7 +78,7 @@ def tool_risk_profile(tool_name: str) -> dict[str, object]:
     external tools default to the stricter profile so a newly discovered tool
     cannot accidentally inherit a read-only policy.
     """
-    if tool_name in {"Read", "Glob", "Grep", "mcp__workspace__knowledge_search", "mcp__workspace__knowledge_read", "mcp__workspace__web_search", "mcp__workspace__web_read", "mcp__workspace__file_read", "mcp__workspace__file_search", "mcp__workspace__memory_list", "mcp__workspace__memory_read"}:
+    if tool_name in {"Read", "Glob", "Grep", "mcp__workspace__knowledge_search", "mcp__workspace__knowledge_read", "mcp__workspace__read_bound_skill", "mcp__workspace__web_search", "mcp__workspace__web_read", "mcp__workspace__file_read", "mcp__workspace__file_search", "mcp__workspace__memory_list", "mcp__workspace__memory_read"}:
         return {
             "risk_level": "low",
             "approval_policy": "safe_read",

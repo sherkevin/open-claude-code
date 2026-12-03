@@ -1532,11 +1532,11 @@ class SessionActor:
         # is made less durable.
         await offload_write(self._emit, run_id, kind, data)
 
-    def _emit(self, run_id, kind, data):
+    def _emit(self, run_id, kind, data, *, in_transaction=False):
         # Keep each observed boundary, timing update and triggering event in
         # one transaction. Concurrent tool callbacks cannot lose milestones,
         # and a rejected event must not leave a successful timing behind.
-        with self.service.db.transaction():
+        with contextlib.nullcontext() if in_transaction else self.service.db.transaction():
             run = self.service.require("runs", run_id)
             data = dict(data)
             if kind == "message.delta" and (run["status"] in TERMINAL or run["status"] == "cancelling"):
@@ -1600,6 +1600,27 @@ class SessionActor:
             elif kind == "usage.updated":
                 self.service.db.execute("UPDATE runs SET usage=? WHERE id=?", (dump(data), run_id))
             self.service.db.event(run_id, kind, data)
+
+    def _recover_metric_counts(self, run_id):
+        from .metric_recovery import recovery_text
+        with self.service.db.transaction():
+            run = self.service.require("runs", run_id)
+            if run["status"] != "queued" or self.current_run_id != run_id:
+                return False
+            metadata = json.loads(run.get("execution_meta") or "{}")
+            if metadata.get("recovery_mode") != "answer_only":
+                return False
+            text = recovery_text(self.service, run, metadata)
+            if text is None:
+                return False
+            metadata.update(execution_kind="receipt_recovery", model_call_count=0)
+            self.service.db.execute("UPDATE runs SET execution_meta=?,status='running' WHERE id=?", (dump(metadata), run_id))
+            self._emit(run_id, "run.started", {"execution_kind": "receipt_recovery"}, in_transaction=True)
+            self._emit(run_id, "usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                       "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD",
+                       "cost_is_estimate": False, "source": "receipt_recovery", "model_call_count": 0}, in_transaction=True)
+            self._emit(run_id, "message.delta", {"message_id": run["assistant_message_id"], "text": text}, in_transaction=True)
+            return True
 
     async def _emit_tool_approval(self, run_id, child_id, kind, data):
         if child_id:
@@ -1843,6 +1864,8 @@ class SessionActor:
                     if metadata.get("goal_continuation") is True:
                         from .goal_execution import require_goal_round_start
                         await offload(require_goal_round_start, self.service, run_id)
+                    if metadata.get("recovery_mode") == "answer_only" and await offload_write(self._recover_metric_counts, run_id):
+                        continue
                     selection = metadata.get("selection") or {}
                     identity = identity_reply_for_message(
                         message["text"], public_model_id=selection.get("model_id", ""),
@@ -1850,16 +1873,32 @@ class SessionActor:
                         has_attachments=bool(json.loads(message["file_ids"])),
                         has_skills=bool(json.loads(run.get("skill_snapshots") or "[]")),
                     ) if run.get("kind", "chat") == "chat" else None
-                    if identity:
+                    from .training_rules import requested, review_reply
+                    training = None
+                    if (not identity and not metadata.get("recovery_mode") and not metadata.get("goal_continuation")
+                            and run.get("kind", "chat") == "chat" and requested(message["text"])):
+                        training = await offload(review_reply, self.service, run, message)
+                    from .private_reminders import chat_intent, chat_reply
+                    reminder = None
+                    if (not identity and not training and not metadata.get("recovery_mode")
+                            and not metadata.get("goal_continuation") and not metadata.get("schedule_id")
+                            and run.get("kind", "chat") == "chat" and not json.loads(message["file_ids"])):
+                        intent = chat_intent(message["text"])
+                        if intent:
+                            reminder = await offload(chat_reply, self.service, run, message["text"], intent)
+                    if identity or training or reminder:
                         # Product metadata is authoritative, not model inference.
                         # Recheck current authorization/configuration just as a
                         # native turn would; never fabricate an SDK history turn.
                         await offload(self.service.runtime_config, self.conversation_id)
-                        metadata.update(execution_kind="product_metadata", identity_source="run_selection", model_call_count=0)
+                        kind = "product_metadata" if identity else "private_rule_review" if training else "private_reminder"
+                        metadata.update(execution_kind=kind, model_call_count=0)
+                        if identity:
+                            metadata["identity_source"] = "run_selection"
                         await offload_write(self.service.db.execute, "UPDATE runs SET execution_meta=?,status='running' WHERE id=?", (dump(metadata), run_id))
-                        await self.emit("run.started", {"execution_kind": "product_metadata"})
-                        await self.emit("usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD", "cost_is_estimate": False, "source": "product_metadata", "model_call_count": 0})
-                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": identity["text"]})
+                        await self.emit("run.started", {"execution_kind": kind})
+                        await self.emit("usage.updated", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "estimated_cost_usd": 0, "currency": "USD", "cost_is_estimate": False, "source": kind, "model_call_count": 0})
+                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": identity["text"] if identity else (training or reminder)})
                         continue
                     await self.emit("run.stage", {"stage": "initializing"})
                     await self.ensure_runtime()
@@ -2160,6 +2199,7 @@ class RunManager:
 
     async def _advance_message_queues(self):
         from .conversation_schedules import enqueue_due_schedules
+        from .private_reminders import deliver_due
         from .draft_uploads import sweep_expired_draft_uploads
         from .message_queue import MessageQueue
         queue = MessageQueue(self.service)
@@ -2178,6 +2218,10 @@ class RunManager:
                     log.warning("Draft attachment cleanup failed", exc_info=True)
             try:
                 if maintenance_enabled:
+                    try:
+                        await offload_write(deliver_due, self.service)
+                    except Exception:
+                        log.warning("Private reminder delivery failed", exc_info=True)
                     await offload_write(enqueue_due_schedules, self.service)
                 for candidate in await offload(queue.ready):
                     try:

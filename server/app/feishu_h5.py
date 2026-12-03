@@ -20,7 +20,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .db import now
 from .security import AppError, token_hash
-from .service import user_view
 
 
 COOKIE = "zhixing_session"
@@ -197,6 +196,6 @@ def create_feishu_h5_router(service_dependency):
             max_age=service.settings.session_hours * 3600,
             path=service.settings.cookie_path,
         )
-        return user_view(user)
+        return service.session_user_view(user)
 
     return router

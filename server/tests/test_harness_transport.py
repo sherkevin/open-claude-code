@@ -66,7 +66,7 @@ def adapter(finish="completed", finish_observed=True):
     runtime.config = {"fingerprint": "synthetic-transport"}
     runtime.mounted_tools = {}
     runtime.tool_name = None
-    runtime.client, runtime.emit, runtime.bridge = Client(), emit, SimpleNamespace(calls=set())
+    runtime.client, runtime.emit, runtime.bridge = Client(), emit, SimpleNamespace(calls=set(), paged_counts=SimpleNamespace(reset=lambda: None))
     return runtime, emitted, methods
 
 
@@ -122,3 +122,31 @@ def test_idle_or_partial_text_cannot_replace_a_successful_terminal(finish, obser
     assert error.value.code == code
     assert "Harness" not in error.value.message
     assert all(method[0] != "session/wait" for method in methods)
+
+
+@pytest.mark.parametrize("mode", ["split", "divergent", "escaped", "ordinary"])
+def test_answer_only_keeps_protocol_fragments_out_of_public_events(mode):
+    from app.db import dump
+    runtime, emitted, _ = adapter()
+    get_frame = runtime.client.next_notification
+    def next_frame():
+        frame = get_frame()
+        if frame.method == "workspace.stream" and frame.payload.get("text") == "answer":
+            frame.payload["text"] = {"split": "前文<｜", "escaped": "&lt;tool", "divergent": "可读片段", "ordinary": "现有回执"}[mode]
+        if frame.method == "session.event" and frame.payload["event"]["type"] == "assistant/message":
+            full = {"split": "前文<｜｜DSML｜｜ tool_calls>模型控制字段", "divergent": "<tool_call>模型控制字段",
+                    "escaped": "&lt;tool_call&gt;模型控制字段", "ordinary": "现有回执已整理。"}[mode]
+            frame.payload["event"]["data"]["message"]["content"][0]["text"] = full
+        return frame
+    runtime.client.next_notification = next_frame
+    operation = runtime._execute_owned(
+        {"id": "run", "assistant_message_id": "answer", "created_at": "2026-11-10T00:00:00+00:00",
+         "execution_meta": dump({"recovery_mode": "answer_only"})}, {"text": "继续整理上一轮已有的结果", "file_ids": "[]"})
+    if mode != "ordinary":
+        with pytest.raises(AppError) as exc:
+            asyncio.run(operation)
+        assert exc.value.code == "RECOVERY_ANSWER_UNREADABLE"
+        assert not any(kind == "message.delta" for kind, _ in emitted)
+    else:
+        asyncio.run(operation)
+        assert [data["text"] for kind, data in emitted if kind == "message.delta"] == ["现有回执已整理。"]

@@ -41,7 +41,7 @@ export interface ProviderPreflight {
 export interface ModelRouteEvidence { schema_version: string; policy_version: string; decision_mode: string; input_digest: string; candidate_model_ids: string[]; target_model_id: string; target_status: string; selected_model_id?: string; fallback_reason?: string; provider_attempted?: boolean }
 export interface ModelRecommendation { model_id: string; model_label: string; reasoning_level: string; reason: string; applied: false; router: { model_id: string; mode: string; input_chars: number; candidate_count: number; max_output_chars: number; estimated_cost_usd: number | null; target_model_id?: string; target_available?: boolean; target_status?: string; target_error?: string; provider_configured?: boolean; provider_status?: string; provider_attempted?: boolean; rejection_reason?: string; evidence?: ModelRouteEvidence } }
 export interface ModelSelection { model_id: string; reasoning_level: string }
-export interface User { id: string; username: string; display_name: string; role: 'admin' | 'member'; enabled: boolean }
+export interface User { id: string; username: string; display_name: string; role: 'admin' | 'member'; enabled: boolean; default_assistant_id?: string }
 export interface MCPTool {
   name: string; description: string; inputSchema: Record<string, unknown>;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; [key: string]: unknown };

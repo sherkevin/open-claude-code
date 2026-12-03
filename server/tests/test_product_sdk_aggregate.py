@@ -103,6 +103,7 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert "UNTRUSTED_REMOTE_FAILURE_PAYLOAD" not in requests
             assert ("目录或定义校验未通过" if case=="schema_changed" else "上游业务工具明确报告执行失败") in requests
             if case in known_error_cases:
+                assert result["upstream_error"] == {"code": known_error_cases[case], "request_id": KNOWN_REQUEST_ID}
                 assert f"错误码 {known_error_cases[case]}，请求号 {KNOWN_REQUEST_ID}" in result["error_message"], result
                 assert known_error_cases[case] in requests and KNOWN_REQUEST_ID in requests
             elif case=="unknown_tool_error":
@@ -117,10 +118,12 @@ def test_product_sdk_receipt(tmp_path,monkeypatch,mcp_server,local_model_server,
             assert "count_receipt" not in completions[0]
         elif case=="filtered":
             result=completions[0]
-            assert result["count_receipt_absence"]["reason"]=="filtered_count_requires_call_bound_execution_evidence"
-            assert "count_receipt" not in result and "business_result" not in result and "matrix_receipt" not in result
+            receipt=result["count_receipt"]
+            assert receipt["counts"][0]["value"]==value and receipt["scope_verified"] is False
+            assert receipt["applied_filters_status"]=="not_reported" and receipt["requested_filter_count"]==1
+            assert "business_result" in result and "count_receipt_absence" not in result
             requests=json.dumps(local_model_server.requests,ensure_ascii=False)
-            assert "工作台计数核验提示" in requests and "无法核验筛选后的计数" in requests
+            assert "工作台显示回执" in requests and "未回显" in requests
         else:
             receipt=completions[0].get("count_receipt")
             assert receipt is not None,"approved real SDK call has no public aggregate receipt"
@@ -137,9 +140,11 @@ def test_sdk_failure_notice_never_reinterprets_arbitrary_app_error_message():
     failure=tool_result_failure(SimpleNamespace(structuredContent=payload,content=[]),KNOWN_REQUEST_ID)
     safe=sdk_business_failure_notice(failure)
     assert "QUERY_EXECUTION_FAILED" in safe["error_message"]
+    assert safe["upstream_error"] == {"code": "QUERY_EXECUTION_FAILED"}
     assert KNOWN_REQUEST_ID not in safe["error_message"]
     assert "PRIVATE_REMOTE_PAYLOAD" not in safe["error_message"]
     generic=sdk_business_failure_notice(AppError(502,"HARNESS_MCP_TOOL_ERROR",json.dumps(payload)))
+    assert "upstream_error" not in generic
     assert generic["error_code"]=="HARNESS_MCP_TOOL_ERROR"
     assert "QUERY_EXECUTION_FAILED" not in generic["error_message"]
     assert KNOWN_REQUEST_ID not in generic["error_message"]

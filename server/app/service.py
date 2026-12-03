@@ -370,6 +370,23 @@ class Service:
             raise AppError(403, "ASSISTANT_UNAVAILABLE", "此助手已停用或您没有使用权限")
         return assistant
 
+    def session_user_view(self, user):
+        view = user_view(user)
+        preference = self.db.one("SELECT assistant_id FROM user_default_assistants WHERE user_id=?", (user["id"],))
+        if preference:
+            view["default_assistant_id"] = preference["assistant_id"]
+        return view
+
+    def set_default_assistant(self, user, assistant_id):
+        with self.db.transaction():
+            if assistant_id is None:
+                self.db.execute("DELETE FROM user_default_assistants WHERE user_id=?", (user["id"],))
+            else:
+                self.usable_assistant(assistant_id, user)
+                self.db.execute("""INSERT INTO user_default_assistants(user_id, assistant_id) VALUES(?,?)
+                    ON CONFLICT(user_id) DO UPDATE SET assistant_id=excluded.assistant_id""", (user["id"], assistant_id))
+            return self.session_user_view(user)
+
     def create_user(self, data):
         if self.db.one("SELECT id FROM users WHERE username=?", (data["username"],)):
             raise AppError(409, "USERNAME_EXISTS", "用户名已存在")
@@ -596,9 +613,11 @@ class Service:
         result["timings"] = json.loads(row.get("timings") or "{}")
         metadata = json.loads(row.get("execution_meta") or "{}")
         product_metadata = metadata.get("execution_kind") == "product_metadata"
-        result["execution_kind"] = "product_metadata" if product_metadata else "model"
+        execution_kind = metadata.get("execution_kind")
+        local_reply = execution_kind in {"product_metadata", "private_reminder"}
+        result["execution_kind"] = execution_kind if local_reply else "model"
         result["identity_source"] = "run_selection" if product_metadata else None
-        result["model_call_count"] = 0 if product_metadata else None
+        result["model_call_count"] = 0 if local_reply else None
         from .run_recovery import recovery_view
         result["recovery"] = recovery_view(self, row)
         return result
@@ -859,7 +878,17 @@ class Service:
                                  model_id=selection["model_id"], assistant=assistant)
             from .skills import selected_skills
             skills = selected_skills(self, assistant, user, data.get("skill_ids", []))
+            effective_skills = skills
+            if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
+                from .private_metric_batch import with_assistant_default
+                from .training_rules import defaults as training_defaults
+                effective_skills = training_defaults(self, assistant, user, with_assistant_default(self, assistant, user, skills))
             snapshot = assistant_view(assistant, user)
+            if conversation_runtime_type(conversation) == "harness" and not self.policy.is_trial:
+                from .skill_discovery import catalog_for_run
+                catalog = catalog_for_run(self, assistant, user)
+                if catalog:
+                    snapshot["discoverable_skills"] = catalog
             snapshot["connection_revisions"] = {binding["connection_id"]: self.require_resource("connections", binding["connection_id"], user)["revision"] for binding in snapshot["connections"]}
             from .tool_constraints import validate_definitions
             snapshot["argument_constraint_schemas"] = {}
@@ -882,7 +911,7 @@ class Service:
             self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at,skills) VALUES(?,?,?,?,?,?,?,?)", (message_id, conversation_id, "user", data["text"], dump(data["file_ids"]), run_id, timestamp, dump([{key: skill[key] for key in ("id", "name", "revision")} for skill in skills])))
             self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at) VALUES(?,?,?,?,?,?,?)", (assistant_message_id, conversation_id, "assistant", "", "[]", run_id, timestamp))
             self.db.execute("INSERT INTO runs(id,conversation_id,user_id,client_request_id,message_id,assistant_message_id,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)", (run_id, conversation_id, user["id"], data["client_request_id"], message_id, assistant_message_id, timestamp))
-            self.db.execute("UPDATE runs SET capability_snapshot=?,skill_snapshots=? WHERE id=?", (dump(snapshot), dump(skills), run_id))
+            self.db.execute("UPDATE runs SET capability_snapshot=?,skill_snapshots=? WHERE id=?", (dump(snapshot), dump(effective_skills), run_id))
             self.knowledge.snapshot_for_run(run_id, snapshot, user)
             from urllib.parse import urlsplit
             try:
@@ -929,6 +958,21 @@ class Service:
         if not user["enabled"]:
             raise AppError(403, "USER_DISABLED", "账号已停用")
         assistant = self.usable_assistant(conversation["assistant_id"], user)
+        from . import private_metric_batch, skill_discovery
+        if tool_name == skill_discovery.CANONICAL:
+            skill_discovery.checked_skill(self, conversation, assistant, user, arguments)
+            return True
+        if tool_name == "mcp__workspace__manual_search":
+            from .manual_search import bindings_for_run, arguments as manual_arguments
+            manual_arguments(arguments)
+            if (conversation.get("runtime_type") != "harness" or not conversation.get("active_run_id")
+                    or conversation["archived"]):
+                raise AppError(403, "MANUAL_SCOPE_DENIED", "当前会话没有可用手册")
+            bindings_for_run(self, user, assistant["id"], conversation["active_run_id"])
+            return True
+        if tool_name == private_metric_batch.CANONICAL:
+            private_metric_batch.require_selected(self, conversation, user, assistant)
+            return True
         if tool_name in {"mcp__workspace__ask_user", "mcp__workspace__review_plan", DELEGATE_TASKS_TOOL}:
             if (conversation_runtime_type(conversation) != "harness" or conversation["archived"]
                     or not conversation["active_run_id"]):
@@ -1008,6 +1052,16 @@ class Service:
             return CapabilityPolicy(self).authorize(
                 conversation_id, tool_name, arguments, conversation=conversation,
                 user=user, assistant=assistant, snapshot=snapshot)
+        if tool_name == "mcp__workspace__erp_report_export":
+            from .private_detail_export import CANONICAL, SKILL, check_request
+            check_request(self, conversation, user)
+            matches = [item for item in (snapshot or {}).get("discoverable_skills", []) if item.get("name") == SKILL]
+            if len(matches) != 1:
+                raise AppError(403, "ERP_EXPORT_UNAVAILABLE", "当前助手没有绑定明细导出")
+            skill = skill_discovery.checked_skill(self, conversation, assistant, user, {"skill_id": matches[0]["id"]})
+            if CANONICAL not in json.loads(skill["required_tools"]):
+                raise AppError(403, "ERP_EXPORT_UNAVAILABLE", "当前助手没有启用明细导出")
+            return False
         if tool_name == "mcp__workspace__generate_xlsx":
             # Local export is intentionally never auto-approved: it creates a
             # durable user-visible artifact and must pass the normal approval
@@ -1124,6 +1178,13 @@ class Service:
         assistant = self.usable_assistant(conversation["assistant_id"], user)
         assistant_snapshot = json.loads(run.get("capability_snapshot") or "null") if run else None
         assistant_snapshot = assistant_snapshot or assistant_view(assistant, user)
+        pinned_catalog = assistant_snapshot.get("discoverable_skills")
+        if pinned_catalog:
+            from .skill_discovery import catalog_for_run
+            current = set() if self.policy.is_trial or recovery_only else {
+                (item["id"], item["revision"]) for item in catalog_for_run(self, assistant, user)}
+            assistant_snapshot["discoverable_skills"] = [item for item in pinned_catalog
+                if (item["id"], item["revision"]) in current]
         skill_snapshots = json.loads(run.get("skill_snapshots") or "[]") if run else []
         if self.policy.is_trial:
             # Trial runs never mount business MCP servers or skills, even for
@@ -1187,6 +1248,8 @@ class Service:
         else:
             versions.append(("memory", conversation_id, self.memory.revision(user["id"], conversation_id)["revision"]))
         memory = self.memory.root(user["id"], conversation_id)
+        if assistant_snapshot.get("discoverable_skills"):
+            versions.append(("skill_catalog", [(s["id"], s["revision"]) for s in assistant_snapshot["discoverable_skills"]]))
         versions.append(("model", selection))
         versions.append(("runtime", runtime_type))
         if goal_execution is not None:
@@ -1251,7 +1314,7 @@ class Service:
             except (OSError, AppError):
                 continue
 
-    def _publish_artifact(self, conversation, run_id, name, payload):
+    def _publish_artifact(self, conversation, run_id, name, payload, *, recheck=None):
         conversation_id, owner_id = conversation["id"], conversation["user_id"]
         digest = hashlib.sha256(payload).hexdigest()
         directory = self.settings.data_dir / "files"
@@ -1263,6 +1326,8 @@ class Service:
                 if (run["conversation_id"] != conversation_id or run["user_id"] != owner_id
                         or run["status"] != "running" or current["active_run_id"] != run_id):
                     return
+                if recheck is not None:
+                    recheck()
                 message = self.require("messages", run["assistant_message_id"])
                 ids = json.loads(message["file_ids"])
                 prior = self.db.one(
@@ -1288,6 +1353,7 @@ class Service:
                     ids.append(file["id"])
                     self.db.execute("UPDATE messages SET file_ids=? WHERE id=?", (dump(ids), message["id"]))
                     self.db.event(run_id, "artifact.created", file_view(file))
+                return file_view(file)
         except BaseException:
             if stored is not None:
                 stored.unlink(missing_ok=True)

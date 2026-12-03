@@ -24,7 +24,7 @@ TOOL_NAMES = frozenset({
     "file_read", "file_write", "file_search",
     "ocr", "image_search",
     "memory_list", "memory_read", "memory_write",
-    "ask_user", "review_plan",
+    "ask_user", "review_plan", "metric_batch_receipt", "erp_report_export", "manual_search", "read_bound_skill",
     "delegate_tasks", "schedule_create", "schedule_list", "schedule_view", "schedule_edit",
 })
 EXTERNAL_TOOL_NAME = re.compile(r"external_[0-9a-f]{32}")

@@ -121,6 +121,10 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_events(
     user_id TEXT NOT NULL REFERENCES users(id), event TEXT NOT NULL, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS assistants(id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL, enabled INTEGER NOT NULL, access TEXT NOT NULL, connections TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS user_default_assistants(
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    assistant_id TEXT NOT NULL REFERENCES assistants(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), assistant_id TEXT NOT NULL REFERENCES assistants(id), title TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, active_run_id TEXT, sdk_session_id TEXT, sdk_cost_total REAL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS message_queue(sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversations(id), payload TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending', run_id TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(conversation_id,id));
 CREATE TABLE IF NOT EXISTS conversation_interactions(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), kind TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL, answer TEXT, answered_by TEXT, created_at TEXT NOT NULL, answered_at TEXT);
@@ -939,6 +943,21 @@ class Database:
 CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',instructions TEXT NOT NULL,required_tools TEXT NOT NULL DEFAULT '[]',resources TEXT NOT NULL DEFAULT '{}',owner_id TEXT,scope TEXT NOT NULL DEFAULT 'private',enabled INTEGER NOT NULL DEFAULT 1,revision INTEGER NOT NULL DEFAULT 1,deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS skill_versions(skill_id TEXT NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(skill_id,revision));
 CREATE INDEX IF NOT EXISTS skills_owner ON skills(owner_id,scope);
+CREATE TABLE IF NOT EXISTS private_reminder_plans(
+    id TEXT PRIMARY KEY, reminder_code TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL REFERENCES users(id),
+    assistant_id TEXT NOT NULL REFERENCES assistants(id), conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    request_id TEXT NOT NULL, text TEXT NOT NULL, scheduled_at TEXT NOT NULL, created_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('scheduled','cancelled','delivered','failed')), UNIQUE(owner_id,request_id));
+CREATE INDEX IF NOT EXISTS private_reminder_due ON private_reminder_plans(status,scheduled_at,id);
+CREATE INDEX IF NOT EXISTS private_reminder_owner ON private_reminder_plans(owner_id,created_at);
+CREATE TABLE IF NOT EXISTS private_reminder_messages(
+    plan_id TEXT PRIMARY KEY REFERENCES private_reminder_plans(id), title TEXT NOT NULL, body TEXT NOT NULL, delivered_at TEXT NOT NULL, read_at TEXT);
+CREATE TABLE IF NOT EXISTS private_chat_rules(
+    assistant_id TEXT NOT NULL REFERENCES assistants(id), topic TEXT NOT NULL,
+    skill_id TEXT NOT NULL REFERENCES skills(id), skill_revision INTEGER NOT NULL, choice TEXT NOT NULL,
+    source_conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, approved_at TEXT NOT NULL,
+    PRIMARY KEY(skill_id,skill_revision));
+CREATE INDEX IF NOT EXISTS private_chat_rules_assistant ON private_chat_rules(assistant_id,topic);
 CREATE TABLE IF NOT EXISTS conversation_memory_scopes(conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),revision INTEGER NOT NULL DEFAULT 0,digest TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'empty');
 CREATE TABLE IF NOT EXISTS workflows(
     id TEXT PRIMARY KEY,

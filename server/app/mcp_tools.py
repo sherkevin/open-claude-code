@@ -322,6 +322,15 @@ class MCPUpstreamToolError(AppError):
                                     and UPSTREAM_REQUEST_ID.fullmatch(request_id) else None)
         super().__init__(502, "HARNESS_MCP_TOOL_ERROR", self.public_message())
 
+    def public_receipt(self):
+        """Structured equivalent of the already-validated error facts for result cards."""
+        if not self.upstream_code:
+            return {}
+        receipt = {"code": self.upstream_code}
+        if self.upstream_request_id:
+            receipt["request_id"] = self.upstream_request_id
+        return {"upstream_error": receipt}
+
     def public_message(self):
         code, request_id = self.upstream_code, self.upstream_request_id
         detail = f"错误码 {code}" if code else "isError=true"
@@ -587,7 +596,7 @@ class MCPBusinessTool:
         validate_mcp_url(self.route["url"], service.settings.mcp_hosts)
         return row
 
-    async def invoke(self, arguments, recheck):
+    async def invoke(self, arguments, recheck, *, observe_raw_scalar=None, project_export_page=None):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
@@ -595,6 +604,7 @@ class MCPBusinessTool:
         row = self.current()
         recheck()
         transport_evidence = MCPTransportEvidence()
+        tool_failure = None
 
         async def response_hook(response):
             await bound_response(response, transport_evidence)
@@ -651,8 +661,11 @@ class MCPBusinessTool:
                                 # exits and potentially wraps the original exception.
                                 transport_evidence.record(classify_mcp_failure(exc))
                                 raise
-            if result.isError:
-                raise tool_result_failure(result, self.credential, credential)
+                            if result.isError:
+                                # Capture the explicit reply before the SDK or transport can fail on exit.
+                                tool_failure = tool_result_failure(result, self.credential, credential)
+            if tool_failure is not None:
+                raise tool_failure
             try:
                 body = result.model_dump(mode="json", exclude_none=True)
                 if len(encoded(body).encode()) > MAX_RESPONSE_BYTES:
@@ -660,6 +673,15 @@ class MCPBusinessTool:
                         "上游 MCP 回包超过传输上限，未作为业务结果使用；本次未自动重试。")
                 if any(item.get("type") != "text" for item in body.get("content", [])):
                     raise AppError(422, "HARNESS_MCP_RESULT_UNSUPPORTED", "此业务工具返回了尚未验收的非文本内容")
+                if project_export_page is not None:
+                    from .export_response import confirmed_export_page
+                    recheck()
+                    page = confirmed_export_page(body, self.credential, credential)
+                    receipt = project_export_page(page)
+                    enforce_model_result_budget(receipt)
+                    return receipt
+                if observe_raw_scalar is not None:
+                    observe_raw_scalar(body)
                 body = include_structured_text(body)
                 # Decide equivalence before clean() normalizes JSON text, so a
                 # duplicate-key/precision ambiguity cannot become false equality.
@@ -679,7 +701,7 @@ class MCPBusinessTool:
             raise
         except Exception as exc:
             # Never persist arbitrary remote exceptions, headers, URLs or bodies.
-            raise (transport_evidence.failure or classify_mcp_failure(exc)) from None
+            raise (tool_failure or transport_evidence.failure or classify_mcp_failure(exc)) from None
 
 
 def build_mcp_tools(runtime):

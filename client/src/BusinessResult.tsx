@@ -72,6 +72,12 @@ const businessFailureLabels = {
   HARNESS_MCP_TOOL_ERROR: '上游业务工具明确报告执行失败，本次未取得可核验的业务结果。',
   HARNESS_MCP_SCHEMA_CHANGED: '业务工具的目录或定义校验未通过；本次未取得可核验的业务结果。具体原因仍需核对。',
 };
+const upstreamFailureLabels: Record<string, string> = {
+  QUERY_NOT_SUPPORTED: '上游不支持本次查询（QUERY_NOT_SUPPORTED）。',
+  QUERY_EXECUTION_FAILED: '上游查询执行失败（QUERY_EXECUTION_FAILED）。',
+  EXECUTION_FAILED: '上游执行失败（EXECUTION_FAILED）。',
+};
+
 function knownNotice(labels: Record<string, string>, key: unknown): string | undefined {
   return typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : undefined;
 }
@@ -94,7 +100,19 @@ export function businessNoticesFromEvents(events: StreamEvent[], runId: string, 
       if (detail) return [{eventId:event.id, title:'计数暂无法核验', detail:detail + ' 本次没有可核验的计数结果卡。'}];
     }
     if (event.data.success === false) {
-      const detail = knownNotice(businessFailureLabels, event.data.error_code);
+      let detail = knownNotice(businessFailureLabels, event.data.error_code);
+      const upstream = event.data.upstream_error;
+      if (event.data.error_code === 'HARNESS_MCP_TOOL_ERROR' && object(upstream)) {
+        const reason = knownNotice(upstreamFailureLabels, upstream.code);
+        if (reason) {
+          detail = reason + '本次未取得可核验的业务结果。';
+          const requestId = upstream.request_id;
+          if (typeof requestId === 'string' && requestId.length === 36
+              && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+            detail += ' 上游请求号：' + requestId;
+          }
+        }
+      }
       if (detail) return [{eventId:event.id, title:'本次业务查询未完成', detail}];
     }
     return [];

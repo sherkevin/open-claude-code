@@ -245,6 +245,8 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
             app.include_router(create_kaiwu_assist_bridge_router(svc))
     from .skills import create_skill_router
     app.include_router(create_skill_router(svc, authenticated))
+    from .training_rules import router as create_training_router
+    app.include_router(create_training_router(svc, authenticated))
     from .plugins import create_plugin_router
     app.include_router(create_plugin_router(svc, admin))
     from .capability_settings import create_capability_settings_router
@@ -279,6 +281,8 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
     if not policy.is_trial:
         from .conversation_fork import create_conversation_fork_router
         from .conversation_interactions import create_interaction_router
+        from .private_reminders import create_reminder_router
+        app.include_router(create_reminder_router(svc, authenticated))
         from .conversation_schedules import create_schedule_router
         from .conversation_feedback import create_feedback_router
         from .conversation_goal import create_goal_router
@@ -486,11 +490,15 @@ def create_app(settings: Settings | None = None, runtime_factory=None,
         service.db.execute("DELETE FROM sessions WHERE expires_at<?", (now(),))
         service.db.execute("INSERT INTO sessions VALUES(?,?,?)", (token_hash(token), user["id"], (datetime.now(timezone.utc) + timedelta(hours=settings.session_hours)).isoformat()))
         response.set_cookie(settings.session_cookie_name, token, httponly=True, secure=settings.cookie_secure, samesite="lax", max_age=settings.session_hours * 3600, path=settings.cookie_path)
-        return user_view(user)
+        return service.session_user_view(user)
 
     @app.get(prefix + "/auth/me")
-    def me(user=Depends(authenticated)):
-        return user_view(user)
+    def me(user=Depends(authenticated), service: Service = Depends(svc)):
+        return service.session_user_view(user)
+
+    @app.put(prefix + "/auth/me/default-assistant")
+    def set_default_assistant(data: DefaultAssistantSelection, user=Depends(authenticated), service: Service = Depends(svc)):
+        return service.set_default_assistant(user, data.assistant_id)
 
     @app.post(prefix + "/auth/logout")
     def logout(request: Request, response: Response, service: Service = Depends(svc)):

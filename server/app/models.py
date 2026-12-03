@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Literal, Annotated
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 Scope = Literal["private", "team"]
 Tag = Annotated[str, Field(min_length=1, max_length=40)]
@@ -26,6 +26,10 @@ class UserPatch(InputModel):
     role: Literal["admin", "member"] | None = None
     enabled: bool | None = None
     password: str | None = None
+
+
+class DefaultAssistantSelection(InputModel):
+    assistant_id: str | None = Field(min_length=1, max_length=128)
 
 
 class ConnectionCreate(InputModel):
@@ -170,7 +174,7 @@ class ModelFollowupsRequest(InputModel):
 class XlsxSheet(InputModel):
     """Bounded table input for a user-visible local Excel export."""
     name: str = Field(default="Sheet 1", min_length=1, max_length=80)
-    columns: list[str] = Field(default_factory=list, max_length=50)
+    columns: list[str] = Field(default_factory=list, max_length=50, validation_alias=AliasChoices("columns", "headers"))
     rows: list[list[str | int | float | bool | None] | dict[str, str | int | float | bool | None]] = Field(default_factory=list, max_length=5000)
 
 

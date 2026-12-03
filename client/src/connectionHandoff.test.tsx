@@ -119,6 +119,13 @@ describe('connection trial session remains scoped to its configured assistant', 
   const setup = connectionSetupContext(connection);
   const other = { ...assistant, id: 'unrelated', name: '无关助手', connections: [] };
   const sessionProps = { assistants: [assistant, other], initialAssistant: assistant, config: { brand_name: 'Flintworks', auth_types: [], model_label: '', upload_max_bytes: 1 }, models: [], modelsLoading: false, modelsError: '', onReloadModels: () => {}, onClose: () => {}, onCreated: () => {} };
+  it('selects the personal default in a new chat and preserves an explicitly chosen assistant', () => {
+    const show = (initialAssistant?: Assistant) => renderToStaticMarkup(
+      <NewSession {...sessionProps} initialAssistant={initialAssistant} defaultAssistantId={other.id}/>
+    );
+    expect(show()).toContain(`value="${other.id}" selected`);
+    expect(show(assistant)).toContain(`value="${assistant.id}" selected`);
+  });
   it('uses the same fixed assistant and target from the connection card and the saved-assistant handoff', () => {
     const fromCard = connectionTrialSession(assistant, connection);
     const fromEditor = connectionTrialSession(assistant, setup);

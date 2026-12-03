@@ -10,7 +10,7 @@ from .security import AppError
 # discard can have entered native history as a structured business result.
 # Candidate runs are this conversation's current native generation plus the
 # parent runs a seeded fork copied through its boundary.
-_BUSINESS_RESULTS = """
+_CANDIDATE_RUNS = """
     WITH candidate_runs(run_id) AS (
         SELECT r.id
         FROM conversations c JOIN runs r ON r.conversation_id = c.id AND r.user_id = c.user_id
@@ -51,6 +51,8 @@ _BUSINESS_RESULTS = """
           AND child.harness_session_id = 'workspace-' || child.id
           AND parent.assistant_id = child.assistant_id
     )
+"""
+_BUSINESS_RESULTS = _CANDIDATE_RUNS + """
     SELECT e.run_id, e.id, e.data
     FROM candidate_runs r JOIN events e ON e.run_id = r.run_id AND e.type = 'tool.completed'
     WHERE json_type(e.data, '$.success') = 'true'
@@ -121,6 +123,10 @@ def _event_tool_name(service, run_id, data):
 
 def _require_provenance(service, conversation_id, user_id, run_id, data, verified):
     tool_name = _event_tool_name(service, run_id, data)
+    from .private_metric_batch import CANONICAL
+    if tool_name == CANONICAL:
+        from .metric_settlement_history import readable_settlement
+        return readable_settlement(service, conversation_id, user_id, run_id, data, verified)
     event_ids = _identifiers(data.get("source_ids"))
     card = data.get("business_result")
     if card is not None and not isinstance(card, dict):
@@ -164,6 +170,8 @@ def _denied():
 
 def require_readable_receipt_history(service, conversation_id, user_id):
     with service.db.lock:
+        from .manual_search import require_readable_history
+        require_readable_history(service, conversation_id, user_id, _CANDIDATE_RUNS)
         verified = set()
         for event in service.db.all(_BUSINESS_RESULTS, {"conversation": conversation_id, "user": user_id}):
             try:

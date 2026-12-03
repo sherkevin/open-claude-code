@@ -13,12 +13,13 @@ import threading
 import time
 
 from .db import offload_write, uid
+from .paged_counts import PagedCounts
 from .business_results import count_presentation_receipt, presentation_receipt, count_absence_presentation
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
-from . import harness_schedule
-from .mcp_tools import build_mcp_tools, enforce_model_result_budget
+from . import harness_schedule, private_detail_export, private_display_option, private_metric_batch
+from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
 from .runtime import result_fact_metadata
 from .run_recovery import record_dispatch, require_tool_execution
 from .security import AppError, public_tool_arguments
@@ -78,9 +79,17 @@ class HarnessToolBridge:
             self.inherited_names = parent_bridge.runtime.mounted_tools.keys() - {"delegate_tasks"}
             self.business_tools = {name: tool for name, tool in parent_bridge.business_tools.items()
                                    if name in self.inherited_names}
+        self.button_lookup = private_display_option.binding(runtime, self.business_tools) if parent_bridge is None else None
+        self.detail_export = private_detail_export.binding(runtime, self.business_tools) if parent_bridge is None else None
+        self.metric_batch = None
+        if (not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id")
+                and private_metric_batch.selected(runtime.config.get("skill_snapshots", []), (runtime.config.get("user") or {}).get("id"))
+                and any(tool.server_tool == "query" for tool in self.business_tools.values())):
+            self.metric_batch = private_metric_batch.MetricBatch()
         self.memory = HarnessMemoryTools(self)
         self.schedule_enabled = not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id") and runtime.config.get("runtime_type")=="harness"
         self.calls = set()
+        self.paged_counts = PagedCounts()
         self.response_guards = {}
         self.child_call_events = {}
 
@@ -97,6 +106,13 @@ class HarnessToolBridge:
                 for tool in self.tools.values()
                 if policy.tool_allowed(f"mcp__workspace__{tool.name}")]
         for definition in workspace:
+            if definition["name"] == "read_bound_skill":
+                definition["input_schema"]["required"] = ["skill_id"]
+            if definition["name"] == "manual_search":
+                schema = definition["input_schema"]
+                schema["required"] = ["query"]
+                # The pinned Node schema subset accepts primitive types and required keys.
+                # The host validates lengths and the 1–5 result bound in manual_search.arguments.
             if definition["name"] == "delegate_tasks":
                 schema = definition["input_schema"]
                 schema["required"] = ["tasks"]
@@ -107,6 +123,15 @@ class HarnessToolBridge:
         memory = [item for item in self.memory.definitions()
                   if policy.tool_allowed(f"mcp__workspace__{item['name']}")]
         definitions = workspace + business + memory
+        if self.button_lookup is not None:
+            definitions.append(self.button_lookup.definition())
+        if self.detail_export is not None:
+            definitions.append(private_detail_export.DEFINITION)
+        if self.metric_batch is not None and policy.tool_allowed(private_metric_batch.CANONICAL):
+            query_names = [name for name, tool in self.business_tools.items()
+                           if tool.server_tool == "query" and policy.tool_allowed(tool.canonical_name)]
+            if query_names:
+                definitions.append(private_metric_batch.definition(query_names))
         if self.schedule_enabled:
             definitions.extend(item for item in [harness_schedule.DEFINITION,harness_schedule.EDIT_DEFINITION,*harness_schedule.READ_DEFINITIONS]
                                if policy.tool_allowed(f"mcp__workspace__{item['name']}"))
@@ -136,6 +161,9 @@ class HarnessToolBridge:
                 or len(json.dumps(arguments, ensure_ascii=False)) > 512000
                 or any(type(value) is not tool.input_schema[key] for key, value in arguments.items())):
             raise AppError(422, "HARNESS_ARGUMENTS_INVALID", "工具参数无效或超出允许范围")
+        if name == "manual_search":
+            from .manual_search import arguments as manual_arguments
+            return manual_arguments(arguments)
         if name in {"knowledge_search", "knowledge_read"}:
             return knowledge_arguments(name, arguments)
         required = {
@@ -146,6 +174,7 @@ class HarnessToolBridge:
             "generate_image": {"prompt"},
             "web_search": {"query"},
             "web_read": {"url"},
+            "read_bound_skill": {"skill_id"},
             "file_read": {"path"},
             "file_write": {"path", "content", "expected_revision"},
             "file_search": {"query"},
@@ -248,7 +277,7 @@ class HarnessToolBridge:
                 self.discard(run_id, event_id, tool_name, exc)
                 raise
 
-    async def invoke(self, payload):
+    async def invoke(self, payload, *, export_page=None):
         runtime, service = self.runtime, self.runtime.service
         run_id = (runtime.current_run or {}).get("id")
         if (type(payload) is not dict or set(payload) != {"schema", "sessionId", "callId", "toolName", "arguments"}
@@ -257,12 +286,20 @@ class HarnessToolBridge:
                 or not run_id):
             raise AppError(403, "HARNESS_REQUEST_DENIED", "工具请求与当前会话不匹配")
         name, call_id = service.policy.require_tool_name(payload["toolName"]), payload["callId"]
+        export = self.detail_export if name == private_detail_export.NAME else None
+        button_lookup = self.button_lookup if name == private_display_option.ALIAS else None
+        if button_lookup is not None:
+            button_lookup.check(runtime)
+            payload = {**payload, "arguments": private_display_option.fixed_query(payload["arguments"])}
+            name = button_lookup.source.name
         candidate = self.business_tools.get(name)
         policy_name = candidate.canonical_name if candidate else f"mcp__workspace__{name}"
         service.policy.require_tool(policy_name)
         if ((self.inherited_names is not None and name not in self.inherited_names)
                 or (name not in self.tools and name not in self.business_tools and name not in MEMORY_NAMES
-                    and not (self.schedule_enabled and name in harness_schedule.NAMES))
+                    and not (self.schedule_enabled and name in harness_schedule.NAMES)
+                    and export is None
+                    and not (self.metric_batch is not None and name == private_metric_batch.NAME))
                 or not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", call_id)
                 or (name not in MEMORY_NAMES and (run_id, call_id) in self.calls)):
             raise AppError(403, "HARNESS_TOOL_DENIED", "工具未注册或调用已处理")
@@ -282,6 +319,11 @@ class HarnessToolBridge:
             except AppError as exc:
                 return {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         self.calls.add((run_id, call_id))
+        request_arguments = payload["arguments"]
+        if business and self.metric_batch is not None:
+            request_arguments = self.metric_batch.planned_count_arguments(run_id, payload["toolName"], request_arguments)
+        batch_metric = (self.metric_batch.register_call(run_id, name, request_arguments, event_id)
+                        if business and self.metric_batch is not None else None)
         schedule_proposal = None
         if name in {harness_schedule.NAME,harness_schedule.EDIT_NAME}:
             try:
@@ -291,22 +333,31 @@ class HarnessToolBridge:
                 arguments = schedule_proposal[2]
             except AppError as exc:
                 return {"is_error":True,"content":[{"type":"text","text":exc.message}]}
+        elif export is not None:
+            arguments = private_detail_export.plan(request_arguments)
+        elif name == private_metric_batch.NAME:
+            arguments = private_metric_batch.bounded_arguments(payload["arguments"])
         elif name in harness_schedule.READ_NAMES:
             try:
                 arguments=harness_schedule.read_arguments(name,payload["arguments"])
             except AppError as exc:
                 return {"is_error":True,"content":[{"type":"text","text":exc.message}]}
         else:
-            arguments = self.arguments(name, payload["arguments"])
+            arguments = self.arguments(name, request_arguments)
         started = time.monotonic()
         success = False
         sources = []
         error = None
         model_input_bytes = None
+        count_binding = None
+        staged_page = None
+        aggregate_refused = False
+        count_metadata = {}
         result = {"is_error": True, "content": [{"type": "text", "text": "工具调用未完成"}]}
         recheck = None
         try:
             self.active(run_id)
+            export_revision = export.check(runtime) if export is not None else None
             automatic = runtime.check_tool(tool_name, arguments)
             # Business MCP grants authorize use, not absence of confirmation.
             # The selected session mode and current read-only certificate are
@@ -320,11 +371,15 @@ class HarnessToolBridge:
             review_required = service.model_approval.requires_review(runtime.conversation_id, tool_name)
             dual = service.high_risk_approval.requires_dual(run, tool_name, arguments)
             session_decision = None if automatic or review_required or dual else automatic_decision(service, run, tool_name)
+            if export is not None:
+                session_decision = None
             # This is an attempt before approval, not completed business
             # routing or scope enforcement. Report evidence after completion.
             await runtime.emit("run.stage", {"stage": "tool", "tool_name": tool_name})
             await runtime.emit("tool.started", {"tool_call_id": event_id, "tool_name": tool_name,
                                "arguments": public_tool_arguments(tool_name, arguments), "requires_approval": not (automatic or session_decision) or review_required or dual,
+                               **({"source_alias": private_display_option.CANONICAL} if button_lookup else {}),
+                               **({"restored_plan_fields": ["include_total"]} if request_arguments is not payload["arguments"] else {}),
                                "dispatch_tracked": True})
             review = await service.model_approval.review(run, tool_name, arguments)
             def schedule_approval_guard():
@@ -339,6 +394,8 @@ class HarnessToolBridge:
             # An approval authorizes this exact operation only. It never makes
             # a revoked account, changed policy, or cancelled run executable.
             self.active(run_id)
+            if button_lookup:
+                button_lookup.check(runtime)
             runtime.check_tool(tool_name, arguments)
             self.unchanged_policy(policies)
             if not allowed:
@@ -352,6 +409,12 @@ class HarnessToolBridge:
                     service, run_id=run_id, tool_call_id=host_call_id, tool_name=tool_name,
                     arguments=arguments, receipt=allowed)
             def recheck():
+                if export is not None and export.check(runtime) != export_revision:
+                    raise AppError(409, "ERP_EXPORT_CHANGED", "导出期间业务连接已变更，本次导出已停止")
+                if export_page is not None:
+                    export_page[0]()
+                if button_lookup:
+                    button_lookup.check(runtime)
                 runtime.check_tool(tool_name, arguments)
                 self.unchanged_policy(policies)
                 if business:
@@ -382,8 +445,46 @@ class HarnessToolBridge:
             elif name in harness_schedule.READ_NAMES:
                 receipt=await asyncio.to_thread(harness_schedule.read,runtime,run_id,name,arguments,recheck)
                 result={"content":[{"type":"text","text":json.dumps(receipt,ensure_ascii=False)}]}
+            elif export is not None:
+                async def query_page(query, capture):
+                    inner_id = "export-" + uid()
+                    try:
+                        page = await self.invoke({**payload, "callId": inner_id, "toolName": export.source.name,
+                                                  "arguments": query}, export_page=(recheck, capture))
+                        if page.get("is_error") or page.get("isError"):
+                            message = next((v.get("text") for v in page.get("content",[]) if v.get("type")=="text"), None)
+                            raise AppError(422, "ERP_EXPORT_PAGE_FAILED", message or "查询这页明细失败")
+                        self.response_guards[(run_id, inner_id)]()
+                    finally:
+                        self.response_guards.pop((run_id, inner_id), None)
+                async def publish_file(name, path):
+                    def publish():
+                        conversation = service.require("conversations", runtime.conversation_id)
+                        file = service._publish_artifact(conversation, run_id, name, path.read_bytes(), recheck=recheck)
+                        return file["id"] if file else None
+                    return await offload_write(publish)
+                staging = service.settings.data_dir / "export-staging"
+                try:
+                    file = await private_detail_export.execute(arguments, staging, recheck, query_page, publish_file,
+                                                               max_file_bytes=service.settings.upload_max_bytes)
+                except asyncio.TimeoutError:
+                    raise AppError(504, "ERP_EXPORT_TIMEOUT", "导出超时，请缩小筛选范围") from None
+                result = {"content": [{"type":"text","text":json.dumps(file,ensure_ascii=False)}]}
+            elif name == private_metric_batch.NAME:
+                result = self.metric_batch.execute(run_id, arguments, self.business_tools)
             elif business:
-                result = await business.invoke(arguments, recheck)
+                if business.server_tool in {"query", "describe"}:
+                    current = business.current()
+                    if current and isinstance(current.get("revision"), int):
+                        count_binding = (run_id, run["user_id"], business.connection_id, current["revision"])
+                if export_page is not None:
+                    result = await business.invoke(arguments, recheck, project_export_page=export_page[1])
+                elif batch_metric is not None:
+                    result = await business.invoke(arguments, recheck, observe_raw_scalar=batch_metric.observe_raw_scalar)
+                else:
+                    result = await business.invoke(arguments, recheck)
+                if button_lookup:
+                    result = private_display_option.count_result(arguments, result)
             else:
                 # The real host callId is unique and auditable; never synthesize
                 # run+tool identity for capability execution.  The approval
@@ -396,8 +497,28 @@ class HarnessToolBridge:
                     APPROVAL_ID.reset(approval_token)
                     TOOL_CALL_ID.reset(token)
             recheck()
+            page_result = None
+            if count_binding and export_page is None and business.server_tool == "query" and not result.get("is_error") and not result.get("isError"):
+                if business.current().get("revision") == count_binding[-1]:
+                    page_result = self.paged_counts.observe(count_binding, arguments, result, event_id)
+                else:
+                    self.paged_counts.cancel(count_binding)
             if not result.get("is_error") and not result.get("isError"):
-                if business:
+                if export_page is not None:
+                    count_metadata["detail_export_page"] = result["structuredContent"]
+                    model_input_bytes = enforce_model_result_budget(result)
+                elif page_result is not None:
+                    message, count_metadata, staged_page = page_result
+                    if count_metadata:
+                        count_metadata["paged_count_receipt"].update(
+                            connection_id=business.connection_id, connection_revision=count_binding[-1],
+                            run_id=run_id)
+                    # Only the host count and continuation are sent to the model.
+                    # The successful business operation has already passed its own
+                    # approval, route checks and raw transport budgets.
+                    result = {"content": [{"type": "text", "text": message}]}
+                    model_input_bytes = enforce_model_result_budget(result)
+                elif business:
                     # Also guard injected/custom adapters, before source registration.
                     enforce_model_result_budget(result)
                     registered = service.evidence.register_mcp(run_id, business.connection_id, result, tool_name=business.server_tool)
@@ -435,6 +556,12 @@ class HarnessToolBridge:
             raise
         except AppError as exc:
             error = {"error_code": exc.code, "error_message": exc.message}
+            if isinstance(exc, MCPUpstreamToolError):
+                error.update(exc.public_receipt())
+            if business and business.server_tool == "query":
+                self.paged_counts.cancel_connection(run_id, business.connection_id)
+                aggregate_refused = (count_binding is not None and isinstance(exc, MCPUpstreamToolError)
+                                     and exc.upstream_code == "QUERY_NOT_SUPPORTED")
             result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
         finally:
             # Failure to persist completion also fails the RPC; the child must
@@ -446,7 +573,11 @@ class HarnessToolBridge:
                 try:
                     with service.db.lock:
                         recheck()
+                        if ((count_metadata or staged_page is not None) and
+                                business.current().get("revision") != count_binding[-1]):
+                            raise AppError(409, "MCP_RESULT_STALE", "业务连接版本已变化，分页统计无效")
                 except AppError as exc:
+                    self.paged_counts.cancel(count_binding)
                     success, sources = False, []
                     error = {"error_code": exc.code, "error_message": exc.message}
                     result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
@@ -455,14 +586,33 @@ class HarnessToolBridge:
                                **({"_expected_tool_call_id": call_id} if success else {}),
                                "success": success, "duration_ms": round((time.monotonic() - started) * 1000),
                                **(error or {}),
+                               **(self.metric_batch.completion_metadata(arguments["operation"], result["structuredContent"])
+                                  if success and name == private_metric_batch.NAME else {}),
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
                                **result_fact_metadata(success, locals().get("result"), sources,
-                                                      locals().get("arguments") if business and business.server_tool == "query" else None)})
+                                                      locals().get("arguments") if business and business.server_tool == "query" else None),
+                               **(count_metadata if success else {})})
         with service.db.lock:
             try:
                 if success:
                     recheck()
                 self.active(run_id)
             except AppError as exc:
+                self.paged_counts.cancel(count_binding)
+                if batch_metric is not None:
+                    self.metric_batch.finish_call(batch_metric, False, None)
                 return self.discard(run_id, event_id, tool_name, exc)
+            if success:
+                self.paged_counts.commit(count_binding, staged_page)
+                if count_binding and business.server_tool == "describe" and business.current().get("revision") == count_binding[-1]:
+                    self.paged_counts.remember(count_binding, arguments, result)
+            elif aggregate_refused and business.current().get("revision") == count_binding[-1]:
+                notice = self.paged_counts.refused(count_binding, arguments, event_id, business.arguments)
+                if notice:
+                    result["content"].append({"type": "text", "text": notice})
+            elif staged_page is not None:
+                self.paged_counts.cancel(count_binding)
+            if batch_metric is not None:
+                self.metric_batch.finish_call(batch_metric, success, result,
+                    approval_denied=(error or {}).get("error_code") == "HARNESS_APPROVAL_DENIED")
             return result
