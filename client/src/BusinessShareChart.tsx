@@ -8,7 +8,7 @@ const number = new Intl.NumberFormat('zh-CN');
 const proportion = new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:2});
 const compact = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
 const percent = (value: number,total: number) => value > 0 && value/total < 0.00005 ? '<0.01%'
-  : value < total && value/total > 0.99995 ? '>99.99%' : proportion.format(value/total);
+  : value < total && value/total >= 0.99995 ? '>99.99%' : proportion.format(value/total);
 
 export function BusinessShareChart({data}:{data: GroupCounts}) {
   const titleId = useId();
