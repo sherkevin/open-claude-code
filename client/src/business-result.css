@@ -52,3 +52,23 @@
 .br-business-notice{margin:12px 0;padding:14px 16px;border:1px solid var(--line,#dce3eb);border-radius:8px;color:var(--ink,#182838);background:var(--paper,#f6f8fa);line-height:1.6}.br-business-notice p{margin:5px 0;font-size:14px}.br-business-notice small{font-size:12px;color:var(--muted,#68798a)}
 
 .br-dataset-description{min-width:0;overflow-wrap:anywhere}.br-dataset-description .br-table-scroll{margin:8px 0}.br-dataset-description tbody th{position:static}
+
+/* Result presentation only; data, source status, chart eligibility and export semantics stay intact. */
+.zhixing-theme .business-result.br-object-result{border-radius:13px;border-color:color-mix(in srgb,var(--line) 70%,#4c87a9);border-top:3px solid #377ca3;box-shadow:0 6px 20px #163d5a0c}
+.br-object-result .business-result-heading{padding:18px 20px 13px;background:color-mix(in srgb,var(--white) 91%,#7da6c8);border-bottom:1px solid var(--line);margin-bottom:12px}
+.br-object-result .br-eyebrow{color:var(--brand);font-weight:650}
+.br-object-result .business-result-heading h3{font-size:19px;font-weight:650;margin-bottom:3px}
+.br-object-result .br-coverage{padding:8px 12px;margin:9px 20px 13px;background:var(--paper);border-radius:7px;line-height:1.65}
+.br-object-result .br-object{border-radius:10px;background:var(--white);box-shadow:0 2px 9px #163d5a08}
+.br-object-result .br-object dd.br-number{font-size:24px;font-weight:650;color:var(--brand);line-height:1.35}
+.br-object-result .br-table-scroll{border-radius:9px}
+.br-object-result th{background:color-mix(in srgb,var(--paper) 84%,#94b3d0)}
+.br-object-result tbody tr:nth-child(even){background:color-mix(in srgb,var(--white) 94%,var(--paper))}
+.br-object-result .br-toolbar{padding-top:8px}
+.br-object-result .br-tabs{border-radius:8px}
+.br-object-result .br-evidence{margin:0 20px 12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:0 13px}
+.br-object-result .br-evidence>summary{font-weight:600;color:var(--brand)}
+.br-object-result .br-evidence-scope{gap:10px 18px}
+.br-object-result .br-evidence-scope>div{min-width:0;border-bottom:1px solid var(--line);padding-bottom:7px}
+.br-object-result .br-footer{background:var(--paper)}
+@media(max-width:600px){.br-object-result .business-result-heading{padding:14px}.br-object-result .business-result-heading h3{font-size:17px}.br-object-result .br-coverage,.br-object-result .br-evidence{margin-left:14px;margin-right:14px}.br-object-result .br-evidence{padding:0 10px}.br-object-result .br-object dd.br-number{font-size:21px}}

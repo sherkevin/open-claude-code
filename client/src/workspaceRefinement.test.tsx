@@ -105,6 +105,25 @@ describe('workspace real state and access boundaries', () => {
     expect(html).not.toContain('停用助手');
   });
 
+  it('shows editable business examples and real binding counts only for the selected authorized assistant', () => {
+    const html = render({ onStart: () => {}, assistants: [{...assistant, skill_ids:['one','two']}] });
+    expect(html).toContain('常用业务场景');
+    expect(html).toContain('当前助手：采购助手');
+    expect(html).toContain('业务查询');
+    expect(html).toContain('统计与图表');
+    expect(html).toContain('业务报表');
+    expect(html).toContain('手册与知识');
+    expect(html).toContain('配置数量，不代表所有业务已授权或可用');
+    const missing = render({ onStart: () => {}, defaultAssistantId:'revoked' });
+    expect(missing).not.toContain('wr-quick-card');
+    const empty = render({onStart: () => {}, assistants:[{...assistant, connections:[], knowledge_base_ids:[]}]});
+    expect(empty).not.toContain('wr-quick-card');
+    const restricted = render({onStart: () => {}, canReadKnowledge:false});
+    expect(restricted).not.toContain('手册与知识');
+    expect(restricted).toContain('业务查询');
+    expect(render({canCreate:false,onStart:() => {}})).not.toContain('wr-quick-card');
+  });
+
   it('labels configured bindings as configuration, without claiming connection success', () => {
     const html = render();
     expect(html).toContain('已配置 1 个 MCP');

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ArrowRight, ArrowUpRight, BookOpen, Clock3, Layers3, MessageSquare, Network, RefreshCw, Sparkles } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { ArrowRight, ArrowUpRight, BarChart3, BookOpen, Clock3, Database, FileSpreadsheet, Layers3, MessageSquare, Network, RefreshCw, Sparkles } from 'lucide-react';
 import type { Assistant, Connection, Conversation } from './types';
 import { errorText, timeText } from './api';
 import { codexPhaseLabels, isLiveCodexPhase, useWorkspaceCodexPhases } from './useWorkspaceCodexPhases';
@@ -82,9 +82,10 @@ export function defaultConversationAssistant(assistants: Assistant[], preferredI
 
 export default function WorkspacePage({
   assistants, conversations, defaultAssistantId, onSaveDefault, assistantsRead = readyRead, conversationsRead = readyRead, onReload, onAssistant, onConversation, onNew, onStart, onEngineering, onNavigate,
-  starting = false, startingEngineering = false, canCreate = true, canManage = true, canReadSessions = true, codexEnabled = false,
+  starting = false, startingEngineering = false, canCreate = true, canManage = true, canReadSessions = true, canReadKnowledge = true, codexEnabled = false,
 }: Props) {
   const [question, setQuestion] = useState('');
+  const questionRef = useRef<HTMLTextAreaElement>(null);
   const [assistantId, setAssistantId] = useState('');
   const available = assistants.filter(assistant => assistant.enabled);
   const requestedId = assistantId || defaultAssistantId;
@@ -115,6 +116,23 @@ export default function WorkspacePage({
   const assistantNames = new Map(assistants.map(assistant => [assistant.id, assistant.name]));
   const canAsk = canCreate && Boolean(onStart || (codexEnabled && onEngineering)) && available.length > 0;
   const today = new Date();
+  const businessPrompts = Boolean(canAsk && onStart && selectedAssistant && !selectionUnavailable && selectedAssistant.connections.some(binding => binding.allowed_tools.length > 0));
+  const knowledgePrompts = Boolean(canAsk && onStart && selectedAssistant && !selectionUnavailable && canReadKnowledge && selectedAssistant.knowledge_base_ids?.length);
+  const quickPrompts = [
+    ...(businessPrompts ? [
+      { title: '业务查询', detail: '查数据、核数量、追溯查询依据', prompt: '请根据当前已授权的数据，查询库房目录，并说明查询范围和记录数。', Icon: Database, tone: 'data' },
+      { title: '统计与图表', detail: '按状态分组，直观对比业务指标', prompt: '请按状态分类统计设备档案记录数，展示表格和适用的图表，并说明统计口径。', Icon: BarChart3, tone: 'analysis' },
+      { title: '业务报表', detail: '整理当前结果，按需导出报表', prompt: '请查询已授权的采购订单统计，整理成表格，注明筛选范围和数据时间。', Icon: FileSpreadsheet, tone: 'report' },
+    ] : []),
+    ...(knowledgePrompts ? [
+      { title: '手册与知识', detail: '查找操作步骤，核对引用原件', prompt: '请在当前已授权的业务手册中查找操作说明，给出具体步骤和可核对的出处。', Icon: BookOpen, tone: 'knowledge' },
+    ] : []),
+  ];
+  function choosePrompt(prompt: string) {
+    if (starting || selectionUnavailable) return;
+    setQuestion(previous => previous.trim() ? previous + '\n' + prompt : prompt);
+    questionRef.current?.focus();
+  }
 
   return <div className="workspace-page wr-workspace">
     <header className="wr-topbar">
@@ -122,8 +140,19 @@ export default function WorkspacePage({
       <time dateTime={today.toISOString()}>{new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }).format(today)}</time>
     </header>
     <div className="wr-content">
-      <header className="wr-heading">
-        <div><h1>业务工作台</h1><p>{canCreate ? '提出问题，或继续最近的工作。' : '查看可用助手与最近的工作。'}</p></div>
+      <header className={quickPrompts.length ? 'wr-heading wr-business-hero' : 'wr-heading'}>
+        <div className="wr-hero-copy">
+          {quickPrompts.length > 0 && <span className="wr-hero-kicker"><Sparkles size={15} aria-hidden="true"/>智能业务助手</span>}
+          <h1>业务工作台</h1>
+          <p>{quickPrompts.length ? '从一个业务问题开始，查数据、做分析、找依据。' : canCreate ? '提出问题，或继续最近的工作。' : '查看可用助手与最近的工作。'}</p>
+          {quickPrompts.length > 0 && <span className="wr-hero-assistant"><Layers3 size={15} aria-hidden="true"/>当前助手：{selectedAssistant?.name}</span>}
+        </div>
+        {quickPrompts.length > 0 && selectedAssistant && <div className="wr-hero-bindings" aria-label="当前助手配置">
+          <div><Network size={17} aria-hidden="true"/><strong>{selectedAssistant.connections.length}</strong><span>已配置连接</span></div>
+          <div><BookOpen size={17} aria-hidden="true"/><strong>{selectedAssistant.knowledge_base_ids?.length || 0}</strong><span>绑定知识库</span></div>
+          <div><Sparkles size={17} aria-hidden="true"/><strong>{selectedAssistant.skill_ids?.length || 0}</strong><span>绑定技能</span></div>
+          <small>配置数量，不代表所有业务已授权或可用</small>
+        </div>}
       </header>
 
       {canAsk && <section className="wr-question-panel" aria-labelledby="wr-question-heading">
@@ -133,7 +162,7 @@ export default function WorkspacePage({
           if (!starting && question.trim() && selectedAssistant) onStart?.(question.trim(), selectedAssistant);
         }}>
           <label className="wr-sr-only" htmlFor="wr-question">业务问题</label>
-          <textarea id="wr-question" rows={1} value={question} readOnly={starting} onChange={event => setQuestion(event.target.value)} placeholder="输入业务问题，或描述需要查阅的资料"/>
+          <textarea ref={questionRef} id="wr-question" rows={1} value={question} readOnly={starting} onChange={event => setQuestion(event.target.value)} placeholder="输入业务问题，或描述需要查阅的资料"/>
           <div className="wr-question-footer">
             <label className="wr-assistant-select"><Layers3 size={16}/><span className="wr-sr-only">使用助手</span><select value={selectedAssistant?.id || requestedId || ''} disabled={starting || savingDefault} onChange={event => setAssistantId(event.target.value)}>
               {selectionUnavailable && <option value={requestedId} disabled>原助手已不可用，请重新选择</option>}
@@ -149,6 +178,15 @@ export default function WorkspacePage({
             {onStart && <Button type="submit" busy={starting && !startingEngineering} disabled={starting || !question.trim() || selectionUnavailable}>{starting && !startingEngineering ? '正在发送' : '发送'}<ArrowRight size={16}/></Button>}
           </div>
         </form>
+      </section>}
+
+      {quickPrompts.length > 0 && <section className="wr-quick-section" aria-labelledby="wr-quick-heading">
+        <div className="wr-quick-heading"><h2 id="wr-quick-heading">常用业务场景</h2><span>选择示例填入提问框，按实际权限调整后发送</span></div>
+        <div className="wr-quick-grid">{quickPrompts.map(({title, detail, prompt, Icon, tone}) => <button type="button" key={title} className="wr-quick-card" data-tone={tone} disabled={starting || selectionUnavailable} onClick={() => choosePrompt(prompt)}>
+          <span className="wr-quick-icon"><Icon size={21} aria-hidden="true"/></span>
+          <span className="wr-quick-copy"><strong>{title}</strong><small>{detail}</small></span>
+          <ArrowUpRight size={17} className="wr-quick-arrow" aria-hidden="true"/>
+        </button>)}</div>
       </section>}
 
       <div className="wr-overview wr-overview-full">
