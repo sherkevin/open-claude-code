@@ -19,7 +19,6 @@ from test_api import PASSWORD, client, configured, login, poll  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMITTED_SKILL = ROOT / "examples" / "huawi-parity-readonly" / "SKILL.md"
-OPTIONAL_MARKER = "受限通用规则候选"
 
 # Stand-in for the account owner's approved basic rules.  It is deliberately
 # distinct from the optional Skill body so the test can prove the two channels
@@ -293,7 +292,8 @@ def test_core_instructions_are_effective_and_optional_skill_is_never_implicit(cl
     assert [item["id"] for item in snapshots] == [skill["id"]]
     assert snapshots[0]["name"] == "huawi-parity-readonly"
     assert snapshots[0]["revision"] == 1
-    assert OPTIONAL_MARKER in snapshots[0]["instructions"]
+    # Customer-facing copy can change; the full imported body must remain exact.
+    assert skill["instructions"] and snapshots[0]["instructions"] == skill["instructions"]
     assert CORE_MARKER not in snapshots[0]["instructions"]
     assert json.loads(second_run["capability_snapshot"])["instructions"] == CORE_INSTRUCTIONS
     second_messages = client.get(
