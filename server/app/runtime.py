@@ -2465,7 +2465,7 @@ class RunManager:
             answer_text = message["text"]
             if status == "succeeded":
                 from .business_facts import check_answer, conflict_answer
-                from .business_results import oversized_only_reply
+                from .business_results import oversized_only_reply, uncertain_write_reply
                 run_events = self.service.db.events(run_id, 0)
                 failure_reply = oversized_only_reply(run_events)
                 if failure_reply:
@@ -2476,6 +2476,21 @@ class RunManager:
                     answer_text = failure_reply
                     status, error_code = "failed", "MCP_RESULT_TOO_LARGE"
                     error = "业务数据超过处理上限，本次未取得可用结果。"
+                if not failure_reply:
+                    # A successful model answer cannot describe an approved
+                    # write whose receipt was lost. Keep the host's uncertain
+                    # outcome as the final reply so no retry is suggested.
+                    uncertain = [event for event in run_events
+                                 if event["type"] == "tool.completed"
+                                 and event["data"].get("outcome_uncertain") is True]
+                    if uncertain:
+                        failure_reply = uncertain_write_reply()
+                        self.service.db.event(run_id, "business.outcome_uncertain", {
+                            "original_answer": answer_text, "replacement": failure_reply,
+                            "tool_call_ids": [event["data"].get("tool_call_id") for event in uncertain][:20],
+                            "policy": "approved_write_receipt_unknown",
+                        })
+                        answer_text = failure_reply
                 business_results = []
                 for event in run_events:
                     data = event["data"]

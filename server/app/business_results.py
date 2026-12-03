@@ -28,12 +28,24 @@ def oversized_only_reply(events):
         and isinstance(data.get("tool_name"), str)
         and data["tool_name"].startswith("mcp__")
         and data.get("error_code") == "MCP_RESULT_TOO_LARGE"
+        and data.get("outcome_uncertain") is not True
         for data in completed
     ):
         return None
     return ("本次查询返回的数据超出处理上限，未取得可用业务结果。"
             "需要业务系统先过滤或聚合数据，再重新查询。"
             "本次未计算金额、记录数，也未确认数据完整性。")
+
+
+def uncertain_write_reply():
+    """Fixed answer for an approved write whose receipt was not obtained.
+
+    The same transport error also covers a request that committed and lost its
+    reply, so neither the model nor the host may claim it did or did not run.
+    """
+    return ("本次已批准的业务写入未取得确定回执：该操作可能已经生效，也可能没有生效。"
+            "请先在业务系统中核实对应记录；在核实前不要直接重新提交。"
+            "平台不会自动重试，也不能确认这次写入成功或失败。")
 
 
 def answer_fact_digest(projection):
