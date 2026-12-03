@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.config import PROVIDER_KEYS, Settings
 from app.main import create_app
+from app.run_recovery import recovery_view
 from harness_mcp_fixture import local_mcp_server, local_model_server
 from test_api import PASSWORD, login, send
 from test_harness_real_runtime import SUBAGENT_ROLE_ISOLATED_TOOLS, child_request, wait_run
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.skipif(
     reason="requires explicitly installed pinned Harness runtime",
 )
 
-GRANTED = ["read_assets", "read_failure", "update_asset", "delete_asset"]
+GRANTED = ["read_assets", "read_failure", "update_asset", "delete_asset", "query", "describe", "call"]
 READ_ARGUMENTS = {"query": "泵 R-17 \"压力\"", "filters": {
     "asset_ids": ["R-17", "R-18"], "range": {"min": 0, "max": 7.5},
     "include_inactive": False, "metadata": None}, "limit": 2}
@@ -97,9 +98,9 @@ def mcp_app(tmp_path, monkeypatch, local_model_server, local_mcp_server, record_
         def alias(raw_name):
             return "external_" + hashlib.sha256(canonical(raw_name).encode()).hexdigest()[:32]
 
-        def run(case, tool, arguments):
+        def run(case, tool, arguments, *, conversation_id=cid):
             model.actions[case] = (alias(tool), arguments)
-            run_id = send(client, cid, case, f"real-mcp-{time.monotonic_ns()}")["run_id"]
+            run_id = send(client, conversation_id, case, f"real-mcp-{time.monotonic_ns()}")["run_id"]
             run_ids.append(run_id)
             return run_id
 
@@ -275,6 +276,69 @@ def test_real_mcp_granted_tools_full_arguments_sources_and_failure(mcp_app):
     completed(env, ungranted)
     assert len(env.mcp.calls) == 2
     assert not env.service.db.all("SELECT id FROM evidence_sources WHERE run_id=?", (ungranted,))
+
+
+@pytest.mark.parametrize("tool", ["query", "describe"])
+def test_real_mcp_invalid_read_can_retry_only_after_exact_approval(mcp_app, tool):
+    env = mcp_app
+    env.service.create_user({"username": "schema-reader", "display_name": "Fixture Reader",
+                             "password": PASSWORD, "role": "member"})
+    login(env.client, "schema-reader")
+    conversation = env.client.post("/api/v1/conversations", json={
+        "assistant_id": env.assistant["id"], "permission_mode": "manual",
+    })
+    assert conversation.status_code == 201, conversation.text
+    invalid = "synthetic-invalid-input-must-stay-out-of-the-receipt"
+    correct = {"dataset": "assets"}
+    reason = "未提交审批，也未发往业务系统"
+    env.model.failure_actions[reason] = (env.alias(tool), correct)
+    discovery_requests = len(env.mcp.authenticated)
+
+    run = env.run("MCP_CASE_INVALID_READ", tool, {"dataset": invalid}, conversation_id=conversation.json()["id"])
+    pending = wait_run(env.client, run, {"awaiting_approval", "succeeded"})
+    result, = [block for block in env.model.requests[1]["messages"][-1]["content"] if block["type"] == "tool_result"]
+    assert result["is_error"] is True and reason in json.dumps(result, ensure_ascii=False), result
+    assert invalid not in json.dumps(result) and "dataset" not in json.dumps(result)
+    assert pending["status"] == "awaiting_approval" and len(pending["approvals"]) == 1
+    row, = pending["approvals"]
+    assert row["tool_name"] == env.canonical(tool)
+    rejection, = tool_events(env, run, "tool.completed")
+    assert rejection["success"] is False and rejection["error_code"] == "HARNESS_ARGUMENTS_INVALID"
+    assert rejection["error_stage"] == "argument_validation" and reason in rejection["error_message"]
+    assert invalid not in json.dumps(rejection) and '"pattern"' not in json.dumps(rejection) and "arguments" not in rejection
+    assert "dataset" not in rejection["error_message"]
+    trace = env.client.get(f"/api/v1/runs/{run}/trace")
+    assert trace.status_code == 200 and rejection in [
+        item["data"] for item in trace.json()["events"] if item["type"] == "tool.completed"
+    ]
+    assert row["arguments"] == correct
+    assert len(env.service.db.all("SELECT id FROM approvals WHERE run_id=?", (run,))) == 1
+    started, = tool_events(env, run, "tool.started")
+    assert started["arguments"] == correct and started["tool_call_id"] != rejection["tool_call_id"]
+    assert len(env.mcp.authenticated) == discovery_requests and not env.mcp.calls
+    assert not tool_events(env, run, "tool.dispatched")
+    terminal_run = {**env.service.require("runs", run), "status": "failed"}
+    assert recovery_view(env.service, terminal_run)["mode"] == "retry"
+
+    decide(env, row, "allow")
+    completed(env, run)
+    assert env.mcp.calls == [{"tool": tool, "arguments": correct}]
+    dispatched, = tool_events(env, run, "tool.dispatched")
+    rejected, successful = tool_events(env, run, "tool.completed")
+    assert rejected == rejection and successful["success"] is True
+    assert successful["tool_call_id"] == dispatched["tool_call_id"] == started["tool_call_id"]
+
+
+def test_real_mcp_invalid_call_stays_denied_without_read_validation_receipt(mcp_app):
+    env = mcp_app
+    discovery_requests = len(env.mcp.authenticated)
+    run = env.run("MCP_CASE_INVALID_CALL", "call", {"operation": "not-allowed"})
+    completed(env, run)
+    result, = [block for block in env.model.requests[1]["messages"][-1]["content"] if block["type"] == "tool_result"]
+    assert result["is_error"] is True and "Workspace operation denied" in json.dumps(result)
+    assert not env.service.db.all("SELECT id FROM approvals WHERE run_id=?", (run,))
+    assert len(env.mcp.authenticated) == discovery_requests and not env.mcp.calls
+    assert not tool_events(env, run, "tool.completed") and not tool_events(env, run, "tool.dispatched")
 
 
 def test_real_mcp_write_requires_exact_human_allow_and_deny(mcp_app):

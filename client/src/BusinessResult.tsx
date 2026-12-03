@@ -96,6 +96,8 @@ export function businessNoticesFromEvents(events: StreamEvent[], runId: string, 
   if (terminal && !['succeeded','failed'].includes(String(terminal.data.status))) return [];
   const discarded = new Set(scoped.filter(event => event.type === 'tool.discarded' && typeof event.data.tool_call_id === 'string').map(event => event.data.tool_call_id));
   const seen = new Set<number>();
+  const dispatched = new Set(scoped.filter(event => event.type === 'tool.dispatched' && typeof event.data.tool_call_id === 'string').map(event => event.data.tool_call_id));
+  let validationNoticeAdded = false;
   return scoped.filter(event => event.type === 'tool.completed' && (!terminal || event.id < terminal.id)).sort((a,b)=>a.id-b.id).flatMap(event => {
     if (seen.has(event.id) || event.data.subagent_child_id || discarded.has(event.data.tool_call_id)
         || event.data.business_result != null || event.data.count_receipt != null || event.data.matrix_receipt != null) return [];
@@ -107,6 +109,13 @@ export function businessNoticesFromEvents(events: StreamEvent[], runId: string, 
       if (detail) return [{eventId:event.id, title:'计数暂无法核验', detail:detail + ' 本次没有可核验的计数结果卡。'}];
     }
     if (event.data.success === false) {
+      if (event.data.error_code === 'HARNESS_ARGUMENTS_INVALID' && event.data.error_stage === 'argument_validation'
+          && typeof event.data.tool_call_id === 'string' && event.data.tool_call_id
+          && typeof event.data.tool_name === 'string' && /^mcp__c[0-9a-f]{32}__(query|describe)$/.test(event.data.tool_name)) {
+        if (validationNoticeAdded || dispatched.has(event.data.tool_call_id)) return [];
+        validationNoticeAdded = true;
+        return [{eventId:event.id, title:'有一次业务请求未发送', detail:'参数格式未通过检查。此请求在提交审批前结束，业务系统未收到该请求。'}];
+      }
       let detail = knownNotice(businessFailureLabels, event.data.error_code);
       const upstream = event.data.upstream_error;
       if (event.data.error_code === 'HARNESS_MCP_TOOL_ERROR' && object(upstream)) {

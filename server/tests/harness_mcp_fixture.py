@@ -8,11 +8,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from typing import Annotated
 
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 
 
 @pytest.fixture
@@ -42,6 +44,24 @@ def local_mcp_server():
         """Read synthetic asset records using complete structured filters."""
         called("read_assets", {"query": query, "filters": filters, "limit": limit})
         return source_payload()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    def query(dataset: Annotated[str, Field(pattern=r"^assets$")]) -> dict:
+        """Query the synthetic asset dataset."""
+        called("query", {"dataset": dataset})
+        return source_payload()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    def describe(dataset: Annotated[str, Field(pattern=r"^assets$")]) -> dict:
+        """Describe the synthetic asset dataset."""
+        called("describe", {"dataset": dataset})
+        return {"dataset": dataset}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False))
+    def call(operation: Annotated[str, Field(pattern=r"^update$")]) -> dict:
+        """Apply a synthetic operation only after host approval."""
+        called("call", {"operation": operation})
+        return {"updated": True}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False))
     def update_asset(record_id: str, changes: dict, options: dict) -> dict:
@@ -103,7 +123,7 @@ def local_mcp_server():
 @pytest.fixture
 def local_model_server():
     """Stream selected calls through actual Harness model HTTP handling."""
-    actions, requests = {}, []
+    actions, failure_actions, requests = {}, {}, []
     faults = {"disconnect_after_result": False, "overflow_after_result": False, "rate_limit_after_result": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -121,6 +141,9 @@ def local_model_server():
             result = next((item for item in blocks if item["type"] == "tool_result"), None)
             text = " ".join(item.get("text", "") for item in blocks)
             action = next((value for case, value in actions.items() if case in text), None)
+            if result and result.get("is_error") is True:
+                result_text = json.dumps(result, ensure_ascii=False)
+                action = next((value for case, value in failure_actions.items() if case in result_text), action)
             if result and not action and faults["rate_limit_after_result"] > 0:
                 faults["rate_limit_after_result"] -= 1
                 payload = json.dumps({"error": {"type": "rate_limit_error", "message": "synthetic model rate limit"}}).encode()
@@ -190,7 +213,8 @@ def local_model_server():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/v1", actions=actions, requests=requests, faults=faults)
+        yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/v1", actions=actions,
+                              failure_actions=failure_actions, requests=requests, faults=faults)
     finally:
         server.shutdown()
         server.server_close()

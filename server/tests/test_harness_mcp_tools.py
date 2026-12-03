@@ -25,6 +25,7 @@ from app.mcp_tools import (
     MCPTransportEvidence, bound_response, classify_mcp_failure, known_upstream_tool_error,
     tool_result_failure,
 )
+from app.run_recovery import recovery_view
 from app.runtime import SessionActor
 from app.security import AppError
 from app.service import Service
@@ -205,7 +206,9 @@ def review_fixture_connection(service, connection_id, owner, names=("read_record
 
 
 @pytest.fixture
-def system(tmp_path, monkeypatch, mcp_server):
+def system(tmp_path, monkeypatch, mcp_server, request):
+    read_tool = getattr(request, "param", "read_records")
+    mcp_server.tools[0]["name"] = read_tool
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
     service = Service(Settings(data_dir=tmp_path, provider_settings="", model="synthetic",
                                runtime_type="harness", approval_seconds=15, mcp_hosts=("127.0.0.1",)))
@@ -216,10 +219,10 @@ def system(tmp_path, monkeypatch, mcp_server):
     discovered = asyncio.run(service.test_connection(connection["id"], user=owner))
     assert discovered["status"] == "connected", discovered
     assert not mcp_server.calls, "Discovery must never execute a business operation"
-    review_fixture_connection(service, connection["id"], owner)
+    review_fixture_connection(service, connection["id"], owner, names=(read_tool,))
     assistant = service.save_assistant({"name": "Business MCP fixture", "connections": [{
-        "connection_id": connection["id"], "allowed_tools": ["read_records", "write_record"],
-        "auto_approved_tools": ["read_records"],
+        "connection_id": connection["id"], "allowed_tools": [read_tool, "write_record"],
+        "auto_approved_tools": [read_tool],
     }]}, user=owner)
     cid = service.create_conversation({"assistant_id": assistant["id"], "title": "Fixture", "permission_mode": "auto"}, owner)["id"]
     result, _ = service.prepare_run(cid, {"text": "Read the synthetic pressure", "file_ids": [],
@@ -591,6 +594,63 @@ def test_business_schema_rejects_ungranted_routing_fields_and_invalid_values(sys
 def test_business_unbound_discovered_tool_cannot_be_invoked(system):
     asyncio.run(assert_denied(system, request(system, "unbound_tool", {})))
     assert not system.server.calls
+
+
+@pytest.mark.parametrize("system", ["query"], indirect=True)
+@pytest.mark.parametrize("condition", ["route", "revoked", "inactive"])
+def test_invalid_query_keeps_route_and_authorization_denied(system, condition):
+    run_id = system.actor.current_run_id
+    bridge = system.runtime.bridge
+    payload = request(system, "query", {"limit": 4})
+    if condition == "route":
+        bridge.business_tools[payload["toolName"]].route["url"] = "http://not-on-allowlist.invalid/mcp"
+    elif condition == "revoked":
+        system.service.save_assistant({"connections": []}, system.assistant["id"], user=system.owner)
+    else:
+        system.service.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (run_id,))
+
+    before = list(system.server.methods)
+    with pytest.raises(AppError) as denied:
+        asyncio.run(bridge.invoke(payload))
+    assert denied.value.code == {
+        "route": "MCP_HOST_NOT_ALLOWED", "revoked": "CONFIG_CHANGED", "inactive": "HARNESS_RUN_INACTIVE",
+    }[condition]
+    assert not any(e["type"] in {"tool.completed", "tool.dispatched"} for e in system.service.db.events(run_id, 0))
+    assert not system.service.db.all("SELECT id FROM approvals WHERE run_id=?", (run_id,))
+    assert system.server.methods == before and not system.server.calls
+
+
+@pytest.mark.parametrize("system", ["query"], indirect=True)
+def test_invalid_query_rechecks_grant_before_receipt_and_result_handoff(system, monkeypatch):
+    from app import harness_tools
+
+    run_id = system.actor.current_run_id
+    runtime = system.runtime
+    payload = request(system, "query", {"limit": 4})
+    emit = runtime.emit
+
+    async def revoke_before_emit(kind, data):
+        assert kind == "tool.completed"
+        system.service.save_assistant({"connections": []}, system.assistant["id"], user=system.owner)
+        await emit(kind, data)
+
+    model_results = []
+    before = list(system.server.methods)
+    monkeypatch.setattr(runtime, "emit", revoke_before_emit)
+    monkeypatch.setattr(harness_tools, "bounded_respond", lambda _client, _request, result: model_results.append(result))
+    result = asyncio.run(runtime.bridge.invoke(payload))
+    runtime.bridge.respond(None, 1, payload, result, run_id)
+
+    events = system.service.db.events(run_id, 0)
+    assert not any(e["type"] in {"tool.completed", "tool.dispatched"} for e in events)
+    discards = [e["data"] for e in events if e["type"] == "tool.discarded"]
+    assert len(discards) == 2 and discards[0] == discards[1]
+    assert discards[0]["error_code"] == "CONFIG_CHANGED" and discards[0]["tool_name"] == canonical(system, "query")
+    assert discards[0]["error_stage"] == "argument_validation"
+    assert model_results == [{"is_error": True, "content": [{"type": "text", "text": discards[0]["error_message"]}]}]
+    assert system.server.methods == before and not system.server.calls
+    terminal_run = {**system.service.require("runs", run_id), "status": "failed"}
+    assert recovery_view(system.service, terminal_run)["mode"] == "retry"
 
 
 @pytest.mark.parametrize("change", ["remote_schema", "saved_tools"])

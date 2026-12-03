@@ -41,3 +41,32 @@ def test_restart_interrupts_without_replaying(configured, stage, dispatched):
             assert approval == {"status": "expired", "decision_source": "restart"}
         assert "run.completed" in client.get(f"/api/v1/runs/{run['id']}/events").text
         assert client.get(f"/api/v1/conversations/{cid}").json()["active_run_id"] is None
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("valid", "retry"), ("dispatched", "answer_only"),
+    ("wrong_tool", "answer_only"), ("child", "answer_only"),
+    ("wrong_status", "answer_only"), ("missing_call", "answer_only"),
+])
+def test_validation_failure_never_overrides_possible_dispatch(variant, expected):
+    import json
+    from types import SimpleNamespace
+    from app.run_recovery import recovery_view
+    name = "mcp__c" + "a" * 32 + "__query"
+    data = {"tool_name": name, "tool_call_id": "fixture-call", "success": False,
+            "error_stage": "argument_validation", "error_code": "HARNESS_ARGUMENTS_INVALID"}
+    events = []
+    if variant == "dispatched":
+        events.append({"type": "tool.dispatched", "data": json.dumps({
+            "tool_name": name, "tool_call_id": "fixture-call", "read_only": False})})
+    elif variant == "wrong_tool":
+        data["tool_name"] = "mcp__c" + "a" * 32 + "__call"
+    elif variant == "child":
+        data["subagent_child_id"] = "fixture-child"
+    elif variant == "wrong_status":
+        data["success"] = None
+    elif variant == "missing_call":
+        data.pop("tool_call_id")
+    events.append({"type": "tool.completed", "data": json.dumps(data)})
+    service = SimpleNamespace(db=SimpleNamespace(all=lambda *_: events))
+    assert recovery_view(service, {"id": "run", "status": "failed"})["mode"] == expected

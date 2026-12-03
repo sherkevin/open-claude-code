@@ -32,7 +32,8 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
     settings = Settings(data_dir=tmp_path, provider_settings="", model="synthetic", runtime_type="harness",
                         approval_seconds=15, origins=("http://testserver",), mcp_hosts=("127.0.0.1",))
-    mcp_server.tools = [{"name": "query", "description": "Synthetic read", "inputSchema": {"type": "object"},
+    mcp_server.tools = [{"name": "query", "description": "Synthetic read", "inputSchema": {"type": "object",
+                         "properties": {"dataset": {"enum": ["ledger", "orders", "unapproved"]}}},
                          "annotations": {"readOnlyHint": True}}]
     app = create_app(settings, runtime_factory=FakeRuntime)
     markdown = (Path(__file__).resolve().parents[2] / "examples/huawi-metric-batch/SKILL.md").read_text()
@@ -124,6 +125,28 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [row["status"] for row in card["rows"]] == ["已取得", "未取齐", "未取齐"]
             assert [row["note"] for row in card["rows"]][1:] == ["查询未成功，未取得数值", "本次查询未获批准"]
         asyncio.run(scenario())
+
+        rt = prepare([])
+        async def invalid_planned_count():
+            invalid = query("outside_discovered_catalog")
+            plan = {"operation": "begin", "query_tool": alias,
+                    "metrics": [{"label": "Unsupported dataset", "query": invalid}]}
+            planned, = (await invoke(NAME, "invalid-plan", plan))["structuredContent"]["metrics"]
+            assert planned["status"] == "not_called"
+            previous_calls = len(mcp_server.calls)
+            result = await invoke(alias, "invalid-query", invalid)
+            assert result["is_error"] is True
+            events = service.db.events(actor.current_run_id, 0)
+            rejection, = [e["data"] for e in events if e["type"] == "tool.completed"
+                          and e["data"].get("error_code") == "HARNESS_ARGUMENTS_INVALID"]
+            assert rejection["error_stage"] == "argument_validation"
+            assert not service.db.all("SELECT id FROM approvals WHERE run_id=?", (actor.current_run_id,))
+            assert len(mcp_server.calls) == previous_calls
+            settled = (await invoke(NAME, "invalid-settle", {"operation": "settle"}))["structuredContent"]
+            metric, = settled["metrics"]
+            assert settled["complete"] is False and metric["status"] == "not_called"
+            assert "tool_call_id" not in metric and "value" not in metric
+        asyncio.run(invalid_planned_count())
 
         rt = prepare([])
         async def complete_batch():

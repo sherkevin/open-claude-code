@@ -265,7 +265,7 @@ class WorkspaceRuntime:
         except (OSError, ValueError, AppError):
             return []
 
-    def check_tool(self, tool, arguments):
+    def check_tool_configuration(self, tool):
         if self.config.get("recovery_only"):
             raise AppError(403, "RECOVERY_TOOLS_DISABLED", "继续整理上轮结果时不会执行工具")
         # Tool identity and deployment allowlisting are pure policy checks and
@@ -274,6 +274,9 @@ class WorkspaceRuntime:
         current = self.service.runtime_config(self.conversation_id)
         if current["fingerprint"] != self.config["fingerprint"]:
             raise AppError(403, "CONFIG_CHANGED", "助手配置已更改，请重新发送任务")
+
+    def check_tool(self, tool, arguments):
+        self.check_tool_configuration(tool)
         return self.service.authorize_tool(self.conversation_id, tool, arguments)
 
 
@@ -1558,9 +1561,11 @@ class SessionActor:
                         raise AppError(409, "HARNESS_RESULT_STALE", "工具结果不再属于当前执行器，迟到结果未发布。")
                     guard()
                 except AppError as exc:
+                    error_stage = getattr(guard, "error_stage", None)
                     self.service.db.event(expected or run_id, "tool.discarded", {
                         "tool_call_id": data.get("tool_call_id"), "tool_name": data.get("tool_name"),
-                        "success": False, "error_code": exc.code, "error_message": exc.message})
+                        "success": False, "error_code": exc.code, "error_message": exc.message,
+                        **({"error_stage": error_stage} if error_stage else {})})
                     return
             if kind == "tool.completed" and expected:
                 original = self.service.require("runs", expected)

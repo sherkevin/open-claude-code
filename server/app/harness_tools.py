@@ -22,8 +22,9 @@ from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
 from . import harness_schedule, manual_search, private_detail_export, private_display_option, private_metric_batch
 from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
+from .read_only_tools import require_eligible
 from .runtime import result_fact_metadata
-from .run_recovery import record_dispatch, require_tool_execution
+from .run_recovery import ARGUMENT_VALIDATION_STAGE, record_dispatch, require_tool_execution
 from .security import AppError, public_tool_arguments
 from .session_permissions import automatic_decision
 from .workspace_tools import APPROVAL_ID, TOOL_CALL_ID, build_workspace_tools
@@ -94,7 +95,7 @@ class HarnessToolBridge:
         self.paged_counts = PagedCounts()
         self.aging_currency = None
         self.response_guards = {}
-        self.child_call_events = {}
+        self.handoff_call_events = {}
 
     def definitions(self):
         if self.runtime.config.get("recovery_only"):
@@ -244,10 +245,10 @@ class HarnessToolBridge:
         if self.policy_snapshot() != expected:
             raise AppError(403, "HARNESS_APPROVAL_CHANGED", "审批策略已变化，请重新发送任务")
 
-    def discard(self, run_id, call_id, tool_name, error):
+    def discard(self, run_id, call_id, tool_name, error, *, error_stage=None):
         self.runtime.service.db.event(run_id, "tool.discarded", {
             "tool_call_id": call_id, "tool_name": tool_name, "success": False,
-            "error_code": error.code,
+            "error_code": error.code, **({"error_stage": error_stage} if error_stage else {}),
             **({"subagent_child_id": self.runtime.subagent_child_id}
                if self.inherited_names is not None else {"error_message": error.message})})
         return {"is_error": True, "content": [{"type": "text", "text": error.message}]}
@@ -261,13 +262,14 @@ class HarnessToolBridge:
         with self.runtime.service.db.lock:
             call_id = payload.get("callId")
             guard = self.response_guards.pop((run_id, call_id), None)
-            event_id, tool_name = self.child_call_events.pop(call_id, (call_id, payload.get("toolName")))
+            error_stage = getattr(guard, "error_stage", None)
+            event_id, tool_name = self.handoff_call_events.pop((run_id, call_id), (call_id, payload.get("toolName")))
             try:
                 if guard:
                     guard()
                 self.active(run_id)
             except AppError as exc:
-                result = self.discard(run_id, event_id, tool_name, exc)
+                result = self.discard(run_id, event_id, tool_name, exc, error_stage=error_stage)
                 # Even an error result can prompt the native model's next step.
                 # Cancellation owns transport shutdown after its children join.
                 if self.runtime.service.db.one(
@@ -277,11 +279,44 @@ class HarnessToolBridge:
             try:
                 bounded_respond(client, request_id, result)
             except AppError as exc:
-                self.discard(run_id, event_id, tool_name, exc)
+                self.discard(run_id, event_id, tool_name, exc, error_stage=error_stage)
                 raise
             currency = self.aging_currency
             if currency is not None and currency.run_id == run_id and guard:
                 currency.record(self.business_tools.get(payload["toolName"]), payload["arguments"], result)
+
+    async def reject_business_arguments(self, run_id, call_id, event_id, business):
+        runtime, tool_name = self.runtime, business.canonical_name
+        service = runtime.service
+        require_eligible(json.loads(business.stored_definition))
+
+        def recheck():
+            self.active(run_id)
+            runtime.check_tool_configuration(tool_name)
+            # Inspect the grant without treating the rejected input as an
+            # approvable operation. A corrected call checks its exact arguments.
+            service.inspect_business_tool_authorization(runtime.conversation_id, tool_name)
+            business.current()
+
+        recheck.error_stage = ARGUMENT_VALIDATION_STAGE
+        key = (run_id, call_id)
+        with service.db.lock:
+            recheck()
+            self.response_guards[key] = recheck
+            self.handoff_call_events[key] = (event_id, tool_name)
+        message = "业务工具参数不符合已声明的格式，未提交审批，也未发往业务系统。请检查已声明的参数格式后重试。"
+        try:
+            await runtime.emit("tool.completed", {
+                "tool_call_id": event_id, "tool_name": tool_name, "success": False,
+                "error_code": "HARNESS_ARGUMENTS_INVALID", "error_stage": ARGUMENT_VALIDATION_STAGE,
+                "error_message": message, "_expected_run_id": run_id, "_expected_tool_call_id": call_id,
+            })
+        except BaseException:
+            with service.db.lock:
+                self.response_guards.pop(key, None)
+                self.handoff_call_events.pop(key, None)
+            raise
+        return {"is_error": True, "content": [{"type": "text", "text": message}]}
 
     async def invoke(self, payload, *, export_page=None):
         runtime, service = self.runtime, self.runtime.service
@@ -319,7 +354,7 @@ class HarnessToolBridge:
             return {"is_error": True, "content": [{"type": "text", "text": CURRENCY_DENIED}]}
         event_id = uid()
         if child_id:
-            self.child_call_events[call_id] = (event_id, tool_name)
+            self.handoff_call_events[(run_id, call_id)] = (event_id, tool_name)
         if name in MEMORY_NAMES:
             try:
                 result = await self.memory.invoke(name, call_id, payload["arguments"], event_id=event_id)
@@ -332,8 +367,6 @@ class HarnessToolBridge:
         request_arguments = payload["arguments"]
         if business and self.metric_batch is not None:
             request_arguments = self.metric_batch.planned_count_arguments(run_id, payload["toolName"], request_arguments)
-        batch_metric = (self.metric_batch.register_call(run_id, name, request_arguments, event_id)
-                        if business and self.metric_batch is not None else None)
         schedule_proposal = None
         if name in {harness_schedule.NAME,harness_schedule.EDIT_NAME}:
             try:
@@ -353,7 +386,16 @@ class HarnessToolBridge:
             except AppError as exc:
                 return {"is_error":True,"content":[{"type":"text","text":exc.message}]}
         else:
-            arguments = self.arguments(name, request_arguments)
+            try:
+                arguments = self.arguments(name, request_arguments)
+            except AppError as exc:
+                if (exc.code != "HARNESS_ARGUMENTS_INVALID" or business is None
+                        or business.server_tool not in {"query", "describe"} or self.inherited_names is not None
+                        or runtime.subagent_child_id or button_lookup is not None or export_page is not None):
+                    raise
+                return await self.reject_business_arguments(run_id, call_id, event_id, business)
+        batch_metric = (self.metric_batch.register_call(run_id, name, arguments, event_id)
+                        if business and self.metric_batch is not None else None)
         started = time.monotonic()
         success = False
         sources = []

@@ -9,6 +9,7 @@ from .security import AppError
 
 
 RECOVERABLE = {"failed", "cancelled", "interrupted"}
+ARGUMENT_VALIDATION_STAGE = "argument_validation"
 READ_TOOLS = frozenset({
     "Read", "Glob", "Grep",
     *(f"mcp__workspace__{name}" for name in (
@@ -53,6 +54,7 @@ def recovery_view(service, run):
         "'tool.started','tool.dispatched','tool.completed','tool.discarded','memory.updated',"
         "'subagent.started','subagent.completed') ORDER BY id", (run["id"],))
     calls = {}
+    dispatched_keys = set()
     for index, row in enumerate(rows):
         kind, data = row["type"], json.loads(row["data"])
         if kind == "memory.updated":
@@ -70,12 +72,21 @@ def recovery_view(service, run):
         if kind == "tool.started" and data.get("dispatch_tracked") is True:
             call["state"] = "not_dispatched"
         elif kind == "tool.dispatched":
+            dispatched_keys.add(key)
             call["state"] = "unknown"
             call["read_only"] = data.get("read_only") is True
         elif kind == "tool.completed" and data.get("success") is True:
             # Memory approval stages a write. Only memory.updated confirms it.
             call["state"] = "unknown" if name == "mcp__workspace__memory_write" else "completed"
         elif kind == "tool.completed" and data.get("error_code") == "HARNESS_APPROVAL_DENIED" and call["state"] != "completed":
+            call["state"] = "not_dispatched"
+        elif (kind in {"tool.completed", "tool.discarded"} and data.get("error_stage") == ARGUMENT_VALIDATION_STAGE
+              and data.get("success") is False and not data.get("subagent_child_id")
+              and isinstance(data.get("tool_call_id"), str) and data["tool_call_id"]
+              and re.fullmatch(r"mcp__c[0-9a-f]{32}__(query|describe)", name)
+              and call["tool_name"] == name and key not in dispatched_keys
+              and call["state"] != "completed"):
+            # An actual dispatch receipt always wins over a validation marker.
             call["state"] = "not_dispatched"
     operations = [{key: value for key, value in call.items() if key != "read_only"}
                   for call in calls.values() if not call["read_only"] and call["state"] != "not_dispatched"]

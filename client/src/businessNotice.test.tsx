@@ -40,6 +40,28 @@ describe('bounded customer-visible business diagnostics', () => {
     expect(view({code: 'QUERY_NOT_SUPPORTED', request_id: 'PRIVATE_TEXT'})).not.toContain('PRIVATE_TEXT');
     expect(view({code: 'QUERY_NOT_SUPPORTED', request_id: requestId}, 'HARNESS_MCP_TOOL_FAILED')).not.toContain(requestId);
   });
+  it('shows a bounded notice for a rejected request before dispatch and preserves verified results', () => {
+    const rejected = {success:false,error_code:'HARNESS_ARGUMENTS_INVALID',error_stage:'argument_validation',
+      tool_name:'mcp__c'+'a'.repeat(32)+'__query',tool_call_id:'rejected-call',
+      error_message:'UNTRUSTED_TEXT',arguments:{field:'PRIVATE_REQUEST_DATA'}};
+    const failed = event(rejected);
+    const html = render([failed,event({...rejected,tool_call_id:'next-bad-call'},2)]);
+    expect(html).toContain('有一次业务请求未发送');
+    expect(html.match(/aria-label="有一次业务请求未发送"/g)).toHaveLength(1);
+    expect(html).toContain('业务系统未收到该请求');
+    expect(html).not.toContain('UNTRUSTED_TEXT');
+    expect(html).not.toContain('PRIVATE_REQUEST_DATA');
+    expect(resultsFromEvents([failed],'run-1')).toEqual([]);
+    expect(render([event({...rejected,tool_name:'mcp__workspace__query'})])).toBe('');
+    expect(render([event({...rejected,tool_name:'mcp__c'+'a'.repeat(32)+'__call'})])).toBe('');
+    expect(render([event({...rejected,error_stage:'dispatch'})])).toBe('');
+    expect(render([failed,event({tool_call_id:'rejected-call'},2,'run-1','tool.discarded')])).toBe('');
+    expect(render([event({tool_call_id:'rejected-call'},1,'run-1','tool.dispatched'),event(rejected,2)])).toBe('');
+    const verified = event({success:true,business_result:{schema_version:'business-result/v1',title:'已取得的查询',
+      columns:[{key:'count',label:'计数'}],rows:[{count:0}],warnings:[]}},2);
+    expect(render([failed,verified])).toContain('已取得的查询');
+    expect(resultsFromEvents([failed,verified],'run-1')).toHaveLength(1);
+  });
   it('rejects malformed, conflicting, child, foreign, discarded and late events', () => {
     const terminal=event({status:'succeeded'},8,'run-1','run.completed');
     const call=event({success:true, count_receipt_absence:absence(),tool_call_id:'discarded-call'},5);
