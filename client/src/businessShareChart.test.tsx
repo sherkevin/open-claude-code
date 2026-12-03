@@ -41,6 +41,12 @@ describe('composition of source-bound grouped record counts',()=>{
     const single=fixture([{Unit_Name:'<全部>',entries:4}]);
     expect(render([single.start,single.end])).toContain('&lt;全部&gt;，4 条，占 100%');
   });
+  it('does not round a partial group to 100% at the upper display boundary',()=>{
+    const {start,end}=fixture([{Unit_Name:'甲',entries:19999},{Unit_Name:'乙',entries:1}]);
+    const out=render([start,end]);
+    expect(out).toContain('甲，19,999 条，占 &gt;99.99%');
+    expect(out).not.toContain('甲，19,999 条，占 100%');
+  });
   it('uses full scope only with an explicit source-complete, untruncated first canonical result',()=>{
     const {start,end,card}=fixture();
     for(const [expected,patch] of [[true,{complete:true,total_rows:2}],[false,{complete:true,total_rows:5}],[false,{complete:true,total_rows:null}],[false,{complete:true,truncated:true}],[false,{}]] as const){
