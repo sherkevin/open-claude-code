@@ -287,3 +287,25 @@ def test_settle_accepts_only_equivalent_restatements_of_the_frozen_plan():
         batch.execute("other-run", {**minimal,"query_tool":"source","metrics":metrics}, tools)
     assert error.value.code == "METRIC_BATCH_INVALID"
     assert batch.execute("run", minimal, tools)["structuredContent"] == initial
+
+
+@pytest.mark.parametrize("value", ["north", "合成区域甲", "合成区域😀"])
+def test_batch_and_count_receipts_share_filtered_query_digest(value):
+    import hashlib
+    from app.huawi_aggregate_receipt import project_count_receipt
+    spec = query("ledger", [{"field":"region","op":"eq","value":value}])
+    tools = {"source": SimpleNamespace(server_tool="query", current=lambda: {"revision":1})}
+    batch = MetricBatch()
+    args = {"operation":"begin","query_tool":"source","metrics":[{"label":"count","query":spec}]}
+    plan = batch.execute("run", args, tools)["structuredContent"]
+    result = {"structuredContent":scalar("ledger",0)}
+    count = project_count_receipt(spec, result)
+    expected = hashlib.sha256(json.dumps(spec,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False).encode("ascii")).hexdigest()
+    assert count["request_sha256"] == plan["metrics"][0]["query_sha256"] == expected
+    metric = batch.register_call("run","source",spec,"query-call")
+    batch.finish_call(metric,True,result)
+    settled = batch.execute("run",{"operation":"settle"},tools)["structuredContent"]
+    assert settled["complete"] and settled["metrics"][0]["query_sha256"] == expected
+    assert settled["metrics"][0]["value"] == 0
+    changed = {**spec,"filters":[{"field":"region","op":"eq","value":value+"-other"}]}
+    assert project_count_receipt(changed,result)["request_sha256"] != expected

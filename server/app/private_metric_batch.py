@@ -1,12 +1,12 @@
 """Local receipts for independent scalar queries made by an opted-in private Skill."""
 
-import hashlib
 import json
 import math
 from decimal import Decimal, InvalidOperation
 import re
 from dataclasses import dataclass, field
 
+from .huawi_aggregate_receipt import query_receipt_digest
 from .security import AppError
 
 SKILL = "huawi-metric-batch"
@@ -363,12 +363,12 @@ class MetricBatch:
         if current_tool is None or current_tool.current()["revision"] != self.source_revision:
             raise AppError(409, "METRIC_BATCH_SOURCE_CHANGED", "本轮数据源授权或版本已变化，不能合并原回执")
         entries = []
-        for signature, metric in self.metrics.items():
+        for metric in self.metrics.values():
             selector = metric.query["select"][0]
             item = {"label": metric.label, "status": metric.state, "dataset": metric.query["dataset"],
                     "field": selector["field"], "aggregate": selector["aggregate"], "alias": selector["alias"],
                     "filter_count": len(metric.query.get("filters", [])),
-                    "query_sha256": hashlib.sha256(signature.encode()).hexdigest()}
+                    "query_sha256": query_receipt_digest(metric.query)}
             if metric.event:
                 item["tool_call_id"] = metric.event
             if metric.state == "returned":

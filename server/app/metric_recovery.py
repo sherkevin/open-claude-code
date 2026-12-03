@@ -4,7 +4,7 @@ import json
 import re
 
 from .db import dump
-from .huawi_aggregate_receipt import _filtered_count_request_digest, count_result_card
+from .huawi_aggregate_receipt import _filtered_count_request_digest, count_result_card, query_receipt_digest
 from .huawi_receipt_resume import _denied, _require_provenance
 from .mcp_tools import external_tool_name
 from .private_metric_batch import CANONICAL, MAX_METRICS, canonical_query, declared_query
@@ -79,10 +79,15 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
             signature = declared_query(q)
         except (AppError, ValueError, TypeError, RecursionError):
             return None
+        # Earlier batches hashed the UTF-8 signature. Accept that exact
+        # historical digest or the shared receipt encoding, never a digest
+        # from another query. Every other frozen field still matches exactly.
+        digest = metric.get("query_sha256")
+        valid_digests = (query_receipt_digest(q), hashlib.sha256(signature.encode()).hexdigest())
         if (not isinstance(label, str) or not label.strip() or len(label) > 80 or label in labels
-                or signature in signatures or metric != {"label": label, "status": "not_called", "dataset": q["dataset"],
-                    **q["select"][0], "filter_count": len(q.get("filters", [])),
-                    "query_sha256": hashlib.sha256(signature.encode()).hexdigest()}):
+                or signature in signatures or digest not in valid_digests
+                or metric != {"label": label, "status": "not_called", "dataset": q["dataset"],
+                    **q["select"][0], "filter_count": len(q.get("filters", [])), "query_sha256": digest}):
             return None
         labels.add(label)
         signatures.add(signature)
