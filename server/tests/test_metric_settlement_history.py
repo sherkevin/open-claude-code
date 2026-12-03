@@ -16,8 +16,8 @@ from test_huawi_receipt_resume import completed_run, history, registered
 from test_metric_recovery import receipts
 
 
-def settled(run_id, connection_id):
-    events = receipts(run_id, connection_id, filtered=True)[:-1]
+def settled(run_id, connection_id, *, filter_value="north"):
+    events = receipts(run_id, connection_id, filtered=True, filter_value=filter_value)[:-1]
     args = events[0]["data"]["arguments"]
     tool = external_tool_name(f"mcp__c{connection_id}__query")
     tools = {tool: SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
@@ -151,3 +151,23 @@ def test_ordinary_member_followup_after_settlement_then_revocation(tmp_path, mon
         service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (conn,))
         denied = followup()
         assert denied.status_code == 409 and "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION" in denied.text
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unicode_settlement_history_keeps_exact_provenance(history, legacy):
+    import hashlib
+    from app.private_metric_batch import canonical_query
+    h=history
+    rid=completed_run(h)
+    h.service.db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?",
+        (dump({"id":h.assistant,"connections":h.bindings,"connection_revisions":{h.first:1}}),rid))
+    events=settled(rid,h.first,filter_value="合成区域甲")
+    q=events[0]["data"]["arguments"]["metrics"][0]["query"]
+    begin=events[2]["data"]["metric_batch_receipt"]["metrics"][0]
+    end=events[-1]["data"]["metric_batch_receipt"]["metrics"][0]
+    current=begin["query_sha256"]
+    previous=hashlib.sha256(canonical_query(q).encode()).hexdigest()
+    assert current != previous and end["query_sha256"] == current
+    if legacy:
+        begin["query_sha256"]=end["query_sha256"]=previous
+    persist(h.service,rid,events)
+    assert require_readable_receipt_history(h.service,h.cid,h.owner["id"]) is None

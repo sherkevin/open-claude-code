@@ -15,12 +15,12 @@ from app.security import AppError
 from test_huawi_receipt_resume import history, completed_run  # noqa: F401
 
 
-def receipts(rid, cid, *, filtered=False):
+def receipts(rid, cid, *, filtered=False, filter_value="north"):
     tool = f"mcp__c{cid}__query"
     alias = external_tool_name(tool)
     query = {"dataset": "equipment", "select": [{"field": "*", "aggregate": "count", "alias": "total"}]}
     if filtered:
-        query["filters"] = [{"field": "warehouse", "op": "eq", "value": "north"}]
+        query["filters"] = [{"field": "warehouse", "op": "eq", "value": filter_value}]
     args = {"operation": "begin", "query_tool": alias, "metrics": [{"label": "库存数量", "query": query}]}
     tools = {alias: SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
     plan = MetricBatch().execute(rid, args, tools)["structuredContent"]
@@ -168,3 +168,20 @@ def test_filtered_count_keeps_its_request_digest_and_range_qualification():
     assert "库存数量：0" in answer() and "筛选范围未核实" in answer()
     events[7]["data"]["count_receipt"]["request_sha256"] = "wrong-query"
     assert "库存数量：未取得可核实的数量" in answer()
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unicode_filtered_plan_recovery_preserves_exact_legacy_or_current_proof(legacy):
+    from app.private_metric_batch import canonical_query
+    events = receipts("r","c",filtered=True,filter_value="合成区域甲")
+    query = events[0]["data"]["arguments"]["metrics"][0]["query"]
+    metric = events[2]["data"]["metric_batch_receipt"]["metrics"][0]
+    current = metric["query_sha256"]
+    previous = hashlib.sha256(canonical_query(query).encode()).hexdigest()
+    assert current != previous
+    if legacy:
+        metric["query_sha256"] = previous
+    def answer():
+        return summarize(events,"r","mcp__cc__query",1,lambda _: True)
+    assert "库存数量：0" in answer()
+    metric["query_sha256"] = "f" * 64
+    assert answer() is None

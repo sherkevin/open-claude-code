@@ -33,6 +33,13 @@ def _int(value, low, high):
     return type(value) is int and low <= value <= high and scalar(value)
 
 
+def query_receipt_digest(query):
+    """Stable, shared public proof digest; retain the original count encoding."""
+    encoded = json.dumps(query, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                         ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _filtered_count_request_digest(query):
     # Authorization/schema validation already ran on these exact arguments.
     # Do not embed raw filter values in the public receipt or presentation.
@@ -44,11 +51,9 @@ def _filtered_count_request_digest(query):
         if "value" not in condition and condition["op"] not in ("is_null", "not_null"):
             return None
     try:
-        encoded = json.dumps(query, sort_keys=True, separators=(",", ":"), allow_nan=False,
-                             ensure_ascii=True).encode("ascii")
+        return query_receipt_digest(query)
     except (TypeError, ValueError):
         return None
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _request(query):
