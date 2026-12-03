@@ -34,6 +34,16 @@ IMAGE_MODES = frozenset({"text_search", "reverse_image"})
 RESULT_DELIVERY_TIMEOUT_SECONDS = 1.0
 
 
+def _declared_write(tool):
+    """Only an explicit non-read-only declaration makes a failure ambiguous."""
+    try:
+        annotations = json.loads(tool.stored_definition).get("annotations") or {}
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return isinstance(annotations, dict) and (
+        annotations.get("readOnlyHint") is False or annotations.get("destructiveHint") is True)
+
+
 def bounded_respond(client, request_id, result):
     """Bound pinned SDK's blocking stdin write without taking its writer lock.
 
@@ -348,6 +358,7 @@ class HarnessToolBridge:
         host_call_id = f"{child_id}:{call_id}" if child_id else call_id
         business = self.business_tools.get(name)
         tool_name = business.canonical_name if business else f"mcp__workspace__{name}"
+        write_call = business is not None and _declared_write(business)
         currency = self.aging_currency
         if currency is not None and currency.run_id == run_id and not currency.permits(name, business, payload["arguments"]):
             await runtime.emit("business.currency_guard", {"tool_name": tool_name, "outcome": "blocked_before_dispatch"})
@@ -614,6 +625,8 @@ class HarnessToolBridge:
             raise
         except AppError as exc:
             error = {"error_code": exc.code, "error_message": exc.message}
+            if write_call and getattr(exc, "may_have_applied", False):
+                error["outcome_uncertain"] = True
             if isinstance(exc, MCPUpstreamToolError):
                 error.update(exc.public_receipt())
             if business and business.server_tool == "query":
@@ -638,6 +651,10 @@ class HarnessToolBridge:
                     self.paged_counts.cancel(count_binding)
                     success, sources = False, []
                     error = {"error_code": exc.code, "error_message": exc.message}
+                    if write_call:
+                        # The remote call already returned; only the host
+                        # recheck failed, so the write may have taken effect.
+                        error["outcome_uncertain"] = True
                     result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
             description = (public_dataset_description(arguments, result)
                            if success and business and business.server_tool == "describe" else None)

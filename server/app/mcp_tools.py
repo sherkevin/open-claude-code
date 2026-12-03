@@ -605,6 +605,10 @@ class MCPBusinessTool:
         recheck()
         transport_evidence = MCPTransportEvidence()
         tool_failure = None
+        # A transport failure after the request leaves cannot prove the remote
+        # side skipped its side effect; the same error also covers a committed
+        # write whose reply was lost.
+        may_have_applied = False
 
         async def response_hook(response):
             await bound_response(response, transport_evidence)
@@ -653,6 +657,9 @@ class MCPBusinessTool:
                                 transport_evidence.record(failure)
                                 raise
                             transport_evidence.reset()
+                            # The POST may reach the server even when the
+                            # response, timeout or teardown error is all we see.
+                            may_have_applied = True
                             try:
                                 result = await session.call_tool(self.server_tool, arguments=arguments,
                                     read_timeout_seconds=timedelta(seconds=MCP_TIMEOUT_SECONDS))
@@ -697,11 +704,14 @@ class MCPBusinessTool:
                 raise AppError(422, "MCP_RESULT_INVALID", "业务工具回包不是可核验的有限 JSON 数据，未作为业务结果使用") from None
         except asyncio.CancelledError:
             raise
-        except AppError:
+        except AppError as exc:
+            exc.may_have_applied = may_have_applied
             raise
         except Exception as exc:
             # Never persist arbitrary remote exceptions, headers, URLs or bodies.
-            raise (tool_failure or transport_evidence.failure or classify_mcp_failure(exc)) from None
+            failure = tool_failure or transport_evidence.failure or classify_mcp_failure(exc)
+            failure.may_have_applied = may_have_applied
+            raise failure from None
 
 
 def build_mcp_tools(runtime):

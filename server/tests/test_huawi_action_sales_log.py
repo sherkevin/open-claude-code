@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from app.main import create_app
+from app.runtime import RunManager
 from app.security import AppError
 from test_harness_mcp_tools import (
     SYNTHETIC_CREDENTIAL, TOOL_DEFINITIONS, canonical, completed, pending_approval,
@@ -71,7 +72,8 @@ class FixtureLog:
 @pytest.fixture
 def mcp_server(tmp_path):
     log = FixtureLog(tmp_path / "sales.sqlite")
-    definition = copy.deepcopy(TOOL_DEFINITIONS[1])
+    tools = copy.deepcopy(TOOL_DEFINITIONS)
+    definition = tools[1]
     definition["inputSchema"] = {
         "type": "object", "properties": {
             "action": {"enum": ["add", "reply", "withdraw"]}, "target": {"type": "string"},
@@ -98,7 +100,7 @@ def mcp_server(tmp_path):
                 result = {"protocolVersion": body["params"]["protocolVersion"], "capabilities": {"tools": {}},
                           "serverInfo": {"name": "synthetic-sales", "version": "1"}}
             elif method == "tools/list":
-                result = {"tools": [TOOL_DEFINITIONS[0], definition]}
+                result = {"tools": tools}
             elif method == "tools/call" and body["params"]["name"] == "write_record":
                 args = body["params"]["arguments"]
                 calls.append(args)
@@ -121,7 +123,8 @@ def mcp_server(tmp_path):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
-            yield SimpleNamespace(url=f"http://127.0.0.1:{http.server_port}/mcp", log=log, calls=calls)
+            yield SimpleNamespace(url=f"http://127.0.0.1:{http.server_port}/mcp", log=log, calls=calls,
+                                  tools=tools)
         finally:
             http.shutdown()
             thread.join()
@@ -235,4 +238,71 @@ def test_failed_commit_lost_receipt_and_retry(system):
         assert (await review(system, api, args(note="changed content"), "conflict"))["is_error"]
         assert log.entries() == after
         assert len(system.server.calls) == 4
+    run_api(system, scenario)
+
+
+@pytest.mark.parametrize("receipt", ["lost", "oversized"])
+def test_committed_write_without_receipt_replaces_retry_instruction(system, receipt):
+    async def scenario(api):
+        await login(api)
+        log = system.server.log
+        if receipt == "oversized":
+            execute = log.execute
+            log.execute = lambda data: {**execute(data), "description": "x" * 48_000}
+        else:
+            log.lose_reply = True
+        assert (await review(system, api, args(), "lost"))["is_error"]
+        assert log.entries() == [("synthetic-log", None, "synthetic note")]
+        run_id = system.actor.current_run_id
+        run = system.service.require("runs", run_id)
+        synthetic = "新增失败，记录没有保存，请直接再发一次。"
+        system.service.db.execute("UPDATE messages SET text=? WHERE id=?", (synthetic, run["assistant_message_id"]))
+        RunManager(system.service).finish(run_id, "succeeded")
+        final = system.service.require("messages", run["assistant_message_id"])["text"]
+        assert final != synthetic
+        assert "可能已经生效" in final and "核实对应记录" in final
+        assert "不要直接重新提交" in final and "不会自动重试" in final and "不能确认" in final
+        assert "没有保存" not in final and "再发一次" not in final
+        assert len(system.server.calls) == 1
+        assert system.service.require("runs", run_id)["status"] == "succeeded"
+        correction = [event for event in system.service.db.events(run_id, 0)
+                      if event["type"] == "business.outcome_uncertain"][0]["data"]
+        assert correction["original_answer"] == synthetic
+        assert correction["replacement"] == final
+        assert len(correction["tool_call_ids"]) == 1
+    run_api(system, scenario)
+
+
+def test_read_only_failure_denied_and_successful_writes_keep_answer(system):
+    async def scenario(api):
+        await login(api)
+        assert not (await review(system, api, args(target="kept-log"), "ok")).get("is_error")
+        assert (await review(system, api, args(target="denied-log", key="denied"), "denied", "deny"))["is_error"]
+        payload = tool_request(system, "read_records")
+        assert (await system.runtime.bridge.invoke(dict(payload, callId="read-only-failure")))["is_error"]
+        run_id = system.actor.current_run_id
+        run = system.service.require("runs", run_id)
+        original = "按本次审批结果处理完成。"
+        system.service.db.execute("UPDATE messages SET text=? WHERE id=?", (original, run["assistant_message_id"]))
+        RunManager(system.service).finish(run_id, "succeeded")
+        assert system.service.require("messages", run["assistant_message_id"])["text"] == original
+        assert not [event for event in system.service.db.events(run_id, 0)
+                    if event["type"] == "business.outcome_uncertain"]
+    run_api(system, scenario)
+
+
+def test_cancelled_run_keeps_answer_after_uncertain_write(system):
+    async def scenario(api):
+        await login(api)
+        system.server.log.lose_reply = True
+        assert (await review(system, api, args(), "lost"))["is_error"]
+        run_id = system.actor.current_run_id
+        run = system.service.require("runs", run_id)
+        original = "（运行已取消）"
+        system.service.db.execute("UPDATE messages SET text=? WHERE id=?", (original, run["assistant_message_id"]))
+        RunManager(system.service).finish(run_id, "cancelled")
+        assert system.service.require("messages", run["assistant_message_id"])["text"] == original
+        assert system.service.require("runs", run_id)["status"] == "cancelled"
+        assert not [event for event in system.service.db.events(run_id, 0)
+                    if event["type"] == "business.outcome_uncertain"]
     run_api(system, scenario)
