@@ -54,6 +54,7 @@ REQUIRED_MARKERS = (
     ("count_star_zero", r"COUNT\(\*\)\s*=\s*0"),
     ("distinct_zero_semantics", r"COUNT\(DISTINCT[^\n]{0,40}\)\s*=\s*0[^\n]{0,80}(?:不等于|不得写成)"),
     ("auxiliary_statistics", r"辅助统计"),
+    ("missing_relation_does_not_require_erp_changes", r"核实既有映射[^\n]*不得断言 ERP 缺字段、必须补录、改配置或增权"),
     ("auxiliary_safe_meaningful", r"安全且有意义的只读辅助"),
     ("no_substitution", r"不替换"),
     ("zero_vs_empty", r"零、空、未查询、失败与无权限"),
