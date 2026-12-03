@@ -71,7 +71,8 @@ class FixtureLog:
 @pytest.fixture
 def mcp_server(tmp_path):
     log = FixtureLog(tmp_path / "sales.sqlite")
-    definition = copy.deepcopy(TOOL_DEFINITIONS[1])
+    tools = copy.deepcopy(TOOL_DEFINITIONS)
+    definition = tools[1]
     definition["inputSchema"] = {
         "type": "object", "properties": {
             "action": {"enum": ["add", "reply", "withdraw"]}, "target": {"type": "string"},
@@ -98,7 +99,7 @@ def mcp_server(tmp_path):
                 result = {"protocolVersion": body["params"]["protocolVersion"], "capabilities": {"tools": {}},
                           "serverInfo": {"name": "synthetic-sales", "version": "1"}}
             elif method == "tools/list":
-                result = {"tools": [TOOL_DEFINITIONS[0], definition]}
+                result = {"tools": tools}
             elif method == "tools/call" and body["params"]["name"] == "write_record":
                 args = body["params"]["arguments"]
                 calls.append(args)
@@ -121,7 +122,8 @@ def mcp_server(tmp_path):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
-            yield SimpleNamespace(url=f"http://127.0.0.1:{http.server_port}/mcp", log=log, calls=calls)
+            yield SimpleNamespace(url=f"http://127.0.0.1:{http.server_port}/mcp", log=log, calls=calls,
+                                  tools=tools)
         finally:
             http.shutdown()
             thread.join()
