@@ -1,0 +1,7 @@
+.br-count-comparison { margin: 16px 20px 12px; }
+.br-count-comparison figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.br-count-comparison figcaption span, .br-count-comparison p { font-size: .82rem; color: var(--muted,#526475); }
+.br-count-comparison p { margin: 8px 0 0; }
+.br-count-layout { display: grid; grid-template-columns: minmax(9rem,1fr) minmax(0,2fr); align-items: start; gap: 16px; margin-top: 10px; }
+.br-count-layout .br-share-legend { width: 100%; }
+@media(max-width:650px) { .br-count-layout { grid-template-columns: minmax(0,1fr); } }

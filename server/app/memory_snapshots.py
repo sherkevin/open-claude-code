@@ -432,7 +432,7 @@ class HarnessMemoryStore:
         if snapshot and self.db.one("SELECT COALESCE(SUM(reserved_bytes),0) n FROM memory_snapshot_records WHERE conversation_id=?", (cid,))["n"] + amount > 32 * MAX_TOTAL:
             raise denied("MEMORY_STORAGE_FULL", "会话记忆保留容量已满，历史不会自动删除")
 
-    def _reserve_tree(self, binding, files):
+    def _reserve_tree(self, binding, files, *, mark_prepared=True):
         require_snapshot_support()
         check_files(files)
         amount = sum(map(len, files.values())) + MAX_MANIFEST
@@ -441,8 +441,9 @@ class HarnessMemoryStore:
             self.db.execute("INSERT INTO memory_snapshot_records(id,conversation_id,user_id,state,reserved_bytes,created_at) VALUES(?,?,?,'building',?,?)",
                             (binding["snapshot_id"], binding["conversation_id"], binding["user_id"], amount, now()))
         result = self.fs.build(binding, files)
-        with self.transaction():
-            self.db.execute("UPDATE memory_snapshot_records SET state='prepared',digest=?,manifest_digest=? WHERE id=?", (result["digest"], result["manifest_digest"], result["snapshot_id"]))
+        if mark_prepared:
+            with self.transaction():
+                self.db.execute("UPDATE memory_snapshot_records SET state='prepared',digest=?,manifest_digest=? WHERE id=?", (result["digest"], result["manifest_digest"], result["snapshot_id"]))
         return result
 
     def _operation(self, row):
@@ -513,14 +514,15 @@ class HarnessMemoryStore:
             source = self.native._root("conversation-memory", user_id, cid)
             if not source.exists() and row["origin"] == "legacy_pending":
                 source = self.native.legacy_root(user_id, conversation["assistant_id"])
-            files = {}
+            # A first migration needs no durable intermediate prepared state.
+            # The reservation remains charged until the verified tree is published.
+            pending = {**base, "snapshot_id": uid()}
             if source.exists() or source.is_symlink():
                 with VerifiedTree(source, capacity_errors=True) as original:
-                    files = dict(original.files)
-                    built = self._reserve_tree({**base, "snapshot_id": uid()}, files)
+                    built = self._reserve_tree(pending, dict(original.files), mark_prepared=False)
                     original.assert_unchanged()
             else:
-                built = self._reserve_tree({**base, "snapshot_id": uid()}, files)
+                built = self._reserve_tree(pending, {}, mark_prepared=False)
             with self.fs.verify(built) as tree:
                 with self.transaction():
                     current = self.authorized(user_id, cid)
@@ -530,9 +532,15 @@ class HarnessMemoryStore:
                     tree.assert_unchanged()
                     old_history = bool(current["harness_session_id"] or self.db.one("SELECT id FROM runs WHERE conversation_id=? LIMIT 1", (cid,)))
                     epoch = current["native_epoch"] + int(old_history)
+                    published = self.db.execute(
+                        "UPDATE memory_snapshot_records SET state='published',digest=?,manifest_digest=?"
+                        " WHERE id=? AND conversation_id=? AND user_id=? AND state='building'",
+                        (built["digest"], built["manifest_digest"], built["snapshot_id"], cid, user_id),
+                    )
+                    if published.rowcount != 1:
+                        raise denied("MEMORY_REVISION_CONFLICT")
                     self.db.execute("UPDATE conversation_memory_scopes SET storage_version=1,active_snapshot_id=?,manifest_digest=?,digest=?,origin=?,mutation_id=NULL,updated_at=? WHERE conversation_id=?", (built["snapshot_id"], built["manifest_digest"], built["digest"], origin, now(), cid))
                     self.db.execute("UPDATE conversations SET native_epoch=?,harness_session_id=NULL,context_usage=NULL WHERE id=?", (epoch, cid))
-                    self.db.execute("UPDATE memory_snapshot_records SET state='published' WHERE id=?", (built["snapshot_id"],))
                     self.db.execute("UPDATE memory_operations SET status='committed',snapshot_id=?,result=?,updated_at=? WHERE id=?", (built["snapshot_id"], dump({"revision": row["revision"], "native_epoch": epoch, "context_reset": old_history}), now(), op["id"]))
         except BaseException:
             self.abort_operation(op["id"], "initialization_failed")

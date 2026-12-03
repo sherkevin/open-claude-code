@@ -12,6 +12,7 @@ from .security import AppError
 
 NAME = "manual_search"
 TOOL = "mcp__workspace__manual_search"
+SOURCE_RESOURCE = "manual_source"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS manual_search_bindings(
   user_id TEXT NOT NULL, assistant_id TEXT NOT NULL, document_id TEXT NOT NULL,
@@ -127,6 +128,25 @@ def bindings_for_run(service, user, aid, run_id):
     return links
 
 
+def require_source_binding(service, user, run, assistant, kb, version, sha256):
+    """Recheck a recorded manual source without requiring a still-active run."""
+    for feature in ("agent.knowledge_tools", "knowledge.read", "knowledge.search"):
+        service.policy.require(feature)
+    snapshot = json.loads(run.get("capability_snapshot") or "{}")
+    if (run["user_id"] != user["id"] or assistant["scope"] != "private"
+            or assistant["owner_id"] != user["id"] or kb["scope"] != "private" or kb["owner_id"] != user["id"]
+            or snapshot.get("id") != assistant["id"] or kb["id"] not in snapshot.get("knowledge_base_ids", [])
+            or version["version"] != version["current_version"] or version["status"] != "ready"
+            or version["sha256"] != sha256 or not service.db.one(
+                "SELECT 1 FROM manual_search_bindings b JOIN knowledge_run_documents d "
+                "ON d.document_id=b.document_id AND d.version=b.version "
+                "WHERE b.user_id=? AND b.assistant_id=? AND b.kb_id=? AND b.document_id=? "
+                "AND b.version=? AND b.sha256=? AND b.changed_at<=? AND d.run_id=?",
+                (user["id"], assistant["id"], kb["id"], version["document_id"], version["version"],
+                 sha256, run["created_at"], run["id"]))):
+        raise AppError(404, "SOURCE_UNAVAILABLE", "该手册来源已不在当前授权范围内")
+
+
 def _tokens(text):
     text = text.lower()
     cjk = "".join(re.findall(r"[\u3400-\u9fff]", text))
@@ -154,22 +174,31 @@ def search(service, user, aid, run_id, call_id, data):
                 rows = service.db.all("SELECT id,page,start,end,text FROM knowledge_chunks WHERE document_id=? "
                                       "AND version=? ORDER BY page,start", (link["document_id"], link["version"]))
                 for row in rows:
-                    chunks.append((link,row))
+                    chunks.append((link, version, row))
                     index.execute("INSERT INTO matches(rowid,tokens) VALUES(?,?)", (len(chunks)," ".join(_tokens(row["text"]))))
             query = " OR ".join('"' + t + '"' for t in terms)
             hits = index.execute("SELECT rowid FROM matches WHERE matches MATCH ? ORDER BY bm25(matches),rowid LIMIT ?",
                                  (query,args.get("top_k",3))).fetchall()
         results = []
         for key, in hits:
-            binding, row = chunks[key-1]
+            binding, version, row = chunks[key-1]
             excerpt = row["text"][:1200]
             if not excerpt.strip():
                 continue
-            # Only private audit metadata gets document/version/page. The provider receives the evidence text.
+            end = row["start"] + len(excerpt)
             service.db.execute("INSERT INTO manual_search_hits VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                               (run_id,call_id,len(results)+1,binding["document_id"],binding["version"],binding["sha256"],
-                                row["id"],row["page"],row["start"],row["start"]+len(excerpt),hashlib.sha256(excerpt.encode()).hexdigest()))
-            results.append({"system":binding["system"],"excerpt":excerpt})
+                               (run_id, call_id, len(results) + 1, binding["document_id"], binding["version"], binding["sha256"],
+                                row["id"], row["page"], row["start"], end, hashlib.sha256(excerpt.encode()).hexdigest()))
+            source = service.evidence.register(
+                run_id, "knowledge", version["name"],
+                {"page": row["page"] if version["mime_type"] == "application/pdf" else None,
+                 "sha256": binding["sha256"], "version": binding["version"], "chunk_id": row["id"],
+                 "start": row["start"], "end": end},
+                excerpt, resource_type=SOURCE_RESOURCE, resource_id=binding["kb_id"],
+                document_id=binding["document_id"], document_version=binding["version"], tool_name=TOOL)
+            # The model can quote an opaque marker without receiving the private document locator.
+            results.append({"system": binding["system"], "excerpt": excerpt,
+                            "source_id": source["id"], "citation": f"[[source:{source['id']}]]"})
         return {"status":"found","results":results} if results else empty
 
 def require_readable_history(service, conversation_id, user_id, candidate_runs):

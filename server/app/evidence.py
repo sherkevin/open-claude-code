@@ -9,7 +9,9 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import FileResponse
 
+from . import manual_search
 from .db import dump, now, uid
 from .security import AppError
 
@@ -134,7 +136,7 @@ class EvidenceService:
     def _run(self, run_id, user=None):
         return self.service.require("runs", run_id, user)
 
-    def _authorize(self, row, user):
+    def _authorize(self, row, user, *, public_read=False):
         # Runtime callbacks may outlive the request that authenticated a user.
         # Refresh identity as well as assistant/resource grants at every read.
         user = self.service.require("users", user["id"])
@@ -146,7 +148,12 @@ class EvidenceService:
         locator = json.loads(row["locator"]) if isinstance(row["locator"], str) else row["locator"] or {}
         capability = locator.get("capability") if isinstance(locator, dict) else None
         resource_type, resource_id = row.get("resource_type"), row.get("resource_id")
-        if resource_type == "knowledge_base":
+        # The rollback version rejects this resource type instead of granting
+        # generic knowledge access to sources that require a manual binding.
+        manual = resource_type == manual_search.SOURCE_RESOURCE
+        if manual != (row.get("tool_name") == manual_search.TOOL) or (manual and row["kind"] != "knowledge"):
+            raise AppError(404, "SOURCE_UNAVAILABLE", "手册来源的授权类型无效")
+        if resource_type == "knowledge_base" or manual:
             kb = self.service.knowledge.require(resource_id, user)
             ids = assistant.get("knowledge_base_ids", "[]")
             ids = json.loads(ids) if isinstance(ids, str) else ids
@@ -155,6 +162,10 @@ class EvidenceService:
             version = self.service.knowledge.version(row.get("document_id"), row.get("document_version"), user)
             if version["kb_id"] != resource_id:
                 raise AppError(404, "SOURCE_UNAVAILABLE", "知识文件已不可访问")
+            if manual:
+                manual_search.require_source_binding(self.service, user, run, assistant, kb, version, locator.get("sha256"))
+                if public_read and (run["status"] != "succeeded" or not self._completed_manual_source(row)):
+                    raise AppError(404, "SOURCE_UNAVAILABLE", "该手册来源未完成验证")
         elif resource_type == "connection":
             connection = self.service.require_resource("connections", resource_id, user)
             bindings = assistant["connections"]
@@ -192,11 +203,38 @@ class EvidenceService:
             raise AppError(404, "SOURCE_UNAVAILABLE", "该能力来源暂不可重新授权") from None
         authorize_source_access(self.service, row, user)
 
+    def _completed_manual_source(self, row):
+        # A completion may be recorded before the final transport handoff. A
+        # subsequent discard for that same call revokes the completion.
+        return self.db.one("""
+            SELECT 1 FROM events completed, json_each(completed.data, '$.source_ids') source
+            WHERE completed.run_id=? AND completed.type='tool.completed'
+              AND json_extract(completed.data, '$.tool_name')=?
+              AND json_type(completed.data, '$.success')='true' AND source.value=?
+              AND json_type(completed.data, '$.tool_call_id')='text'
+              AND NOT EXISTS (
+                SELECT 1 FROM events discarded
+                WHERE discarded.run_id=completed.run_id AND discarded.type='tool.discarded'
+                  AND json_extract(discarded.data, '$.tool_call_id')=json_extract(completed.data, '$.tool_call_id')
+              )
+            LIMIT 1
+        """, (row["run_id"], manual_search.TOOL, row["id"]))
+
     def view(self, row):
         locator = json.loads(row["locator"]) if isinstance(row["locator"], str) else row["locator"]
-        return {key: row.get(key) for key in ("id", "kind", "title", "excerpt", "original_url", "document_id", "document_version", "created_at")} | {
-            "locator": locator, "url": f"/api/v1/sources/{row['id']}",
-            "content_url": f"/api/v1/knowledge-documents/{row['document_id']}/content?version={row['document_version']}" if row.get("document_id") else f"/api/v1/files/{row['resource_id']}/content" if row.get("resource_type") == "file" else None,
+        url = f"/api/v1/sources/{row['id']}"
+        document_id = row.get("document_id")
+        content_url = None
+        if row.get("tool_name") == manual_search.TOOL:
+            # Cached clients must not turn this source into a generic KB URL.
+            document_id = None
+            content_url = f"{url}/content"
+        elif document_id:
+            content_url = f"/api/v1/knowledge-documents/{document_id}/content?version={row['document_version']}"
+        elif row.get("resource_type") == "file":
+            content_url = f"/api/v1/files/{row['resource_id']}/content"
+        return {key: row.get(key) for key in ("id", "kind", "title", "excerpt", "original_url", "document_version", "created_at")} | {
+            "locator": locator, "url": url, "content_url": content_url, "document_id": document_id,
         }
 
     def register(self, run_id, kind, title, locator, excerpt, resource_type=None, resource_id=None, original_url=None, document_id=None, document_version=None, tool_name=None):
@@ -236,18 +274,30 @@ class EvidenceService:
         self.db.execute("INSERT OR IGNORE INTO evidence_sources(" + ",".join(keys) + ") VALUES(" + ",".join("?" for _ in keys) + ")", tuple(row[key] for key in keys))
         return self.view(self.db.one("SELECT * FROM evidence_sources WHERE run_id=? AND digest=?", (run_id, digest)))
 
-    def get(self, source_id, user):
+    def _read(self, source_id, user):
         row = self.db.one("SELECT * FROM evidence_sources WHERE id=?", (source_id,))
         if not row:
             raise AppError(404, "NOT_FOUND", "来源不存在或无访问权限")
-        return self.view(self._authorize(row, user))
+        return self._authorize(row, user, public_read=True)
+
+    def get(self, source_id, user):
+        with self.db.lock:
+            return self.view(self._read(source_id, user))
+
+    def manual_content(self, source_id, user):
+        with self.db.lock:
+            row = self._read(source_id, user)
+            if row.get("resource_type") != manual_search.SOURCE_RESOURCE:
+                raise AppError(404, "SOURCE_UNAVAILABLE", "该来源没有可打开的手册原件")
+            version = self.service.knowledge.version(row["document_id"], row["document_version"], user)
+            return self.service.knowledge.content_path(version), version
 
     def list(self, run_id, user):
         self._run(run_id, user)
         result = []
         for row in self.db.all("SELECT * FROM evidence_sources WHERE run_id=? ORDER BY created_at,id", (run_id,)):
             try:
-                result.append(self.view(self._authorize(row, user)))
+                result.append(self.view(self._authorize(row, user, public_read=True)))
             except AppError:
                 continue
         return result
@@ -271,7 +321,7 @@ class EvidenceService:
                 source_ids.add(source["id"])
         return sources
 
-    def _source_for_finalization(self, run, source_id, user):
+    def _source_for_finalization(self, run, source_id, user, *, include_pending=False):
         row = self.db.one("SELECT * FROM evidence_sources WHERE id=?", (source_id,))
         if not row:
             return None
@@ -281,6 +331,10 @@ class EvidenceService:
         if origin["conversation_id"] != run["conversation_id"] or origin["user_id"] != run["user_id"]:
             return None
         self._authorize(row, user)
+        if row.get("tool_name") == manual_search.TOOL:
+            if row["run_id"] != run["id"] or (not include_pending and not self._completed_manual_source(row)):
+                return None
+            return {**self.view(row), "tool_name": manual_search.TOOL}
         if row["run_id"] == run["id"]:
             return self.view(row)
         return self.register(run["id"], row["kind"], row["title"], json.loads(row["locator"]), row["excerpt"], row["resource_type"], row["resource_id"], row["original_url"], row["document_id"], row["document_version"], row.get("tool_name"))
@@ -305,7 +359,7 @@ class EvidenceService:
                 break
         return found
 
-    def trusted_sources(self, run_id, source_ids, user, *, same_run=True):
+    def trusted_sources(self, run_id, source_ids, user, *, same_run=True, include_pending=False):
         """Resolve source IDs emitted by a completed tool after ACL checks.
 
         ``source_ids`` comes from a runtime event or a real workspace tool
@@ -324,7 +378,7 @@ class EvidenceService:
             if not row or (same_run and row["run_id"] != run["id"]):
                 continue
             try:
-                source = self._source_for_finalization(run, source_id, user)
+                source = self._source_for_finalization(run, source_id, user, include_pending=include_pending)
             except AppError:
                 continue
             if source and source["id"] not in seen:
@@ -393,7 +447,7 @@ class EvidenceService:
                 pending.append((item["text"], depth + 1))
         return found
 
-    def finalize(self, run_id, text, used_source_ids=None):
+    def finalize(self, run_id, text, used_source_ids=None, *, include_manual=True):
         run = self._run(run_id)
         user = self.service.require("users", run["user_id"])
         citations, numbers = [], {}
@@ -407,7 +461,7 @@ class EvidenceService:
                 source = self._source_for_finalization(run, match.group(1), user)
             except AppError:
                 source = None
-            if not source:
+            if not source or (not include_manual and source.get("tool_name") == manual_search.TOOL):
                 return "（来源未核验）"
             if source["id"] not in numbers:
                 numbers[source["id"]] = len(citations) + 1
@@ -441,6 +495,11 @@ class EvidenceService:
             attribution = {"page_text": "read", "search_excerpt": "search_candidate",
                            "image_search_result": "image_candidate"}[source["locator"].get("content_type")]
             citations.append({**source, "number": numbers[source["id"]], "attribution": attribution})
+        if include_manual:
+            manual_sources = [source for source in used_sources if source.get("tool_name") == manual_search.TOOL
+                              and source["id"] not in explicit_ids]
+            for source in manual_sources[:5]:
+                citations.append({**source, "number": len(citations) + 1, "attribution": "read"})
         # Models cannot create clickable internal source links without registration.
         permitted = {source["id"] for source in citations}
         result = re.sub(r"\[([^\]]*)\]\(/api/v1/sources/([A-Za-z0-9_-]+)\)",
@@ -449,6 +508,10 @@ class EvidenceService:
             labels = {"data": "数据", "knowledge": "知识", "web": "网页"}
             lines = []
             for source in citations:
+                if source.get("tool_name") == manual_search.TOOL:
+                    label = "手册引用" if source["attribution"] == "cited" else "手册检索记录"
+                    lines.append(f"[{source['number']}] [{label}]({source['url']})")
+                    continue
                 title = re.sub(r"[\[\]\n\r]", " ", source["title"])
                 location = source["locator"]
                 suffix = f" · 第{location['page']}页" if location.get("page") else ""
@@ -467,6 +530,12 @@ class EvidenceService:
             result = result.rstrip() + "\n\n来源\n\n" + "\n\n".join(lines)
         summaries = []
         for source in citations:
+            if source.get("tool_name") == manual_search.TOOL:
+                # History can replay the summary after access changes. The
+                # details route alone exposes the document name, version and page.
+                summaries.append({key: source[key] for key in ("id", "number", "kind", "url", "attribution")} |
+                                 {"title": "业务手册"})
+                continue
             summary = {key: source.get(key) for key in (
                 "id", "number", "kind", "title", "url", "document_id", "document_version", "attribution")}
             # Cards need type/page/completeness after message persistence, but
@@ -493,4 +562,13 @@ def create_evidence_router(svc, authenticated):
     @router.get("/sources/{source_id}")
     def source(source_id: str, user=Depends(authenticated), service=Depends(svc)):
         return service.evidence.get(source_id, user)
+
+    @router.get("/sources/{source_id}/content")
+    def manual_source_content(source_id: str, user=Depends(authenticated), service=Depends(svc)):
+        path, version = service.evidence.manual_content(source_id, user)
+        return FileResponse(path, media_type=version["mime_type"], filename=version["name"],
+                            content_disposition_type="inline" if version["mime_type"] == "application/pdf" else "attachment",
+                            headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+                                     "Cache-Control": "private, no-store"})
+
     return router

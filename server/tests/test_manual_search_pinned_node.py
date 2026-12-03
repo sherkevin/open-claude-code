@@ -47,7 +47,14 @@ def test_normal_member_manual_tool_initializes_and_returns_through_node(tmp_path
         events = client.get(f"/api/v1/runs/{rid}/trace").json()["events"]
         calls = [e["data"] for e in events if e["type"] == "tool.completed" and e["data"]["tool_name"] == "mcp__workspace__manual_search"]
         assert len(calls) == 1 and calls[0]["success"] is True
+        source_id, = calls[0]["source_ids"]
         hit = service.db.one("SELECT document_id,version FROM manual_search_hits WHERE run_id=?", (rid,))
         assert hit == {"document_id":doc["id"],"version":1}
         messages = client.get(f"/api/v1/conversations/{cid}/messages").json()
-        assert any(m["role"]=="assistant" and "核对包装属性后保存" in m["text"] for m in messages)
+        message, = [m for m in messages if m["role"] == "assistant" and "核对包装属性后保存" in m["text"]]
+        citation, = message["citations"]
+        assert citation == {"id": source_id, "number": 1, "kind": "knowledge", "title": "业务手册",
+                            "attribution": "read", "url": f"/api/v1/sources/{source_id}"}
+        source = client.get(citation["url"]).json()
+        assert source["document_version"] == 1 and source["document_id"] is None
+        assert client.get(source["content_url"]).status_code == 200

@@ -3,7 +3,7 @@ import asyncio
 from bisect import bisect_right
 
 from .db import dump, now, offload, offload_write
-from .harness_runtime import HarnessRuntime, _EmptyResult, prompt_with_selected_skills
+from .harness_runtime import HarnessRuntime, _EmptyResult, prompt_with_skills
 from .harness_usage import HarnessUsageLedger
 from .security import AppError
 from .subagents import HARNESS_CHILD_MAX_STEPS, ChildOutputLimit
@@ -116,7 +116,7 @@ class HarnessChild(HarnessRuntime):
 
     async def complete(self, text, max_result_chars):
         self.current_run = await offload(self.recheck_configuration)
-        text = prompt_with_selected_skills(text, self.config["skill_snapshots"])
+        text = prompt_with_skills(text, self.config["skill_snapshots"], selected_ids=None)
         usage_run = {"id": self.child["child_id"]}
         began = False
         subscription = None

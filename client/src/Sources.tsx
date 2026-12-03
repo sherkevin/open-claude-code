@@ -35,7 +35,7 @@ export function sourceAttributionLabel(source:EvidenceSource) {
   // the label stays correct once purple adds `image_candidate` to types.ts.
   const attribution=source.attribution as string|undefined;
   if(attribution==='search_candidate')return '外部检索候选 · 未核验正文';
-  if(attribution==='read')return '网页正文已读取 · 未明确引用';
+  if(attribution==='read')return source.kind==='knowledge'?'手册片段已检索 · 未明确引用':'网页正文已读取 · 未明确引用';
   if(attribution==='image_candidate')return '图片检索候选 · 未读取网页正文';
   if(source.kind==='web'){
     const type=source.locator?.content_type;
@@ -228,9 +228,13 @@ export function SourceActions({source}:{source:EvidenceSource}) {
   const original=publicWebURL(source.original_url);
   const attachment=attachmentSourceURL(source.content_url,source.locator?.page);
   const image=isImageSource(source);
-  if(!source.document_id&&!attachment&&!image&&!original)return null;
   const version=Number(source.document_version||source.locator?.document_version||source.locator?.version)||undefined;
   const page=Number(source.locator?.page)||undefined;
-  return <footer className="modal-footer">{source.document_id&&<a className="button primary" href={knowledgeOriginalURL(source.document_id,version,page)} target="_blank" rel="noopener noreferrer"><BookOpen size={16}/>打开引用版本原件</a>}{!source.document_id&&attachment&&<a className="button primary" href={attachment} target="_blank" rel="noopener noreferrer"><BookOpen size={16}/>查看／下载引用附件</a>}{image&&<OpenSourceButton id={source.id} label="打开原始网页" busyLabel="正在核验网页权限"/>}{original&&!image&&<OpenSourceButton id={source.id}/>}{image&&<OpenSourceButton id={source.id} field="image_url" label="打开原始图片" busyLabel="正在核验图片权限"/>}</footer>;
+  const sourceContentPath=`/api/v1/sources/${source.id}/content`;
+  const documentURL=source.kind==='knowledge'&&source.content_url===sourceContentPath
+    ? apiURL(sourceContentPath)+(page&&Number.isSafeInteger(page)&&page>0?`#page=${page}`:'')
+    : source.document_id?knowledgeOriginalURL(source.document_id,version,page):null;
+  if(!documentURL&&!attachment&&!image&&!original)return null;
+  return <footer className="modal-footer">{documentURL&&<a className="button primary" href={documentURL} target="_blank" rel="noopener noreferrer"><BookOpen size={16}/>打开引用版本原件</a>}{!documentURL&&attachment&&<a className="button primary" href={attachment} target="_blank" rel="noopener noreferrer"><BookOpen size={16}/>查看／下载引用附件</a>}{image&&<OpenSourceButton id={source.id} label="打开原始网页" busyLabel="正在核验网页权限"/>}{original&&!image&&<OpenSourceButton id={source.id}/>}{image&&<OpenSourceButton id={source.id} field="image_url" label="打开原始图片" busyLabel="正在核验图片权限"/>}</footer>;
 }
 export function SourceDialog({id,onClose}:{id:string;onClose:()=>void}) {const [value,setValue]=useState<EvidenceSource|null>(null);const [error,setError]=useState('');const [revision,setRevision]=useState(0);useEffect(()=>{setValue(null);setError('');const controller=new AbortController();readEvidenceSource(id,controller.signal).then(result=>{if(!controller.signal.aborted)setValue(result);}).catch(e=>{if(!controller.signal.aborted)setError(errorText(e));});return()=>controller.abort();},[id,revision]);return <Modal title={value?.title||'来源依据'} description={value?`${sourceKindLabel[value.kind]} · 记录于 ${timeText(value.created_at)}`:undefined} wide onClose={onClose}><div className="modal-body"><ErrorNotice message={error}/>{value?<>{isImageSource(value)&&<p className="source-boundary">当前为图片搜索结果，尚未读取网页正文或下载图片。请按需打开原网页或图片，使用前确认授权。</p>}{isOCRSource(value)&&<p className="source-boundary">文字由外部服务识别，可能存在误差，请核对原件。页码与完整性以识别结果为准。</p>}<SourceDetails source={value}/></>:!error?<Loader/>:<Button variant="secondary" onClick={()=>setRevision(previous=>previous+1)}><RefreshCw size={15}/>重新读取</Button>}</div>{value&&<SourceActions source={value}/>}</Modal>;}

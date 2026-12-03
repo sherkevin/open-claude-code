@@ -79,6 +79,8 @@ def test_unsupported_snapshot_operations_fail_before_filesystem_access(tmp_path,
 
 
 def test_local_api_starts_and_harness_memory_refuses_without_mutation(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-late-scope-only")
     monkeypatch.setattr(snapshots, "SNAPSHOT_FILES_SUPPORTED", False)
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
     settings = Settings(data_dir=tmp_path, provider_settings="", runtime_type="claude", model="fixture")

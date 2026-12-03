@@ -41,7 +41,7 @@ def _target(service, role: str):
     explicit = str(getattr(settings, definition["setting"], "") or "").strip()
     if explicit:
         try:
-            return explicit, service.catalog.select(explicit), "explicit"
+            return explicit, service.catalog.select(explicit, require_provider=False), "explicit"
         except Exception:
             return explicit, None, "unavailable"
     # Capability auto-selection is deliberately narrow: only a catalog entry
@@ -53,7 +53,7 @@ def _target(service, role: str):
         if definition["capability"] not in capabilities:
             continue
         try:
-            return public_id, service.catalog.select(public_id), "capability"
+            return public_id, service.catalog.select(public_id, require_provider=False), "capability"
         except Exception:
             continue
     return "", None, "unconfigured"

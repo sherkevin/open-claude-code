@@ -165,7 +165,7 @@ def _require_provenance(service, conversation_id, user_id, run_id, data, verifie
 
 def _denied():
     return AppError(409, "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION",
-                    "这段对话引用的业务来源已无法读取。请新建对话继续，原对话仍可查看。")
+                    "本次消息未提交。暂无法核实本会话的历史业务结果。请在新会话补上查询对象和筛选条件，再按当前权限查询。原对话仍可查看。")
 
 
 def require_readable_receipt_history(service, conversation_id, user_id):

@@ -1,0 +1,16 @@
+.br-private-dashboard { background: var(--board-page); color: var(--board-ink); border: 1px solid var(--board-border); border-radius: var(--board-radius); padding: clamp(15px,3vw,28px); margin-bottom: 1rem; min-width: 0; }
+.br-private-dashboard:fullscreen { overflow: auto; height: 100%; border: 0; border-radius: 0; }
+.br-private-dashboard header, .br-board-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; }
+.br-private-dashboard header { justify-content:space-between; margin-bottom:var(--board-gap); }
+.br-private-dashboard h3, .br-private-dashboard h4, .br-private-dashboard p { margin:0; color:inherit; }
+.br-private-dashboard h3 { font-size:1.35rem; }
+.br-board-controls button, .br-board-controls select { background:var(--board-bg); border:1px solid var(--board-muted); border-radius:4px; padding:.3rem .5rem; font:inherit; color:var(--board-ink); }
+.br-board-panels { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr)); gap:var(--board-gap); }
+.br-board-panel { min-width:0; overflow-wrap:anywhere; padding:1rem; background:var(--board-card); border-radius:var(--board-radius); border:1px solid var(--board-border); border-top:3px solid var(--board-accent); box-shadow:var(--board-shadow); }
+.br-private-dashboard[data-family="rail"] .br-board-panel, .br-private-dashboard[data-family="rail-alt"] .br-board-panel { border-top:1px solid var(--board-border); border-inline-start:3px solid var(--board-accent); }
+.br-private-dashboard[data-family="grid3"] .br-board-panels:has(> :nth-child(3)) { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.br-board-panel h4 { font-size:.95rem; font-weight:600; }
+.br-board-panel .br-board-value { font-size:clamp(2rem,5vw,3rem); font-weight:650; font-variant-numeric:tabular-nums; margin:.65rem 0; line-height:1.05; }
+.br-board-value span { font-size:.875rem; font-weight:500; }
+.br-board-panel p:not(.br-board-value), .br-private-dashboard .br-board-note { margin-top:.45rem; color:var(--board-muted); font-size:.82rem; }
+@media(max-width:620px) { .br-board-panels, .br-private-dashboard[data-family="grid3"] .br-board-panels:has(> :nth-child(3)) { grid-template-columns:1fr; } }

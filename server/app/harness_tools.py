@@ -13,12 +13,14 @@ import threading
 import time
 
 from .db import offload_write, uid
+from .aging_currency import DENIED as CURRENCY_DENIED, INVALID_RECEIPT, reported_amount
+from .dataset_description import public_dataset_description
 from .paged_counts import PagedCounts
 from .business_results import count_presentation_receipt, presentation_receipt, count_absence_presentation
 from .external_capabilities import CAPABILITY_TOOL_SHORT_NAMES, record_approval_receipt
 from .harness_bridge import _arguments as knowledge_arguments
 from .harness_memory import HarnessMemoryTools, MEMORY_NAMES
-from . import harness_schedule, private_detail_export, private_display_option, private_metric_batch
+from . import harness_schedule, manual_search, private_detail_export, private_display_option, private_metric_batch
 from .mcp_tools import MCPUpstreamToolError, build_mcp_tools, enforce_model_result_budget
 from .runtime import result_fact_metadata
 from .run_recovery import record_dispatch, require_tool_execution
@@ -90,6 +92,7 @@ class HarnessToolBridge:
         self.schedule_enabled = not recovery_only and parent_bridge is None and not runtime.config.get("subagent_child_id") and runtime.config.get("runtime_type")=="harness"
         self.calls = set()
         self.paged_counts = PagedCounts()
+        self.aging_currency = None
         self.response_guards = {}
         self.child_call_events = {}
 
@@ -276,6 +279,9 @@ class HarnessToolBridge:
             except AppError as exc:
                 self.discard(run_id, event_id, tool_name, exc)
                 raise
+            currency = self.aging_currency
+            if currency is not None and currency.run_id == run_id and guard:
+                currency.record(self.business_tools.get(payload["toolName"]), payload["arguments"], result)
 
     async def invoke(self, payload, *, export_page=None):
         runtime, service = self.runtime, self.runtime.service
@@ -307,6 +313,10 @@ class HarnessToolBridge:
         host_call_id = f"{child_id}:{call_id}" if child_id else call_id
         business = self.business_tools.get(name)
         tool_name = business.canonical_name if business else f"mcp__workspace__{name}"
+        currency = self.aging_currency
+        if currency is not None and currency.run_id == run_id and not currency.permits(name, business, payload["arguments"]):
+            await runtime.emit("business.currency_guard", {"tool_name": tool_name, "outcome": "blocked_before_dispatch"})
+            return {"is_error": True, "content": [{"type": "text", "text": CURRENCY_DENIED}]}
         event_id = uid()
         if child_id:
             self.child_call_events[call_id] = (event_id, tool_name)
@@ -419,6 +429,8 @@ class HarnessToolBridge:
                 self.unchanged_policy(policies)
                 if business:
                     business.current()
+                    if currency is not None and currency.run_id == run_id and not currency.permits(name, business, arguments):
+                        raise AppError(409, "CURRENCY_SCOPE_UNVERIFIED", CURRENCY_DENIED)
                 self.active(run_id)
                 if session_decision and automatic_decision(service, run, tool_name) != session_decision:
                     raise AppError(403, "SESSION_APPROVAL_CHANGED", "会话权限或只读核验已变化，请重新执行")
@@ -497,6 +509,9 @@ class HarnessToolBridge:
                     APPROVAL_ID.reset(approval_token)
                     TOOL_CALL_ID.reset(token)
             recheck()
+            if (currency is not None and currency.run_id == run_id and business and business.server_tool == "query"
+                    and not result.get("is_error") and not result.get("isError") and reported_amount(result) is None):
+                raise AppError(422, "CURRENCY_RECEIPT_UNVERIFIED", INVALID_RECEIPT)
             page_result = None
             if count_binding and export_page is None and business.server_tool == "query" and not result.get("is_error") and not result.get("isError"):
                 if business.current().get("revision") == count_binding[-1]:
@@ -550,7 +565,8 @@ class HarnessToolBridge:
                     # created rows: repeated reads may reuse a registered source.
                     candidates = service.evidence.source_ids_from_tool_result(result)
                     user = service.require("users", run["user_id"])
-                    sources = [source["id"] for source in service.evidence.trusted_sources(run_id, candidates, user)]
+                    sources = [source["id"] for source in service.evidence.trusted_sources(
+                        run_id, candidates, user, include_pending=name == manual_search.NAME)]
                 success = True
         except asyncio.CancelledError:
             raise
@@ -581,6 +597,8 @@ class HarnessToolBridge:
                     success, sources = False, []
                     error = {"error_code": exc.code, "error_message": exc.message}
                     result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
+            description = (public_dataset_description(arguments, result)
+                           if success and business and business.server_tool == "describe" else None)
             await runtime.emit("tool.completed", {"tool_call_id": event_id, "tool_name": tool_name,
                                "_expected_run_id": run_id,
                                **({"_expected_tool_call_id": call_id} if success else {}),
@@ -591,7 +609,8 @@ class HarnessToolBridge:
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
                                **result_fact_metadata(success, locals().get("result"), sources,
                                                       locals().get("arguments") if business and business.server_tool == "query" else None),
-                               **(count_metadata if success else {})})
+                               **(count_metadata if success else {}),
+                               **({"dataset_description_receipt": description} if description is not None else {})})
         with service.db.lock:
             try:
                 if success:

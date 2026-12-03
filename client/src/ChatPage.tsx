@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Archive, ArrowDown, ArrowUp, ArrowUpRight, Check, CheckCircle2, ChevronDown, Circle, Clock3, Download, FileText, PanelRightClose, PanelRightOpen, ListTree, LoaderCircle, Minimize2, Paperclip, Pencil, Radio, ShieldCheck, Sparkles, Square, X, XCircle } from 'lucide-react';
 import { api, API_BASE, ApiError, chatMessagePayload, clientRequestId, errorText, fileURL, patch, post, remove, sendChatMessage, timeText } from './api';
 import { configAllows, type AppConfig, type Approval, type Assistant, type Conversation, type Message, type ModelOption, type ModelRecommendation, type ModelSelection, type Run, type RunStatus, type Skill, type StoredFile, type StreamEvent } from './types';
@@ -19,9 +19,12 @@ import SessionPermissionMode, { MCPAvailabilityNotice } from './SessionPermissio
 import { conversationHasModelHistory, modelSwitchRequiresNewConversation, saveModelRouting, saveModelSelection } from './models';
 import ModelRecovery from './ModelRecovery';
 import AiIdentity from './AiIdentity';
+import TrainingRuleAction, { trainingRequest } from './TrainingRuleAction';
 import MemoryApprovalCard, { MEMORY_WRITE_TOOL } from './MemoryApprovalCard';
 import { AnswerMarkdown } from './Sources';
-import BusinessResults, { questionForRun } from './BusinessResult';
+import {DashboardAnswer} from './DashboardAnswer';
+import {requestedDisplay} from './businessChartDisplay';
+import BusinessResults from './BusinessResult';
 import HistoricalBusinessResults, { historicalResultMessages } from './HistoricalBusinessResults';
 import SkillPicker, { mentionQuery, selectedSkillIds, SkillChips } from './SkillPicker';
 import { ComposerCompletion, ComposerFollowups, composerInputMaxHeight, composerShortcut, useComposerAssistance } from './ComposerAssistance';
@@ -35,6 +38,8 @@ import { pendingRun, retryRead, transientReadError } from './runReadback';
 import RunOutcome from './RunOutcome';
 import RunInteractions from './RunInteractions';
 import ConversationTasks from './ConversationTasks';
+import {CreatePersonalReminder} from './CreatePersonalReminder';
+import {useReminderCapability} from './personalReminders';
 import ConversationGoal from './ConversationGoal';
 import ConversationTeam from './ConversationTeam';
 import ConversationFeedback, {MessageFeedbackButton,type FeedbackHandle} from './ConversationFeedback';
@@ -95,8 +100,9 @@ export const chatTrialFeatures=(trial:boolean, config?:AppConfig)=>({
   canRecommend:!trial,
 });
 
-export default function ChatPage({ conversation, assistant, config, models, modelsLoading, initialDraft, initialRequestId, initialEngineering, onEngineeringOpened, draftOwnerId, targetMessageId, onOpenConversation, onChanged, onArchived, onNewConversation, onMemoryDirtyChange, onMemorySavingChange }: { conversation: Conversation; assistant?: Assistant; config: AppConfig; models: ModelOption[]; modelsLoading: boolean; initialDraft?: string; initialRequestId?: string; initialEngineering?: boolean; onEngineeringOpened?: () => void; draftOwnerId?: string; targetMessageId?: string; onOpenConversation?: (conversation: Conversation) => void; onChanged: () => void; onArchived: () => void; onNewConversation?: (selection:ModelSelection,draft:string)=>void; onMemoryDirtyChange?: (dirty:boolean)=>void; onMemorySavingChange?: (saving:boolean)=>void }) {
+export default function ChatPage({ conversation, assistant, config, models, modelsLoading, initialDraft, initialRequestId, initialEngineering, onEngineeringOpened, draftOwnerId, targetMessageId, onOpenConversation, onChanged, onArchived, onNewConversation, onNewSessionWithDraft, onMemoryDirtyChange, onMemorySavingChange }: { conversation: Conversation; assistant?: Assistant; config: AppConfig; models: ModelOption[]; modelsLoading: boolean; initialDraft?: string; initialRequestId?: string; initialEngineering?: boolean; onEngineeringOpened?: () => void; draftOwnerId?: string; targetMessageId?: string; onOpenConversation?: (conversation: Conversation) => void; onChanged: () => void; onArchived: () => void; onNewConversation?: (selection:ModelSelection,draft:string)=>void; onNewSessionWithDraft?: (draft:string)=>void; onMemoryDirtyChange?: (dirty:boolean)=>void; onMemorySavingChange?: (saving:boolean)=>void }) {
   const trial = config.deployment_mode === 'trial'; const canSend = configAllows(config, 'messages.send'); const {canUseAttachments,canUseSkills,canUseCompletion,canUseContext,canRecommend} = chatTrialFeatures(trial,config);
+  const remindersEnabled=useReminderCapability(!trial&&canSend?'/conversations/'+encodeURIComponent(conversation.id)+'/reminders/capability':undefined,draftOwnerId||conversation.id);
   const history = useChatHistory(conversation.id);
   const [singleDraft, setSingleDraft] = useState<SingleChildDraft | null>(null);
   const [subagentPlans, setSubagentPlans] = useState<Record<string, SubagentPlan>>({});
@@ -131,7 +137,9 @@ export default function ChatPage({ conversation, assistant, config, models, mode
   const [refreshingRun, setRefreshingRun] = useState(false);
   const [readbackIssue, setReadbackIssue] = useState('');
   const retryReadback = useRef<(() => void) | null>(null);
-  const [loading, setLoading] = useState(true); const [error, setError] = useState(''); const [sending, setSending] = useState(false); const [retrying, setRetrying] = useState(false);
+  const [loading, setLoading] = useState(true); const [sending, setSending] = useState(false); const [retrying, setRetrying] = useState(false);
+  const [chatError, setChatError] = useState<{ message: string; requiresNewSession?: boolean }>({ message: '' });
+  const setError = useCallback((message: string) => setChatError({ message }), []);
   const steeringRequest = useRef<{ runId: string; text: string; id: string } | null>(null);
   const [steeringReceipt, setSteeringReceipt] = useState<{ runId: string; value: SteeringReceipt } | null>(null);
   const { draft: { text: input, files, skills: selectedSkills, preview, submission }, readDraft, setText: setInput, setFiles,
@@ -334,6 +342,13 @@ export default function ChatPage({ conversation, assistant, config, models, mode
   const approvals = active ? [...new Map([...(run?.approvals || []).filter(a => a.status === 'pending'), ...approvalsFromEvents].map(a => [a.id, a])).values()].filter(a => !events.some(e => e.type === 'approval.resolved' && e.data.approval_id === a.id)) : [];
   const canonicalHasAnswer = messages.some(m => m.role === 'assistant' && m.run_id === run?.id && !!m.text);
   const liveCitations=events.filter(e=>e.type==='message.updated').at(-1)?.data.citations as Message['citations'];
+  const questionsByRun=useMemo(()=>{
+    const byRun=new Map<string,string>();
+    for(const message of messages)if(message.role==='user'&&message.run_id)byRun.set(message.run_id,message.text);
+    return byRun;
+  },[messages]);
+  const liveQuestion=run?(questionsByRun.get(run.id)??''):'';
+  const isLiveDashboard=!!run&&requestedDisplay(liveQuestion).dashboard;
   const showStream = !!run && (active || !canonicalHasAnswer) && !!liveText;
   const showThinking = (!active && sending) || (connectionState === 'connected' && !showStream && (run?.status === 'queued' || run?.status === 'running'));
   const artifacts = events.filter(e => e.type === 'artifact.created').map(e => e.data as unknown as StoredFile);
@@ -519,10 +534,16 @@ export default function ChatPage({ conversation, assistant, config, models, mode
       setRun({ id: result.run_id, conversation_id: conversation.id, status: 'queued', assistant_message_id: null, error: null, usage: null, approvals: [], created_at: new Date().toISOString(), completed_at: null });
       const next = await api<Run>(`/runs/${result.run_id}`); if (!mounted.current) return; applyRunReadback(next); onChangedRef.current();
     } catch (e) {
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401
-          && readDraft().submission?.id === submission.id) setSubmission(undefined);
+      // A run readback error can also reach this catch. Its accepted send
+      // already cleared the submission, so only a rejected send may offer recovery.
+      const unaccepted = readDraft().submission?.id === submission.id;
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && unaccepted) {
+        setSubmission(undefined);
+      }
       if (mounted.current) {
-        setError(errorText(e));
+        const requiresNewSession = !trial && !submission.queued && unaccepted && e instanceof ApiError
+          && e.status === 409 && e.code === 'BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION';
+        setChatError({ message: errorText(e), requiresNewSession });
         if (e instanceof ApiError && e.code === 'MODEL_SELECTION_REQUIRED') setModelReconnectRequired(true);
       }
     } finally { submissionPending.current = false; if (mounted.current) setSending(false); }
@@ -730,6 +751,7 @@ export default function ChatPage({ conversation, assistant, config, models, mode
         <h1>{title || '新会话'}</h1><span>{assistant?.name || '业务助手'}{active && <><i/> {statusLabels[run.status]}</>}</span>
       </div></div>
       <div className="chat-actions">
+        {remindersEnabled&&!archived&&<CreatePersonalReminder key={conversation.id} conversationId={conversation.id}/>}
         {!trial && <>
           <ConversationFeedback ref={feedbackRef} conversationId={conversation.id} runId={run?.id} messages={messages}/>
           <ConversationExport conversationId={conversation.id}/>
@@ -763,6 +785,10 @@ export default function ChatPage({ conversation, assistant, config, models, mode
       <div className="message-scroll" ref={scroll} onScroll={() => { const el = scroll.current; if (!el) return; shouldFollow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120; setShowScroll(!shouldFollow.current); }}>
       {loading ? <Loader text="正在恢复会话…"/> : messages.length === 0 && !liveText && !showThinking ? <div className="chat-intro"><AiIdentity size="large"/><h2>向{assistant?.name || '业务助手'}提问</h2><p>{assistant?.description || '描述你的问题或目标，也可以上传相关资料。'}</p><div className="chat-intro-note"><ShieldCheck size={16}/>调用需审批的业务工具时，你会先看到操作内容。</div></div> : <div className="messages">{history.page.before && <div className="chat-history-control"><Button variant="secondary" busy={history.reading} onClick={() => readHistory('older')}>加载更早消息</Button></div>}{messages.filter(m => !(active && m.role === 'assistant' && m.run_id === run?.id) && (m.role !== 'assistant' || !!m.text || m.file_ids.length > 0 || historyResultIds.has(m.id))).map(message => {
         const subagentRunId = trial ? null : subagentRunForQuestion(message, liveSubagentQuestion, run?.id);
+        const question=message.role==='assistant'&&message.run_id?(questionsByRun.get(message.run_id)??''):'';
+        const dashboardRequest=!!message.run_id&&message.role==='assistant'&&requestedDisplay(question).dashboard;
+        const original=message.role==='assistant'?<AnswerMarkdown text={message.text} citations={message.citations}/>:null;
+        const historicalBoard=dashboardRequest&&historyResultIds.has(message.id)&&!!message.run_id;
         const answerPlan = !trial && message.role === 'assistant' && message.subagent_run_id;
         return <Fragment key={message.id}>
           <article className={`message ${message.role}`} data-message-id={message.id} data-search-target={message.id === targetMessageId || undefined}>
@@ -770,7 +796,11 @@ export default function ChatPage({ conversation, assistant, config, models, mode
               ? <><AiIdentity size="inline"/>{assistant?.name || '助手'}</>
               : <>你<span>{timeText(message.created_at)}</span></>}</div>
             <div className="message-content">
-              {message.role === 'assistant' ? <AnswerMarkdown text={message.text} citations={message.citations}/>
+              {message.role === 'assistant' ? historicalBoard && message.run_id
+                ? <HistoricalBusinessResults conversationId={conversation.id} runId={message.run_id} messageId={message.id} question={question} dashboardAnswer={original}/>
+                : dashboardRequest && message.run_id
+                  ? <DashboardAnswer runId={message.run_id} events={run?.id===message.run_id?events:undefined} status={run?.id===message.run_id?run.status:undefined} unavailable={run?.id!==message.run_id}>{original}</DashboardAnswer>
+                  : original
                 : <p className="user-text">{run?.kind === 'compact' && message.run_id === run.id ? '请求原生上下文压缩' : message.text}</p>}
               {answerPlan && (questionPlans.has(answerPlan)
                 ? <SubagentAnswerReceipt plan={subagentPlans[answerPlan]}/>
@@ -781,11 +811,16 @@ export default function ChatPage({ conversation, assistant, config, models, mode
               {canUseAttachments && message.file_ids.length > 0 && <div className="attachment-row">
                 {message.file_ids.map(id => <Attachment key={id} id={id} onPreview={setPreview}/>)}
               </div>}
+              {!trial && conversation.runtime_type === 'harness' && assistant?.scope === 'private' && assistant.can_edit
+                && message.role === 'user' && trainingRequest(message.text)
+                && skills.some(skill => skill.name === 'preserve-training-as-skills' && skill.enabled
+                  && skill.scope === 'private' && skill.owner_id === assistant.owner_id && !skill.required_tools.length)
+                && <TrainingRuleAction conversationId={conversation.id} messageId={message.id}/>}
               {!trial && message.role==='assistant' && <MessageFeedbackButton onClick={()=>feedbackRef.current?.openMessage(message.id)}/>}
               {!trial && conversation.runtime_type === 'harness' && onOpenConversation && message.role === 'assistant' && message.run_id && message.text &&
                 <Button variant="ghost" disabled={active || !!forking} busy={forking === message.id} onClick={() => void forkMessage(message)}>从这条消息创建分支</Button>}
-              {message.run_id && historyResultIds.has(message.id) && <HistoricalBusinessResults conversationId={conversation.id}
-                runId={message.run_id} messageId={message.id} question={questionForRun(messages, message.run_id)}/>}
+              {!historicalBoard && message.run_id && historyResultIds.has(message.id) && <HistoricalBusinessResults conversationId={conversation.id}
+                runId={message.run_id} messageId={message.id} question={question}/>}
             </div>
             {message.id === forkBoundary && <div className="chat-fork-boundary" role="separator" aria-label="分支从这里开始"><span>分支从这里开始</span></div>}
           </article>
@@ -794,9 +829,12 @@ export default function ChatPage({ conversation, assistant, config, models, mode
       })}{history.page.after && <div className="chat-history-control"><Button variant="secondary" busy={history.reading} onClick={() => readHistory('newer')}>加载更新消息</Button></div>}{!history.page.after && showThinking && <div className="assistant-working" role="status">
         <AiIdentity size="inline"/><span>{assistant?.name || '助手'}正在处理</span>
         <span className="assistant-working-dots" aria-hidden="true"><i/><i/><i/></span>
-      </div>}{!history.page.after && showStream && <article className="message assistant"><div className="message-label"><AiIdentity size="inline"/>{assistant?.name || '助手'}{active && <span className="typing-indicator"><i/><i/><i/></span>}</div><div className="message-content"><AnswerMarkdown text={liveText} citations={liveCitations}/></div></article>}{!history.page.after&&run&&<BusinessResults events={events} runId={run.id} status={run.status} question={questionForRun(messages,run.id)}/>}{!history.page.after && active && <LiveActivity run={run} events={events} stage={runStage} connectionState={connectionState} inlineSubagents={!!liveSubagentQuestion}/>}<div className="compaction-message-container">{!history.page.after && run?.kind === 'compact' && <div className="compaction-message"><Minimize2 size={17}/><div><strong>{compactionLabel(run)}</strong><p>历史消息与附件仍保留，可在“上下文”中查看原生统计。</p></div></div>}</div>{!history.page.after && run && !active && ['failed', 'interrupted', 'cancelled'].includes(run.status) && <RunOutcome run={run} busy={retrying} disabled={retrying || sending || refreshingRun || !modelReady} onRetry={() => void retryLastMessage()} onAdjust={() => textInput.current?.focus()} onContext={() => setInspectionView('context')}/>}{!history.page.after && !trial && artifacts.length > 0 && <div className="artifact-section"><span className="eyebrow">生成的文件</span><div className="attachment-row">{artifacts.map(file => <FileChip key={file.id} file={file} onPreview={() => setPreview(file)}/>)}</div></div>}</div>}
+      </div>}{!history.page.after && showStream && <article className="message assistant"><div className="message-label"><AiIdentity size="inline"/>{assistant?.name || '助手'}{active && <span className="typing-indicator"><i/><i/><i/></span>}</div><div className="message-content">{isLiveDashboard&&run?<DashboardAnswer runId={run.id} status={run.status} events={events}>{liveText&&<AnswerMarkdown text={liveText} citations={liveCitations}/>}</DashboardAnswer>:<AnswerMarkdown text={liveText} citations={liveCitations}/>}</div></article>}{!history.page.after&&run&&<BusinessResults events={events} runId={run.id} status={run.status} question={liveQuestion}/>}{!history.page.after && active && <LiveActivity run={run} events={events} stage={runStage} connectionState={connectionState} inlineSubagents={!!liveSubagentQuestion}/>}<div className="compaction-message-container">{!history.page.after && run?.kind === 'compact' && <div className="compaction-message"><Minimize2 size={17}/><div><strong>{compactionLabel(run)}</strong><p>历史消息与附件仍保留，可在“上下文”中查看原生统计。</p></div></div>}</div>{!history.page.after && run && !active && ['failed', 'interrupted', 'cancelled'].includes(run.status) && <RunOutcome run={run} busy={retrying} disabled={retrying || sending || refreshingRun || !modelReady} onRetry={() => void retryLastMessage()} onAdjust={() => textInput.current?.focus()} onContext={() => setInspectionView('context')}/>}{!history.page.after && !trial && artifacts.length > 0 && <div className="artifact-section"><span className="eyebrow">生成的文件</span><div className="attachment-row">{artifacts.map(file => <FileChip key={file.id} file={file} onPreview={() => setPreview(file)}/>)}</div></div>}</div>}
     </div>{(showScroll || history.page.after) && <button type="button" className="scroll-latest" disabled={history.reading} onClick={returnToLatest}><ArrowDown size={15}/>回到最新消息</button>}
-    <div className="composer-area composer-refined">{archived&&<div className="archive-banner"><span>此会话已归档，恢复后可以继续工作。</span><Button variant="secondary" busy={restoring} onClick={async()=>{setRestoring(true);try{await patch(`/conversations/${conversation.id}`,{archived:false});setArchived(false);onChangedRef.current();}catch(e){setError(errorText(e));}finally{setRestoring(false);}}}>恢复会话</Button></div>}<ErrorNotice message={error} onDismiss={() => setError('')}/><ErrorNotice message={history.error}/>{readbackIssue && <div role="status" className="run-outcome"><p>{readbackIssue}</p><Button variant="secondary" busy={refreshingRun} onClick={() => retryReadback.current?.()}>重新读取任务结果</Button></div>}{modelReconnectRequired && <ModelRecovery currentAvailable={modelReady} busy={active || loading || sending || savingModel || uploading || showContext || refreshingRun} pending={savingModel} onReconnect={() => void changeModel(selection, true)}/>}{!trial && active && run && <RunInteractions key={run.id} runId={run.id}/>}<PendingApprovals conversationId={conversation.id} approvals={approvals} busyId={decisionBusy} onDecision={(approval,decision,digest)=>decide(approval,decision,digest)}/>
+    <div className="composer-area composer-refined">{archived&&<div className="archive-banner"><span>此会话已归档，恢复后可以继续工作。</span><Button variant="secondary" busy={restoring} onClick={async()=>{setRestoring(true);try{await patch(`/conversations/${conversation.id}`,{archived:false});setArchived(false);onChangedRef.current();}catch(e){setError(errorText(e));}finally{setRestoring(false);}}}>恢复会话</Button></div>}<ErrorNotice message={chatError.message} onDismiss={() => setError('')}/>
+      {chatError.requiresNewSession && canSend && !archived && onNewSessionWithDraft &&
+        <Button variant="secondary" onClick={() => onNewSessionWithDraft(readDraft().text)}>新建会话并保留草稿</Button>}
+      <ErrorNotice message={history.error}/>{readbackIssue && <div role="status" className="run-outcome"><p>{readbackIssue}</p><Button variant="secondary" busy={refreshingRun} onClick={() => retryReadback.current?.()}>重新读取任务结果</Button></div>}{modelReconnectRequired && <ModelRecovery currentAvailable={modelReady} busy={active || loading || sending || savingModel || uploading || showContext || refreshingRun} pending={savingModel} onReconnect={() => void changeModel(selection, true)}/>}{!trial && active && run && <RunInteractions key={run.id} runId={run.id}/>}<PendingApprovals conversationId={conversation.id} approvals={approvals} busyId={decisionBusy} onDecision={(approval,decision,digest)=>decide(approval,decision,digest)}/>
       <MessageQueue queue={queue}/>
       <MCPAvailabilityNotice events={events}/>
       <ComposerFollowups key={assistance.followups.runId || 'pending'} value={assistance.followups} onOpen={assistance.loadFollowups} onChoose={assistance.chooseFollowup}/>

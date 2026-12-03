@@ -50,3 +50,5 @@
 
 /* Unavailable evidence is a notice, not an exportable result card. */
 .br-business-notice{margin:12px 0;padding:14px 16px;border:1px solid var(--line,#dce3eb);border-radius:8px;color:var(--ink,#182838);background:var(--paper,#f6f8fa);line-height:1.6}.br-business-notice p{margin:5px 0;font-size:14px}.br-business-notice small{font-size:12px;color:var(--muted,#68798a)}
+
+.br-dataset-description{min-width:0;overflow-wrap:anywhere}.br-dataset-description .br-table-scroll{margin:8px 0}.br-dataset-description tbody th{position:static}

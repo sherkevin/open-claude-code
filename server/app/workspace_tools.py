@@ -196,7 +196,7 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
                 offload_write(manual_search.search, service, current_user, active["id"], run_id, TOOL_CALL_ID.get() or uid(), arguments))
         tools.append(WorkspaceTool(manual_search.NAME,
             "查本人已绑定的业务操作手册。系统已知时传 system，query 使用原始问题或功能词，top_k 默认3、最多5。"
-            "根据命中片段说明操作，保留前提。证据不足请说明，勿展示手册名、页码或检索参数。",
+            "根据命中片段说明操作，保留前提。引用时沿用返回的标记，勿猜测手册名或页码。证据不足请说明。",
             {"query": str, "system": str, "top_k": int}, True, search_manual))
     if assistant.get("knowledge_base_ids") not in (None, "[]", []):
         async def search(arguments):

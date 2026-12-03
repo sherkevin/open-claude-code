@@ -242,6 +242,8 @@ class Service:
         return value
 
     def public_events(self, run_id, after):
+        from .run_trace import recover_legacy_upstream_events
+
         row = self.require("runs", run_id)
         label = self.public_run_model(row)["model"]
         events = self.db.events(run_id, after)
@@ -254,7 +256,8 @@ class Service:
                 data = event["data"]
                 if isinstance(data, dict) and data.get("tool_name") == DELEGATE_TASKS_TOOL:
                     data["arguments"] = public_tool_arguments(DELEGATE_TASKS_TOOL, data.get("arguments"))
-        return events
+        load_history = (lambda: self.db.events(run_id, 0)) if after > 0 else None
+        return recover_legacy_upstream_events(row, events, load_history)
 
     async def public_events_async(self, run_id, after):
         """SSE polling reads run on a worker thread, never the event loop."""
@@ -614,7 +617,7 @@ class Service:
         metadata = json.loads(row.get("execution_meta") or "{}")
         product_metadata = metadata.get("execution_kind") == "product_metadata"
         execution_kind = metadata.get("execution_kind")
-        local_reply = execution_kind in {"product_metadata", "private_reminder"}
+        local_reply = execution_kind in {"product_metadata", "private_reminder", "private_rule_review"}
         result["execution_kind"] = execution_kind if local_reply else "model"
         result["identity_source"] = "run_selection" if product_metadata else None
         result["model_call_count"] = 0 if local_reply else None
@@ -862,7 +865,9 @@ class Service:
                     route_decision.update({"mode": "fallback", "reason": getattr(error, "message", "路由失败，沿用当前模型")})
             selection = self.catalog.validate_snapshot(selection)
             provider_env = self.validated_provider(selection)
-            self.memory.refresh(user["id"], conversation_id)
+            # Harness verifies its immutable snapshot when it pins the run below.
+            if conversation_runtime_type(conversation) == "claude":
+                self.memory.refresh(user["id"], conversation_id)
             if not data["text"].strip() and not data["file_ids"] and not data.get("skill_ids"):
                 raise AppError(422, "EMPTY_MESSAGE", "请输入消息、选择 Skill 或添加附件")
             for file_id in data["file_ids"]:
@@ -908,10 +913,22 @@ class Service:
                 if schemas:
                     snapshot["argument_constraint_schemas"][connection["id"]] = schemas
             message_id, assistant_message_id, run_id, timestamp = uid(), uid(), uid(), now()
-            self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at,skills) VALUES(?,?,?,?,?,?,?,?)", (message_id, conversation_id, "user", data["text"], dump(data["file_ids"]), run_id, timestamp, dump([{key: skill[key] for key in ("id", "name", "revision")} for skill in skills])))
-            self.db.execute("INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at) VALUES(?,?,?,?,?,?,?)", (assistant_message_id, conversation_id, "assistant", "", "[]", run_id, timestamp))
-            self.db.execute("INSERT INTO runs(id,conversation_id,user_id,client_request_id,message_id,assistant_message_id,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)", (run_id, conversation_id, user["id"], data["client_request_id"], message_id, assistant_message_id, timestamp))
-            self.db.execute("UPDATE runs SET capability_snapshot=?,skill_snapshots=? WHERE id=?", (dump(snapshot), dump(effective_skills), run_id))
+            message_skills = [{key: skill[key] for key in ("id", "name", "revision")} for skill in skills]
+            self.db.executemany(
+                "INSERT INTO messages(id,conversation_id,role,text,file_ids,run_id,created_at,skills)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    (message_id, conversation_id, "user", data["text"], dump(data["file_ids"]),
+                     run_id, timestamp, dump(message_skills)),
+                    (assistant_message_id, conversation_id, "assistant", "", "[]", run_id, timestamp, "[]"),
+                ),
+            )
+            self.db.execute(
+                "INSERT INTO runs(id,conversation_id,user_id,client_request_id,message_id,assistant_message_id,"
+                "status,created_at,capability_snapshot,skill_snapshots) VALUES(?,?,?,?,?,?,'queued',?,?,?)",
+                (run_id, conversation_id, user["id"], data["client_request_id"], message_id,
+                 assistant_message_id, timestamp, dump(snapshot), dump(effective_skills)),
+            )
             self.knowledge.snapshot_for_run(run_id, snapshot, user)
             from urllib.parse import urlsplit
             try:

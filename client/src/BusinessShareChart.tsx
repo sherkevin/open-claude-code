@@ -1,5 +1,5 @@
 import {useId, useState} from 'react';
-import type {GroupShares} from './businessGroupShares';
+import type {GroupCounts} from './businessGroupShares';
 import './business-share-chart.css';
 
 const colors = ['#186b77','#bb5928','#476ca4','#8a57a0','#54834c','#b77c1b',
@@ -10,7 +10,7 @@ const compact = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractio
 const percent = (value: number,total: number) => value > 0 && value/total < 0.00005 ? '<0.01%'
   : value < total && value/total > 0.99995 ? '>99.99%' : proportion.format(value/total);
 
-export function BusinessShareChart({data}:{data: GroupShares}) {
+export function BusinessShareChart({data}:{data: GroupCounts}) {
   const titleId = useId();
   const [active,setActive] = useState<number | null>(null);
   const caption = data.complete ? '本次查询完整结果' : data.page ? `第 ${data.page} 页返回记录` : '本次返回记录';

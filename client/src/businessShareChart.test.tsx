@@ -78,3 +78,45 @@ describe('composition of source-bound grouped record counts',()=>{
     expect(requestedDisplay('怎么画环形图？').chart).toBeUndefined();
   });
 });
+
+describe('recommended category statistics from an authenticated grouped count',()=>{
+  const question='请按类别统计目录中各组记录数。只要分组汇总，不取业务明细。';
+  const table='aria-label="各组记录数统计表"';
+  const columns='aria-label="柱状图，可横向滚动"';
+  it('recommends one vertical column chart and an accessible same-receipt table without a chart keyword',()=>{
+    const f=fixture(); const out=render([f.start,f.end],question);
+    expect(out).toContain(table); expect(out).toContain(columns);
+    expect(out).toContain('<th scope="row">箱</th><td>2</td>');
+    expect(out).toContain('<th scope="row">件</th><td>6</td>');
+    expect(out).toContain('第 1 页返回结果 · 2 组 · 合计 8 条');
+    expect(out).toContain('全部分组尚未核实'); expect(out).not.toContain(ring);
+  });
+  it('preserves explicit tables, instructions against graphics, and questions about how statistics work',()=>{
+    const f=fixture(); const events=[f.start,f.end];
+    for(const q of [question+'只要表格。',question+'只要统计表。',question+'不需要画图。',question+'不必另行生成图。','怎么按分类统计各组记录数？','统计所有记录的总数','按月统计目录记录数','请按地区统计销售金额与单据数']) {
+      expect(render(events,q)).not.toContain(table); expect(render(events,q)).not.toContain(columns);
+    }
+    expect(render(events,question+'只要统计表。')).toContain('业务结果表格，可横向滚动');
+    expect(render(events,'按类别统计各组记录数，用环形图展示各组数字。')).toContain(ring);
+  });
+  it('covers all returned groups up to the native category limit; accepts zero counts but never derives rates from zero',()=>{
+    function many(n:number){
+      const f=fixture(Array.from({length:n},(_,i)=>({Unit_Name:'类别'+i,entries:0})));
+      f.args.rows=50; f.receipt.page_size=50;
+      return [f.start,f.end];
+    }
+    const forty=render(many(40),question);
+    expect(forty).toContain(table); expect(forty).toContain('<th scope="row">类别39</th><td>0</td>');
+    expect(render(many(41),question)).not.toContain(columns); expect(render(many(13))).not.toContain(ring);
+  });
+  it('declines to compare unverified, non-additive or calendar results',()=>{
+    const f=fixture(); const events=[f.start,f.end];
+    const changed={...f.start,data:{...f.start.data,arguments:{...f.args,select:[{field:'Unit_Name'},{aggregate:'sum',field:'quantity',alias:'entries'}]}}};
+    for(const invalid of [[f.end],[f.start,f.start,f.end],[...events,{...f.end,id:3,type:'tool.discarded'}],[changed,f.end]]) expect(render(invalid,question)).not.toContain(table);
+    const date=fixture([{Unit_Name:'2030-01-02',entries:1}]);
+    expect(render([date.start,date.end],question)).not.toContain(columns);
+    const unclassified=fixture([{Unit_Name:null,entries:0},{Unit_Name:'<分类>',entries:0}]);
+    const out=render([unclassified.start,unclassified.end],question);
+    expect(out).toContain('未分类（空值）'); expect(out).toContain('&lt;分类&gt;');
+  });
+});

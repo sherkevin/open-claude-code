@@ -17,6 +17,8 @@ from app.service import Service
 @pytest.fixture
 def system(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-bridge-fixture-only")
     app = create_app(Settings(data_dir=tmp_path, provider_settings="", model="test"))
     with TestClient(app):
         service = app.state.service

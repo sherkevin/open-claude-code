@@ -2489,7 +2489,8 @@ class RunManager:
                         status, error_code = "failed", "BUSINESS_FACT_CONFLICT"
                         error = "模型回答与宿主核验的业务合计冲突；原始回答已保留，不能作为已核验结论"
                         answer_text = conflict_answer(answer_text, business_results[0])
-            result = self.service.evidence.finalize(run_id, answer_text, used_source_ids=used_source_ids)
+            result = self.service.evidence.finalize(
+                run_id, answer_text, used_source_ids=used_source_ids, include_manual=status == "succeeded")
             self.service.db.execute("UPDATE messages SET text=?,citations=? WHERE id=?", (result["text"], dump(result["citations"]), message["id"]))
             self.service.db.event(run_id, "message.updated", {"message_id": message["id"], **result})
         if run.get("kind") == "compact" and status in {"failed", "cancelled", "interrupted"}:

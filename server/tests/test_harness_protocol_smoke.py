@@ -29,9 +29,10 @@ def test_missing_source_fails_without_launching_runtime(tmp_path):
 
 
 @pytest.mark.skipif(not (SOURCE / ".git").exists(), reason="Pinned upstream checkout is not present")
-def test_upstream_sdk_against_fake_peer():
+def test_upstream_sdk_against_fake_peer(tmp_path):
     result = subprocess.run(
-        [sys.executable, "-B", str(SCRIPT)], capture_output=True, text=True, timeout=20,
+        [sys.executable, "-B", str(SCRIPT), "--temp-root", str(tmp_path)],
+        capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout)

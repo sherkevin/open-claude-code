@@ -138,7 +138,9 @@ def test_provider_entities_are_candidates_and_relations_evidence_only(tmp_path, 
         assert metadata["provider_visual"]["usage"]["total_tokens"] == 30
 
 
-def test_search_result_and_run_citation_expose_document_links(system):
+def test_search_result_and_run_citation_expose_document_links(system, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-late-scope-only")
     _, service, user = system
     kb = service.knowledge.save({"name": "links"}, user)
     document = service.knowledge.upload(kb["id"], user, "manual.md", b"Pressure limit is 7 bar.")

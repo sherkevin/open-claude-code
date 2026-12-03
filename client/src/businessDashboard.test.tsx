@@ -38,7 +38,7 @@ it('uses the normal event boundary and retains separate receipt units, warnings 
     event(9, {success: false, business_result: {...card, title: '失败回执'}}),
     {...event(10, {business_result: {...card, title: '其他运行'}}), run_id: 'other'}];
   const html = render(events, '请生成报表看板');
-  expect(html).toContain('aria-label="业务结果看板"');
+  expect(html).toContain('aria-label="查询结果列表"');
   expect(html).toContain('title="区域：甲 · 季度：1"');
   expect(html).toContain('title="区域：未提供 · 季度：2"');
   expect(html).toContain('库存量（件）');
@@ -46,7 +46,7 @@ it('uses the normal event boundary and retains separate receipt units, warnings 
   expect(html).toContain('单值回执');
   expect(html.match(/class="business-result br-object-result"/g)).toHaveLength(2);
   expect(html).not.toMatch(/失败回执|其他运行/);
-  expect(render(events, '查看数据')).not.toContain('aria-label="业务结果看板"');
+  expect(render(events, '查看数据')).not.toContain('class="br-private-dashboard"');
   expect(render(events, '请用柱状图展示库存')).toContain('class="br-columns"');
   expect(render([], '生成看板')).toBe('');
 });
@@ -93,7 +93,7 @@ it('explains an ineligible date selection without claiming all points were drawn
 
 it.each(['请生成库存看板，不要图表', '请给我一个不含图表的看板'])('honors a chart-free board: %s', question => {
   const html = render([event(1)], question);
-  expect(html).toContain('aria-label="业务结果看板"');
+  expect(html).toContain('aria-label="查询结果列表"');
   expect(html).toContain('<table>');
   expect(html).not.toContain('class="br-bar-row"');
 });
@@ -159,7 +159,7 @@ describe('ordinary result card starting view', () => {
     const html = render([event(1)], question);
     expect(html.match(/<button[^>]*aria-pressed="true"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)<\/button>/)?.[1]).toBe(tab);
     expect(html.includes('<table>')).toBe(tab === '表格');
-    expect(html).not.toContain('aria-label="业务结果看板"');
+    expect(html).not.toContain('class="br-private-dashboard"');
   });
 
   it('honors a later explicit board or chart after a table request', () => {

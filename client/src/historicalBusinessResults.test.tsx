@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import HistoricalBusinessResults, { historicalResultMessages, loadHistoricalResult, parseHistoricalResult } from './HistoricalBusinessResults';
+import {DashboardAnswer} from './DashboardAnswer';
 import BusinessResults from './BusinessResult';
 import type { Message } from './types';
 
@@ -95,4 +96,19 @@ describe('historical trace is bound to the exact answer', () => {
     const result = parseHistoricalResult(value, target);
     expect(renderToStaticMarkup(<BusinessResults events={result.events} runId={result.runId} status={result.status}/>)).toBe('');
   });
+});
+
+
+it('keeps an unsupported model success claim behind a closed disclosure, and does not invent a state before reading the receipt',()=>{
+  const completed = {id:8,type:'run.completed',run_id:'run',created_at:'2026-01-01',data:{status:'succeeded'}};
+  const missing = renderToStaticMarkup(<DashboardAnswer runId="run" events={[completed]} status="succeeded"><p>看板已生成</p></DashboardAnswer>);
+  expect(missing).toContain('<strong>这次没有生成看板</strong>');
+  expect(missing).toContain('<details><summary>查看助手原答</summary><p>看板已生成</p></details>');
+  for(const out of [
+    renderToStaticMarkup(<DashboardAnswer runId="other" events={[completed]}/>),
+    renderToStaticMarkup(<DashboardAnswer runId="run" unavailable/>),
+  ]){
+    expect(out).not.toContain('<strong>这次没有生成看板</strong>');
+    expect(out).not.toContain('<strong>本次看板已生成</strong>');
+  }
 });

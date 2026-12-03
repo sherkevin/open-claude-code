@@ -318,6 +318,16 @@ describe('source detail presentation refinements',()=>{
     expect(renderToStaticMarkup(<SourceActions source={source('cited')}/>)).toBe('');
     expect(renderToStaticMarkup(<SourceActions source={{...source('cited'),original_url:'javascript:alert(1)'}}/>)).toBe('');
   });
+  it('shows retrieved manual evidence and opens the original through its source route',()=>{
+    const manual={...source('read','manual-source'),kind:'knowledge' as const,title:'业务手册'};
+    const cards=renderToStaticMarkup(<AnswerMarkdown text="Answer" citations={[manual]}/>);
+    expect(cards).toContain('手册片段已检索 · 未明确引用');
+    expect(cards).toContain('检索记录，不代表回答已据此核验');
+    const details={...manual,document_version:2,locator:{page:4},content_url:'/api/v1/sources/manual-source/content'};
+    const actions=renderToStaticMarkup(<SourceActions source={details}/>);
+    expect(actions).toContain('href="/api/v1/sources/manual-source/content#page=4"');
+    expect(actions).not.toContain('private-document');
+  });
   it('retains actual attachment and authenticated external-link actions',()=>{
     const attachment=renderToStaticMarkup(<SourceActions source={{...source('cited'),content_url:'/api/v1/files/file-1/content'}}/>);
     expect(attachment).toContain('modal-footer');

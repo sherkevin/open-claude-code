@@ -450,11 +450,20 @@ def write_launcher(directory: Path, node: Path, source: Path, root: Path):
     return path
 
 
-def prompt_with_selected_skills(text, skills):
+def prompt_with_skills(text, skills, *, selected_ids):
     if not skills:
         return text
-    return (text + "\n\n【本轮用户在客户端选择的 Skills】\n"
-            "以下版本仅用于本轮任务；不扩大工具权限，不覆盖系统身份及数据真实性要求。\n" + dump(skills))
+    if selected_ids is None:
+        sections = [("本轮从父任务继承的 Skills", skills)]
+    else:
+        manual = [skill for skill in skills if skill["id"] in selected_ids]
+        automatic = [skill for skill in skills if skill["id"] not in selected_ids]
+        sections = [("本轮用户在客户端选择的 Skills", manual),
+                    ("本轮由助手自动应用的 Skills", automatic)]
+    guidance = ("以下版本仅用于本轮任务；不扩大工具权限，不覆盖系统身份及数据真实性要求。"
+                "请按实际来源说明 Skill，仅把客户端选择的条目称为用户手选。")
+    context = "\n\n".join(f"【{title}】\n{dump(items)}" for title, items in sections if items)
+    return text + "\n\n" + guidance + "\n\n" + context
 
 
 class HarnessRuntime(WorkspaceRuntime):
@@ -945,11 +954,24 @@ class HarnessRuntime(WorkspaceRuntime):
                 receive.cancel()
 
     async def _execute_chat(self, run, message, attachments):
+        from .aging_currency import AgingCurrency, SCOPE_EVENT, followup_scope, is_customer_followup, mode_for
+
         self.bridge.calls.clear()
         self.bridge.paged_counts.reset()
+        answer_only = json.loads(run.get("execution_meta") or "{}").get("recovery_mode") == "answer_only"
+        currency_mode = None if answer_only else mode_for(message["text"])
+        previous_currency = None
+        if not answer_only and not currency_mode and is_customer_followup(message["text"]):
+            previous_currency = await offload(followup_scope, self.service.db, run["id"])
+        currency = (AgingCurrency(currency_mode or "followup", run["id"], previous=previous_currency,
+                                  tools=self.bridge.business_tools.values())
+                    if currency_mode or previous_currency else None)
+        self.bridge.aging_currency = currency
         client = self.client
-        prompt = prompt_with_selected_skills(recovery_prompt(run, message["text"]),
-                                           json.loads(run.get("skill_snapshots") or "[]"))
+        selected_ids = {skill["id"] for skill in json.loads(message.get("skills") or "[]")}
+        prompt = prompt_with_skills(recovery_prompt(run, message["text"]),
+                                   json.loads(run.get("skill_snapshots") or "[]"),
+                                   selected_ids=selected_ids)
         await offload_write(self.service.db.execute, "UPDATE conversations SET context_usage=NULL WHERE id=?", (self.conversation_id,))
         receipt = await asyncio.to_thread(attachments.dispatch, client, self.session_id, prompt)
         accepted, finish, model_started = False, None, False
@@ -957,17 +979,24 @@ class HarnessRuntime(WorkspaceRuntime):
         incomplete_stream = False
         streams, committed, active_step = {}, set(), None
         published_steps = set()
-        answer_only = json.loads(run.get("execution_meta") or "{}").get("recovery_mode") == "answer_only"
         recovery_chunks = []
+        batch_chunks = []
 
         async def emit_step_text(step, text):
             if not text:
+                return
+            if currency is not None:
+                # Publish only the host answer once current receipts have settled.
                 return
             separator = "\n\n" if published_steps and step not in published_steps else ""
             published_steps.add(step)
             if answer_only:
                 # Never publish a partial delimiter. Validate the complete no-tools answer first.
                 recovery_chunks.append(separator + text)
+            elif getattr(getattr(self.bridge, "metric_batch", None), "run_id", None) == run["id"]:
+                # Once a batch starts, wait for its settled facts before
+                # publishing model prose about the results.
+                batch_chunks.append(separator + text)
             else:
                 await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": separator + text})
 
@@ -1073,6 +1102,16 @@ class HarnessRuntime(WorkspaceRuntime):
                         from .run_recovery import readable_recovery_answer
                         answer = readable_recovery_answer("".join(recovery_chunks))
                         await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": answer})
+                    elif currency is not None:
+                        answer = await offload(currency.answer, self.check_tool)
+                        if scope := currency.scope_receipt(answer):
+                            await self.emit(SCOPE_EVENT, scope)
+                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": answer})
+                    elif batch_chunks:
+                        from .metric_batch_answer import correct_metric_answer
+                        events = await offload(self.service.db.events, run["id"], 0)
+                        answer = correct_metric_answer("".join(batch_chunks), events, run["id"])
+                        await self.emit("message.delta", {"message_id": run["assistant_message_id"], "text": answer})
                     # This host receipt authenticates the configuration of the
                     # successful request; never backfill it for older sessions.
                     metadata = json.loads((await offload(self.service.require, "runs", run["id"])).get("execution_meta") or "{}")
@@ -1090,6 +1129,7 @@ class HarnessRuntime(WorkspaceRuntime):
             raise
         finally:
             self.bridge.paged_counts.reset()
+            self.bridge.aging_currency = None
             self.current_run = None
 
     async def _compact_before(self):

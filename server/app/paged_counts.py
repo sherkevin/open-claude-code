@@ -5,6 +5,7 @@ import json
 import re
 
 from .business_results import project_business_result
+from .dataset_description import exact_dataset_description
 from .security import AppError
 
 
@@ -228,15 +229,10 @@ class PagedCounts:
                 "按同字段升序，保留原筛选，从第1页开始。可选择并排序的字段：" + encoded(fields))
 
     def remember(self, binding, args, result):
-        if set(args) != {"code"} or not isinstance(args["code"], str):
+        item = exact_dataset_description(args, result)
+        if item is None or item.get("query_available") is not True:
             return None
-        payload = result.get("structuredContent")
-        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
-            return None
-        items = [i for i in payload["items"] if isinstance(i, dict) and i.get("code") == args["code"] and i.get("kind") == "dataset"]
-        if len(items) != 1 or items[0].get("query_available") is not True or not isinstance(items[0].get("fields"), list):
-            return None
-        fields = tuple(f["name"] for f in items[0]["fields"] if isinstance(f, dict) and
+        fields = tuple(f["name"] for f in item["fields"] if isinstance(f, dict) and
                        valid_name(f.get("name")) and f.get("select") is True and f.get("sort") is True)
         if len(self.sortable) < 32 and 0 < len(fields) <= 128:
             self.sortable[binding, args["code"]] = fields

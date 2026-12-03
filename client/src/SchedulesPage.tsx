@@ -5,6 +5,7 @@ import { Button,EmptyState,ErrorNotice,Loader,PageHeader } from './components';
 import { ScheduleRow,changeScheduleLifecycle,scheduleLifecycleConfirmation,type Schedule } from './ConversationTasks';
 import type { Conversation } from './types';
 import ScheduleEditor from './ScheduleEditor';
+import PersonalReminderInbox from './PersonalReminderInbox';
 import ScheduleRunNow from './ScheduleRunNow';
 
 export type CatalogSchedule=Schedule & {
@@ -24,7 +25,18 @@ export function scopedSchedulePath(task:CatalogSchedule){
   return '/conversations/'+encodeURIComponent(task.conversation_id)+'/schedules';
 }
 
-export default function SchedulesPage({onOpen}:{onOpen:(conversation:Conversation,messageId?:string)=>void}){
+type PageProps={onOpen:(conversation:Conversation,messageId?:string)=>void};
+export default function SchedulesPage({onOpen,remindersEnabled=false}:PageProps & {remindersEnabled?:boolean}){
+  const [reminders,setReminders]=useState(false);
+  const showReminders=remindersEnabled&&reminders;
+  if(!remindersEnabled)return <TaskCatalog onOpen={onOpen}/>;
+  return <><div className="checkbox-row" role="group" aria-label="任务中心栏目">
+    <Button variant={!showReminders?'primary':'secondary'} aria-pressed={!showReminders} onClick={()=>setReminders(false)}>定时任务</Button>
+    <Button variant={showReminders?'primary':'secondary'} aria-pressed={showReminders} onClick={()=>setReminders(true)}>我的提醒</Button>
+  </div>{showReminders?<div className="page"><PageHeader eyebrow="任务中心" title="我的提醒" description="查看本人收到的站内提醒和待送达计划。"/><PersonalReminderInbox/></div>:<TaskCatalog onOpen={onOpen}/>}</>;
+}
+
+function TaskCatalog({onOpen}:PageProps){
   const [scope,setScope]=useState<Scope>('active'),[page,setPage]=useState<Catalog|null>(null),[loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[error,setError]=useState(''),[reload,setReload]=useState(0);
   const lock=useRef(false), request=useRef<AbortController|null>(null);
   const [editing,setEditing]=useState<CatalogSchedule|null>(null);

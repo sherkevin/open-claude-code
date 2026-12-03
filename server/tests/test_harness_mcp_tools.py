@@ -1112,3 +1112,57 @@ def test_native_text_only_error_returns_keep_only_the_verified_code_and_id(upstr
     assert KNOWN_REQUEST_ID not in tool_result_failure(result,KNOWN_REQUEST_ID).message
     conflict=SimpleNamespace(structuredContent={"code":"QUERY_EXECUTION_FAILED","request_id":KNOWN_REQUEST_ID},content=result.content)
     assert known_upstream_tool_error(conflict)==(None,None)
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny", "revoke"])
+def test_exact_dataset_description_receipt_requires_a_current_authorized_call(system, decision):
+    system.server.tools.append({
+        "name": "describe", "description": "Read the synthetic dataset schema.",
+        "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}},
+                        "required": ["code"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True},
+    })
+    system.server.structured_override = {"items": [{
+        "kind": "dataset", "code": "demo_orders", "query_available": True, "fields": [{
+            "name": "signed_on", "type": "date", "group": False, "sort": True,
+            "filter": ["gte", "lt"], "label": "fixture-private-label",
+            "examples": ["fixture-private-example"],
+        }],
+    }]}
+    discovered = asyncio.run(system.service.test_connection(system.connection["id"], user=system.owner))
+    assert discovered["status"] == "connected"
+    system.service.save_assistant({"connections": [{"connection_id": system.connection["id"],
+        "allowed_tools": ["describe"], "auto_approved_tools": []}]}, system.assistant["id"], user=system.owner)
+    new_run(system, permission_mode="manual")
+    system.server.delayed = decision == "revoke"
+
+    async def scenario():
+        task = asyncio.create_task(system.runtime.bridge.invoke(request(system, "describe", {"code": "demo_orders"})))
+        approval = await pending_approval(system)
+        assert approval["tool_name"] == canonical(system, "describe")
+        assert not system.server.calls
+        system.service.db.execute("UPDATE approvals SET decided_by=?,decision_source='user' WHERE id=?",
+                                  (system.owner["id"], approval["id"]))
+        system.actor.manager.approvals[approval["id"]].set_result("deny" if decision == "deny" else "allow")
+        try:
+            if decision == "revoke":
+                await wait_for_http_boundary(system)
+                system.service.save_assistant({"connections": []}, system.assistant["id"], user=system.owner)
+        finally:
+            system.server.released.set()
+        result = await asyncio.wait_for(task, 10)
+        emitted = completed(system)
+        assert bool(result.get("is_error")) == (decision != "allow")
+        if decision != "allow":
+            assert "dataset_description_receipt" not in emitted
+            return
+        assert system.server.calls[0]["arguments"] == {"code": "demo_orders"}
+        assert emitted["dataset_description_receipt"] == {
+            "schema_version": 1, "dataset": "demo_orders", "query_available": True, "field_count": 1,
+            "fields": [{"name": "signed_on", "type": "date", "group": False, "sort": True,
+                        "filter": ["gte", "lt"]}],
+        }
+        assert "fixture-private" not in dump(emitted)
+        assert "business_result" not in emitted
+
+    asyncio.run(scenario())

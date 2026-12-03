@@ -2,7 +2,7 @@ import type {BusinessResult} from './BusinessResult';
 import type {StreamEvent} from './types';
 
 type Slice = {label: string; value: number};
-export type GroupShares = {slices: Slice[]; total: number; complete: boolean; page?: number};
+export type GroupCounts = {slices: Slice[]; total: number; complete: boolean; page?: number};
 
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const field = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(v);
@@ -32,14 +32,23 @@ function countColumns(args: Record<string, unknown>, card: BusinessResult) {
   return {fieldNames: groups as string[], keys, metric};
 }
 
-function shares(start: StreamEvent, end: StreamEvent, result: BusinessResult): GroupShares | undefined {
+type CountView = 'share' | 'categories';
+
+function verifiedGroups(start: StreamEvent, end: StreamEvent, result: BusinessResult, view: CountView): GroupCounts | undefined {
   if (start.id >= end.id || start.data.tool_name !== end.data.tool_name || !/^mcp__c[0-9a-f]{32}__query$/.test(String(end.data.tool_name))
-      || result.synthetic === true || !result.rows.length || result.rows.length > 12) return;
+      || result.synthetic === true || !result.rows.length || result.rows.length > (view === 'share' ? 12 : 40)) return;
   const args = start.data.arguments;
   if (!record(args) || typeof args.dataset !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(args.dataset)) return;
   const selected = countColumns(args,result);
   if (!selected) return;
   const {keys,fieldNames,metric} = selected;
+  if (view === 'categories') {
+    if (keys.length !== 1) return;
+    const dimension = result.columns.find(column => column.key === keys[0]);
+    const temporal = /(?:^|[_.])(?:day|date|time|month|quarter|year|week)(?:$|[_.])|日期|季度|月份|年度/i;
+    if ([fieldNames[0],dimension?.label ?? '',dimension?.type ?? ''].some(s => temporal.test(s))
+        || result.rows.some(row => typeof row[keys[0]] === 'string' && /^\d{4}[-/年](?:\d{1,2}|Q[1-4])(?:$|[-/年月日T ])/.test(String(row[keys[0]])))) return;
+  }
   const receipt = end.data.matrix_receipt;
   let complete = false;
   let page: number | undefined;
@@ -68,6 +77,7 @@ function shares(start: StreamEvent, end: StreamEvent, result: BusinessResult): G
     const value = row[metric];
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return;
     const group = keys.map(k => row[k]);
+    if (group.some(value => value === undefined)) return;
     const identity = JSON.stringify(group);
     const label = group.map(v => v === null ? '未分类（空值）' : v === '' ? '（空文本）'
       : v === true ? '是' : v === false ? '否' : String(v)).join(' / ');
@@ -77,11 +87,11 @@ function shares(start: StreamEvent, end: StreamEvent, result: BusinessResult): G
     total += value;
     slices.push({label,value});
   }
-  if (!positive(total)) return;
+  if (!Number.isSafeInteger(total) || (view === 'share' && total === 0)) return;
   return {slices,total,complete,page};
 }
 
-export function groupShareResults(events: StreamEvent[], runId: string, cards: {event: StreamEvent; result: BusinessResult}[]) {
+export function groupCountResults(events: StreamEvent[], runId: string, cards: {event: StreamEvent; result: BusinessResult}[], view: CountView) {
   const starts = new Map<string,StreamEvent | null>();
   const ends = new Map<string,number>();
   const discarded = new Set<string>();
@@ -92,7 +102,7 @@ export function groupShareResults(events: StreamEvent[], runId: string, cards: {
     if (e.type === 'tool.completed') ends.set(id,(ends.get(id) ?? 0)+1);
     if (e.type === 'tool.discarded') discarded.add(id);
   }
-  const result = new Map<number,GroupShares>();
+  const result = new Map<number,GroupCounts>();
   for (const card of cards) {
     const e = card.event;
     const id = e.data.tool_call_id;
@@ -100,7 +110,7 @@ export function groupShareResults(events: StreamEvent[], runId: string, cards: {
     const start = starts.get(id);
     if (!start || e.run_id !== runId || e.type !== 'tool.completed' || e.data.success !== true
         || e.data.subagent_child_id || start.data.subagent_child_id || discarded.has(id) || ends.get(id) !== 1) continue;
-    const data = shares(start,e,card.result);
+    const data = verifiedGroups(start,e,card.result,view);
     if (data) result.set(e.id,data);
   }
   return result;

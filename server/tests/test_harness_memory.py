@@ -22,6 +22,8 @@ NEW_SENTINEL = "NEW-MEMORY-SENTINEL-827"
 @pytest.fixture
 def memory_client(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_KNOWLEDGE_EMBEDDING_MODEL", "local-lexical-v1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-memory-fixture-only")
     settings = Settings(
         data_dir=tmp_path,
         provider_settings="",

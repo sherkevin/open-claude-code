@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Database, RefreshCw } from 'lucide-react';
 import { api, errorText } from './api';
 import { Button, ErrorNotice, Loader, Modal } from './components';
 import BusinessResults, { businessNoticesFromEvents, resultsFromEvents } from './BusinessResult';
+import {DashboardAnswer} from './DashboardAnswer';
+import { datasetDescriptionsFromEvents } from './DatasetDescriptions';
 import type { Message, StreamEvent } from './types';
 
-type ResultTarget = { conversationId: string; runId: string; messageId: string; question?: string };
+type ResultTarget = { conversationId: string; runId: string; messageId: string; question?: string; dashboardAnswer?: ReactNode };
 type HistoricalResult = { runId: string; events: StreamEvent[]; status: 'succeeded' | 'failed' };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -53,19 +55,39 @@ function HistoricalResultAction(target: ResultTarget) {
   const [error, setError] = useState('');
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
-  const load = async () => {
+  const probe=useRef<HTMLDivElement>(null);
+  const {conversationId,runId,messageId}=target;
+  const hasAnswer=target.dashboardAnswer!==undefined;
+  const load=useCallback(async (show=true)=>{
     request.current?.abort();
     const controller = new AbortController(); request.current = controller;
-    setOpen(true); setLoading(true); setResult(null); setError('');
+    if(show)setOpen(true);
+    setLoading(true); setResult(null); setError('');
     try {
-      const next = await loadHistoricalResult(target, controller.signal);
+      const next = await loadHistoricalResult({conversationId,runId,messageId}, controller.signal);
       if (!controller.signal.aborted) setResult(next);
     } catch (e) { if (!controller.signal.aborted) setError(errorText(e)); }
     finally { if (!controller.signal.aborted) setLoading(false); }
+  },[conversationId,runId,messageId]);
+  useEffect(()=>{
+    const node=probe.current;
+    if(!hasAnswer||!node)return;
+    if(typeof IntersectionObserver==='undefined'){void load(false);return;}
+    const observer=new IntersectionObserver(entries=>{
+      if(entries.some(e=>e.isIntersecting)){observer.disconnect();if(!request.current||request.current.signal.aborted)void load(false);}
+    });
+    observer.observe(node);
+    return ()=>observer.disconnect();
+  },[hasAnswer,load]);
+  const close = () => {
+    setOpen(false);
+    if(!hasAnswer){request.current?.abort();setResult(null);setError('');setLoading(false);}
   };
-  const close = () => { request.current?.abort(); setOpen(false); setResult(null); setError(''); setLoading(false); };
-  const hasResults = result && (resultsFromEvents(result.events, result.runId, result.status).length > 0 || businessNoticesFromEvents(result.events, result.runId, result.status).length > 0);
+  const hasResults = result && (resultsFromEvents(result.events, result.runId, result.status).length > 0
+    || businessNoticesFromEvents(result.events, result.runId, result.status).length > 0
+    || datasetDescriptionsFromEvents(result.events, result.runId, result.status).length > 0);
   return <>
+    {hasAnswer&&<div ref={probe}><DashboardAnswer runId={target.runId} events={result?.events} status={result?.status} unavailable={!!error} hasResultAction>{target.dashboardAnswer}</DashboardAnswer></div>}
     <Button variant="ghost" onClick={() => void load()}><Database size={15}/>查看本次业务结果</Button>
     {open && <Modal title="本次业务结果" description="历史查询结果。数据时间与查询范围见各结果卡片。" wide onClose={close}>
       <div className="modal-body">

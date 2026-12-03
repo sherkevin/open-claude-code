@@ -1,9 +1,9 @@
 import type { BusinessResult, ResultColumn } from './BusinessResult';
 
 export type ComparisonStyle = 'bar' | 'column' | 'line';
-type DisplayRequest = { dashboard: boolean; chart?: ComparisonStyle | 'auto' | 'donut'; suppressChart?: boolean; table?: boolean };
+type DisplayRequest = { dashboard: boolean; chart?: ComparisonStyle | 'auto' | 'donut'; suppressChart?: boolean; table?: boolean; categoryCounts?: boolean };
 
-const viewNames = /报表看板|看板|仪表盘|\bdashboard\b|柱状图|条形图|折线图|环形图|饼图|图表/gi;
+const viewNames = /数据大屏|报表看板|看板|整屏|仪表盘|\bdashboard\b|柱状图|条形图|折线图|环形图|饼图|图表/gi;
 const chartStyles: Record<string, ComparisonStyle | 'auto' | 'donut'> = {
   图表: 'auto', 条形图: 'bar', 柱状图: 'column', 折线图: 'line', 环形图: 'donut', 饼图: 'donut',
 };
@@ -15,10 +15,10 @@ function tablePreference(clause: string): boolean | undefined {
   const negation = /^(?:不要|不用|无需|不必|不需要|不想|禁止|别|不)/;
   const command = instruction.replace(negation, '')
     .replace(/^(?:把|将)(?:本次|此次|这些)?(?:查询|返回|统计)?的?(?:结果|数据|明细)/, '');
-  const tableView = /^(?:改为|改成|改用|只要|只看|展示|显示|查看|打开|返回|整理成|列成)?(?:表格|原表|列表)$/.test(command);
+  const tableView = /^(?:改为|改成|改用|只要|只看|展示|显示|查看|打开|返回|整理成|列成)?(?:表格|统计表|汇总表|原表|列表)$/.test(command);
   if (tableView) return !negation.test(instruction);
 
-  const format = /^(?:仅|只)?(?:用|使用|采用|以|按)(?:表格|原表|列表)(?:的?(?:形式|方式))?(.*)$/.exec(command);
+  const format = /^(?:仅|只)?(?:用|使用|采用|以|按)(?:表格|统计表|汇总表|原表|列表)(?:的?(?:形式|方式))?(.*)$/.exec(command);
   if (!format) return undefined;
   const showResult = /^(?:来)?(?:展示|显示|呈现|列出|返回|输出)(?:出来)?(?:(?:本次|此次|这些)?(?:查询|返回|统计)?的?(?:结果|数据|明细))?$/;
   if (!format[1] || showResult.test(format[1])) return !negation.test(instruction);
@@ -75,6 +75,14 @@ export function requestedDisplay(question: string): DisplayRequest {
         display.suppressChart = negative;
       } else display.dashboard = !negative;
     }
+  }
+  // Only a grouped record-count receipt can turn this recommendation into a chart.
+  const groupRequest = /(?:按|依照|根据|按照).{1,36}(?:统计|汇总|分组)|(?:统计|汇总).{0,36}(?:各组|每组|分类|各类|按.{1,18}分组)|(?:各组|各类).{0,18}(?:统计|汇总)/;
+  const noGraphic = /(?:只要|只需|仅需|只看|仅看|仅返回|只返回|只列|只给)(?:一张|一个)?(?:表格|统计表|汇总表|列表|数字|总数|文字)|(?:不需要|不必|不要|不用|无需|别)(?:再|另行)?(?:画|绘|生成|展示|显示|提供|给)?(?:任何)?(?:图|可视化|作图)/;
+  if (!display.chart && !display.table && !display.suppressChart && !display.dashboard && groupRequest.test(text)
+      && !noGraphic.test(text)
+      && !/怎么|如何|为什么|教程|支持.{0,12}统计|什么是|举例|趋势|折线|占比|比例|金额|平均|合计数量|按[年月日周季]|按日期|不(?:要|用|必|需)(?:再)?(?:分组|统计|汇总)/.test(text)) {
+    display.categoryCounts = true;
   }
   return display;
 }
