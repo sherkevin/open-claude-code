@@ -139,10 +139,18 @@ def model_server(request):
                             "CASE_CHILD_2 整理交付检查清单。内部参考 PRIVATE_TASK_DETAIL_2。",
                         ]}
                     tool_call = name, arguments
+                block_index = 0
                 if tool_call:
+                    # Only explicitly opted-in synthetic replies exercise
+                    # provisional text before a tool call.
+                    if choose_reply and getattr(request.param, "emit_tool_preamble", False) and answer:
+                        event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+                        event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": answer}})
+                        event("content_block_stop", {"index": 0})
+                        block_index = 1
                     name, arguments = tool_call
-                    event("content_block_start", {"index": 0, "content_block": {"type": "tool_use", "id": f"call-{len(requests)}", "name": name, "input": {}}})
-                    event("content_block_delta", {"index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments)}})
+                    event("content_block_start", {"index": block_index, "content_block": {"type": "tool_use", "id": f"call-{len(requests)}", "name": name, "input": {}}})
+                    event("content_block_delta", {"index": block_index, "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments)}})
                     reason = "tool_use"
                 else:
                     reason = "max_tokens" if max_tokens else "end_turn"
@@ -159,7 +167,7 @@ def model_server(request):
                             return
                         event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": answer[2:]}})
                 if not empty_limit:
-                    event("content_block_stop", {"index": 0})
+                    event("content_block_stop", {"index": block_index})
                 event("message_delta", {"delta": {"stop_reason": reason, "stop_sequence": None},
                                         "usage": {} if "CASE_USAGE_MISSING" in text else {"output_tokens": 800 if max_tokens else 0 if "CASE_USAGE_ZERO" in text else 6 if compaction_request else 8}})
                 if "CASE_CHILD_LIMIT_NO_STOP" not in text:
