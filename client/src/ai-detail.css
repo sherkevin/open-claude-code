@@ -71,7 +71,7 @@
   .zhixing-theme .chat-page .chat-heading {flex:none;min-width:0;align-items:flex-start}
   .zhixing-theme .chat-page .chat-heading>div {min-width:0;flex:1}
   .zhixing-theme .chat-page .chat-heading h1 {max-width:100%;white-space:normal;overflow-wrap:anywhere;line-height:24px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-  .zhixing-theme .chat-page .chat-actions {align-self:flex-end;flex-wrap:nowrap;gap:4px}
+  .zhixing-theme .chat-page .chat-actions {align-self:flex-end;max-width:100%;min-width:0;flex-wrap:wrap;justify-content:flex-end;gap:4px}
   .zhixing-theme .chat-page .chat-actions :is(.icon-button,.feed-toggle) {min-height:44px;min-width:44px}
 }
 /* Only the real active run mounts these decorations; no numeric progress is implied. */

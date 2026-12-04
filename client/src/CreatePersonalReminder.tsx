@@ -1,5 +1,6 @@
 import {useRef,useState,type FormEvent} from 'react';
-import {Bell} from 'lucide-react';
+import {Bell,Check,Clock3} from 'lucide-react';
+import './personal-reminder.css';
 import {clientRequestId,errorText,post} from './api';
 import {Button,ErrorNotice,Modal} from './components';
 import {formatReminderTime,type Reminder} from './personalReminders';
@@ -34,11 +35,31 @@ export function CreatePersonalReminder({conversationId}:{conversationId:string})
     }catch(err){setError(errorText(err));}
     finally{pending.current=false;setBusy(false);}
   }
-  return <><Button variant="ghost" onClick={start}><Bell size={15}/>提醒我</Button>{open&&<Modal title="提醒我" description="到时会在本站的“我的提醒”中收到消息。" onClose={()=>{if(!pending.current)setOpen(false);}}>
-    {saved?<div className="modal-body" role="status"><p>提醒已创建 · {formatReminderTime(saved.scheduled_at)}</p><p>{saved.text}</p><Button onClick={()=>setOpen(false)}>完成</Button></div>:
-      <form className="modal-body form-stack" onSubmit={submit}><label>提醒内容<textarea required maxLength={2000} value={text} disabled={busy} onChange={e=>setText(e.target.value)} rows={3}/></label>
-        <label>提醒时间（{Intl.DateTimeFormat().resolvedOptions().timeZone}）<input type="datetime-local" required value={when} disabled={busy} onChange={e=>setWhen(e.target.value)}/></label>
-        <ErrorNotice message={error}/><div className="checkbox-row"><Button type="submit" busy={busy}>创建提醒</Button><Button variant="secondary" disabled={busy} onClick={()=>setOpen(false)}>取消</Button></div>
+  const zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const close=()=>{if(!pending.current)setOpen(false);};
+  return <>
+    <Button variant="ghost" onClick={start}><Bell size={15}/>提醒我</Button>
+    {open&&<Modal title={saved?'提醒已创建':'提醒我'} onClose={close}
+      icon={<span className="reminder-icon" aria-hidden="true">{saved?<Check size={22}/>:<Bell size={22}/>}</span>}
+      description="到时请在「我的提醒」查看。">
+      {saved?<div className="modal-body reminder-body" role="status">
+        <strong><Clock3 size={16}/> {formatReminderTime(saved.scheduled_at)}</strong>
+        <p>{saved.text}</p>
+        <div className="reminder-actions"><Button onClick={close}>完成</Button></div>
+      </div>:<form className="modal-body reminder-body" onSubmit={submit}>
+        <label>提醒内容
+          <textarea required maxLength={2000} value={text} disabled={busy} onChange={e=>setText(e.target.value)}
+            placeholder="例如，跟进今天的采购订单" rows={3}/>
+        </label>
+        <label><span>提醒时间<small><Clock3 size={14}/>{zone==='Asia/Shanghai'?'北京时间':zone}</small></span>
+          <input type="datetime-local" required value={when} disabled={busy} onChange={e=>setWhen(e.target.value)}/>
+        </label>
+        <ErrorNotice message={error}/>
+        <div className="reminder-actions">
+          <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
+          <Button type="submit" busy={busy}>创建提醒</Button>
+        </div>
       </form>}
-  </Modal>}</>;
+    </Modal>}
+  </>;
 }
