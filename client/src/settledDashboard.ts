@@ -32,6 +32,29 @@ function dashboardCalls(events:StreamEvent[],runId:string){
 // Use the host settlement for business labels and the individual ERP receipt for
 // values. Never treat a plan, generated answer, or a follow-up from another run as data.
 export function settledDashboard(events:StreamEvent[],runId:string):MetricBoard|undefined {
+  return checkedCounts(events,runId);
+}
+
+// Earlier hosts hashed the same query as UTF-8 for the batch and escaped JSON
+// for the single count. Accept that pair only after verifying both digests.
+async function matchesLegacyPair(args:Record<string,unknown>,batch:string,receipt:string) {
+  const json=JSON.stringify(args,(_,v)=>object(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+  const escaped=json.replace(/[\u007f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+  async function digest(text:string) {
+    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  }
+  return json!==escaped && await digest(json)===batch && await digest(escaped)===receipt;
+}
+
+export async function legacyComparison(events:StreamEvent[],runId:string) {
+  const proofs:Promise<boolean>[]=[];
+  const board=checkedCounts(events,runId,proofs);
+  const valid=await Promise.all(proofs);
+  return valid.length && valid.every(Boolean) ? board : undefined;
+}
+
+function checkedCounts(events:StreamEvent[],runId:string,proofs?:Promise<boolean>[]):MetricBoard|undefined {
   const context=dashboardCalls(events,runId);
   if(!context)return;
   const {scoped,pair}=context;
@@ -58,10 +81,13 @@ export function settledDashboard(events:StreamEvent[],runId:string):MetricBoard|
     const counted=receipt.counts[0],selected=Array.isArray(args.select)&&args.select.length===1?args.select[0]:undefined;
     if(!object(counted)||!object(selected)||[counted,selected].some(c=>c.alias!==item.alias||c.aggregate!==item.aggregate||c.field!==item.field)
       ||counted.value!==item.value||projection.rows[0][item.alias]!==item.value||Object.keys(projection.rows[0]).length!==1
-      ||(receipt.request_sha256!==undefined&&receipt.request_sha256!==item.query_sha256)
       ||(args.filters!==undefined&&!Array.isArray(args.filters))||(Array.isArray(args.filters)?args.filters.length:0)!==item.filter_count
       ||ids.has(item.tool_call_id)||hashes.has(item.query_sha256)||labels.has(item.label))return;
-    if(item.filter_count && (receipt.request_sha256!==item.query_sha256 || receipt.requested_filter_count!==item.filter_count)) return;
+    if(item.filter_count && receipt.requested_filter_count!==item.filter_count) return;
+    if((item.filter_count || receipt.request_sha256!==undefined) && receipt.request_sha256!==item.query_sha256){
+      if(!proofs||!item.filter_count||typeof receipt.request_sha256!=='string'||!globalThis.crypto?.subtle)return;
+      proofs.push(matchesLegacyPair(args,item.query_sha256,receipt.request_sha256).catch(()=>false));
+    }
     scopeVerified=scopeVerified && receipt.scope_verified===true;
     hashes.add(item.query_sha256); ids.add(item.tool_call_id); labels.add(item.label);
     metrics.push({label:item.label,value:item.value,receiptId:call.end.id,
