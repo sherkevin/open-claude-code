@@ -377,6 +377,110 @@ def test_manual_approval_checks_the_live_catalog_before_call(system, change):
         assert event["error_code"] == expected
 
 
+def test_schema_drift_refreshes_only_future_runs_and_requires_fresh_approval(system):
+    def connection():
+        return system.service.require("connections", system.connection["id"])
+
+    before = connection()
+    system.server.methods.clear()
+    system.server.tools[0]["inputSchema"]["properties"]["limit"]["maximum"] = 4
+    system.server.tools[1]["description"] = "This unrelated change must not be imported."
+    result = asyncio.run(system.runtime.bridge.invoke(request(system)))
+    assert result["is_error"] and completed(system)["error_code"] == "HARNESS_MCP_SCHEMA_CHANGED"
+    assert not completed(system)["source_ids"] and not system.server.calls
+    assert system.server.methods == ["initialize", "notifications/initialized", "tools/list"]
+    expected = json.loads(before["tools"])
+    expected[0]["inputSchema"] = system.server.tools[0]["inputSchema"]
+    assert connection() == {**before, "tools": dump(expected)}
+    previous = system.runtime.config["mcp_inventory"]
+    assert new_run(system)["mcp_inventory"] != previous
+
+    async def fresh_request():
+        task = asyncio.create_task(system.runtime.bridge.invoke(request(system)))
+        approval = await pending_approval(system)
+        assert not system.server.calls
+        system.service.db.execute("UPDATE approvals SET decided_by=? WHERE id=?", (system.owner["id"], approval["id"]))
+        system.actor.manager.approvals[approval["id"]].set_result("allow")
+        assert not (await asyncio.wait_for(task, 8)).get("is_error")
+        assert len(system.server.calls) == 1 and completed(system)["source_ids"]
+
+    asyncio.run(fresh_request())
+
+    # Even after cooldown, going back to the old contract cannot restore its previous approval.
+    from mcp.types import Tool
+    from app.session_permissions import automatic_decision
+    availability = system.service.mcp_availability
+    availability.next_attempt.clear()
+    previous_tool = Tool.model_validate(json.loads(before["tools"])[0])
+    assert not asyncio.run(availability.remember_schema(connection(), previous_tool, None, system.runtime.current_run))
+    assert automatic_decision(system.service, system.runtime.current_run, canonical(system, "read_records")) is None
+    assert connection() == {**before, "tools": dump(expected)}
+
+
+def test_drift_requires_current_owner_review_and_never_refreshes_team_tools(system):
+    from mcp.types import Tool
+    service = system.service
+    availability = service.mcp_availability
+    original = service.require("connections", system.connection["id"])
+    live = system.server.tools[0]
+    live["inputSchema"]["properties"]["limit"]["maximum"] = 4
+    remote = Tool.model_validate(live)
+    run = system.runtime.current_run
+    for changes in ({"scope": "team"}, {"owner_id": "other"}, {"read_only_review_revision": 0,
+                    "read_only_certifications": "{}"}, {"revision": original["revision"] + 1}):
+        assert not asyncio.run(availability.remember_schema({**original, **changes}, remote, None, run))
+        assert not availability.next_attempt
+    review_fixture_connection(service, original["id"], system.owner, names=())
+    revoked = service.require("connections", original["id"])
+    assert not asyncio.run(availability.remember_schema(revoked, remote, None, run))
+    assert not availability.next_attempt
+    assert not asyncio.run(availability.remember_schema(original, remote, None, run))
+    assert service.require("connections", original["id"]) == revoked
+
+
+@pytest.mark.parametrize("change", ["duplicate", "unsupported", "credential", "description", "cooldown", "in_flight", "stale"])
+def test_drift_does_not_replace_unverified_or_concurrently_updated_tools(system, change):
+    service, cid = system.service, system.connection["id"]
+    before = service.require("connections", cid)
+    live = system.server.tools[0]
+    schema = live["inputSchema"]
+    schema["properties"]["limit"]["maximum"] = 4
+    key = cid, before["revision"]
+    if change == "duplicate":
+        system.server.tools.append(copy.deepcopy(live))
+    elif change == "unsupported":
+        schema["type"] = "array"
+    elif change == "credential":
+        schema["description"] = SYNTHETIC_CREDENTIAL
+    elif change == "description":
+        live["description"] = "unreviewed replacement"
+    elif change == "cooldown":
+        service.mcp_availability.next_attempt[key] = time.monotonic() + 60
+    elif change == "in_flight":
+        service.mcp_availability.in_flight.add(key)
+    elif change == "stale":
+        system.server.delayed = True
+        system.server.delay_method = "tools/list"
+        system.server.started.clear()
+
+    async def invoke():
+        task = asyncio.create_task(system.runtime.bridge.invoke(request(system)))
+        if change == "stale":
+            try:
+                await wait_for_http_boundary(system)
+                service.db.execute("UPDATE connections SET last_tested_at='newer' WHERE id=?", (cid,))
+            finally:
+                system.server.released.set()
+        return await asyncio.wait_for(task, 10)
+
+    assert asyncio.run(invoke())["is_error"]
+    assert not system.server.calls and not completed(system)["source_ids"]
+    assert completed(system)["error_code"] == "HARNESS_MCP_SCHEMA_CHANGED"
+    if change == "stale":
+        before["last_tested_at"] = "newer"
+    assert service.require("connections", cid) == before
+
+
 def test_automatic_approval_rejects_live_definition_change_before_call(system):
     certify_read(system)
     new_run(system, permission_mode="auto")
