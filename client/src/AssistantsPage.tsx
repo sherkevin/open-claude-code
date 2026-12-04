@@ -10,7 +10,8 @@ import type { AssistantDraftNavigation } from './AssistantDetailPage';
 import { loadConnectionHandoff, type ConnectionSetupContext } from './connectionHandoff';
 import AiIdentity from './AiIdentity';
 
-export default function AssistantsPage({ onChanged, onOpen, admin, onDirtyChange, onSavingChange, requestNavigation, draftEpoch, connectionSetup, onReturnToConnection, onStartAssistant }: {
+export default function AssistantsPage({ pinnedId, onChanged, onOpen, admin, onDirtyChange, onSavingChange, requestNavigation, draftEpoch, connectionSetup, onReturnToConnection, onStartAssistant }: {
+  pinnedId?: string;
   onChanged: () => void;
   onOpen: (assistant: Assistant) => void;
   admin: boolean;
@@ -33,19 +34,21 @@ export default function AssistantsPage({ onChanged, onOpen, admin, onDirtyChange
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  const fixed = pinnedId !== undefined;
+  const visible = fixed ? items.filter(item => item.id === pinnedId) : items;
   const openEditor = (assistant: Assistant | 'new') => requestNavigation(() => { setSuccess(''); setEditor(assistant); });
   const saved = savedForConnection?.connectionId === connectionSetup?.id ? savedForConnection?.assistant : undefined;
   return <div className="page">
-    <PageHeader eyebrow="业务配置" title="助手设置" description="设置助手的业务规则、数据连接与成员权限。" actions={!connectionSetup && <Button onClick={() => openEditor('new')}><Plus size={17}/>新建助手</Button>}/>
+    <PageHeader eyebrow="业务配置" title="助手设置" description="设置助手的业务规则、数据连接与成员权限。" actions={!fixed && !connectionSetup && <Button onClick={() => openEditor('new')}><Plus size={17}/>新建助手</Button>}/>
     {connectionSetup && <section className="connection-setup-context" aria-label="连接配置引导">
-      <div><h2>为「{connectionSetup.name}」配置助手</h2><p>选择下方有编辑权限的现有助手，或新建助手。进入配置后，请勾选此连接并选择允许的工具。</p></div>
-      <div className="connection-setup-actions"><Button onClick={() => openEditor('new')}><Plus size={16}/>新建助手</Button>{onReturnToConnection && <Button variant="secondary" onClick={onReturnToConnection}>返回该连接</Button>}</div>
+      <div><h2>为「{connectionSetup.name}」配置助手</h2><p>{fixed ? '请核对当前业务助手。' : '选择下方有编辑权限的现有助手，或新建助手。'}进入配置后，请勾选此连接并选择允许的工具。</p></div>
+      <div className="connection-setup-actions">{!fixed && <Button onClick={() => openEditor('new')}><Plus size={16}/>新建助手</Button>}{onReturnToConnection && <Button variant="secondary" onClick={onReturnToConnection}>返回该连接</Button>}</div>
     </section>}
     <ErrorNotice message={error} onDismiss={() => setError('')}/><SuccessNotice message={success}/>
     {connectionSetup && saved && !editor && <SavedConnectionHandoff key={`${connectionSetup.id}-${saved.id}-${saved.revision}`} setup={connectionSetup} saved={saved} onReturn={onReturnToConnection} onEdit={() => openEditor(saved)} onStart={onStartAssistant}/>}
-    {loading ? <Loader/> : !items.length ? <EmptyState icon={<Bot size={32}/>} title="尚未创建助手" description="新建助手，填写业务规则并选择需要的数据连接。" action={<Button onClick={() => openEditor('new')}><Plus size={17}/>新建助手</Button>}/> : <div className="assistant-settings-list">{items.map(a => <article key={a.id} className="assistant-setting-card">
-      <AiIdentity size="small"/><div className="assistant-setting-content"><div className="card-title-line"><h2>{a.name}</h2><ScopeBadge scope={a.scope}/><span className={`badge ${a.enabled ? 'green' : ''}`}>{a.enabled ? '已启用' : '已停用'}</span></div><p>{a.description || '暂无描述'}</p><div className="setting-tags"><span><Network size={14}/>{a.connections.length} 个MCP</span><span><BookOpen size={14}/>{a.knowledge_base_ids?.length || 0} 个知识库</span><span><Sparkles size={14}/>{a.skill_ids?.length || 0} 个 Skills</span>{a.web_search_enabled && <span><Globe size={14}/>网页搜索</span>}<span><Users size={14}/>{a.scope === 'private' ? '仅自己' : a.access.all_members ? '所有成员' : `${a.access.user_ids.length} 位指定成员`}</span><span><ShieldCheck size={14}/>{a.connections.reduce((n, c) => n + c.allowed_tools.length, 0)} 个已授权工具</span></div></div>
-      <div className="setting-actions"><Button variant="ghost" onClick={() => onOpen(a)}>查看助手<ArrowRight size={14}/></Button>{canEdit(a, admin) && <><Button variant="secondary" onClick={() => openEditor(a)}><Pencil size={15}/>{connectionSetup ? '配置此助手' : '编辑'}</Button>{(admin||a.scope==='private')&&<button className="icon-button danger-text" aria-label={`删除 ${a.name}`} onClick={() => setDeleting(a)}><Trash2 size={17}/></button>}</>}</div>
+    {loading ? <Loader/> : fixed && !visible.length ? <p>业务助手暂不可用，请刷新或联系管理员。</p> : !visible.length ? <EmptyState icon={<Bot size={32}/>} title="尚未创建助手" description="新建助手，填写业务规则并选择需要的数据连接。" action={<Button onClick={() => openEditor('new')}><Plus size={17}/>新建助手</Button>}/> : <div className="assistant-settings-list">{visible.map(a => <article key={a.id} className="assistant-setting-card">
+      <AiIdentity size="small"/><div className="assistant-setting-content"><div className="card-title-line"><h2>{a.name}</h2><ScopeBadge scope={a.scope}/><span className={`badge ${a.enabled ? 'green' : ''}`}>{a.enabled ? '已启用' : '已停用'}</span></div><p>{a.description || '暂无描述'}</p><div className="setting-tags"><span><Network size={14}/>{a.connections.length} 个{fixed ? '数据连接' : 'MCP'}</span><span><BookOpen size={14}/>{a.knowledge_base_ids?.length || 0} 个知识库</span><span><Sparkles size={14}/>{a.skill_ids?.length || 0} 个{fixed ? '技能' : ' Skills'}</span>{a.web_search_enabled && <span><Globe size={14}/>网页搜索</span>}<span><Users size={14}/>{a.scope === 'private' ? '仅自己' : a.access.all_members ? '所有成员' : `${a.access.user_ids.length} 位指定成员`}</span><span><ShieldCheck size={14}/>{a.connections.reduce((n, c) => n + c.allowed_tools.length, 0)} 个已授权工具</span></div></div>
+      <div className="setting-actions"><Button variant="ghost" onClick={() => onOpen(a)}>查看助手<ArrowRight size={14}/></Button>{canEdit(a, admin) && <><Button variant="secondary" onClick={() => openEditor(a)}><Pencil size={15}/>{connectionSetup ? '配置此助手' : '编辑'}</Button>{!fixed&&(admin||a.scope==='private')&&<button className="icon-button danger-text" aria-label={`删除 ${a.name}`} onClick={() => setDeleting(a)}><Trash2 size={17}/></button>}</>}</div>
     </article>)}</div>}
     {editor && <AssistantEditor key={editor === 'new' ? 'new' : editor.id} id={editor === 'new' ? null : editor.id} admin={admin} focusConnectionId={connectionSetup?.id} draftEpoch={draftEpoch} onDirtyChange={onDirtyChange} onSavingChange={onSavingChange} requestNavigation={requestNavigation} onClose={() => setEditor(null)} onSaved={assistant => {
       setEditor(null);

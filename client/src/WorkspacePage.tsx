@@ -19,6 +19,7 @@ export function WorkspaceReadNotice({ state, label, onRetry }: { state: Workspac
 type Props = {
   assistants: Assistant[];
   defaultAssistantId?: string;
+  pinnedId?: string;
   onSaveDefault?: (assistantId: string | null) => Promise<void>;
   conversations: Conversation[];
   codexEnabled?: boolean;
@@ -81,14 +82,15 @@ export function defaultConversationAssistant(assistants: Assistant[], preferredI
 }
 
 export default function WorkspacePage({
-  assistants, conversations, defaultAssistantId, onSaveDefault, assistantsRead = readyRead, conversationsRead = readyRead, onReload, onAssistant, onConversation, onNew, onStart, onEngineering, onNavigate,
+  assistants, conversations, pinnedId, defaultAssistantId, onSaveDefault, assistantsRead = readyRead, conversationsRead = readyRead, onReload, onAssistant, onConversation, onNew, onStart, onEngineering, onNavigate,
   starting = false, startingEngineering = false, canCreate = true, canManage = true, canReadSessions = true, canReadKnowledge = true, codexEnabled = false,
 }: Props) {
   const [question, setQuestion] = useState('');
   const questionRef = useRef<HTMLTextAreaElement>(null);
   const [assistantId, setAssistantId] = useState('');
-  const available = assistants.filter(assistant => assistant.enabled);
-  const requestedId = assistantId || defaultAssistantId;
+  const fixed = pinnedId !== undefined;
+  const available = assistants.filter(assistant => assistant.enabled && (!fixed || assistant.id === pinnedId));
+  const requestedId = fixed ? pinnedId : assistantId || defaultAssistantId;
   const selectedAssistant = defaultConversationAssistant(available, requestedId);
   const selectionUnavailable = Boolean(requestedId && !selectedAssistant);
   const [savingDefault, setSavingDefault] = useState(false);
@@ -164,11 +166,12 @@ export default function WorkspacePage({
           <label className="wr-sr-only" htmlFor="wr-question">业务问题</label>
           <textarea ref={questionRef} id="wr-question" rows={1} value={question} readOnly={starting} onChange={event => setQuestion(event.target.value)} placeholder="输入业务问题，或描述需要查阅的资料"/>
           <div className="wr-question-footer">
+            {fixed ? <span className="wr-assistant-select"><Layers3 size={16}/>{selectedAssistant?.name}</span> :
             <label className="wr-assistant-select"><Layers3 size={16}/><span className="wr-sr-only">使用助手</span><select value={selectedAssistant?.id || requestedId || ''} disabled={starting || savingDefault} onChange={event => setAssistantId(event.target.value)}>
               {selectionUnavailable && <option value={requestedId} disabled>原助手已不可用，请重新选择</option>}
               {available.map(assistant => <option key={assistant.id} value={assistant.id}>{assistant.name}</option>)}
-            </select></label>
-            {onSaveDefault && <Button type="button" variant="ghost" busy={savingDefault}
+            </select></label>}
+            {!fixed && onSaveDefault && <Button type="button" variant="ghost" busy={savingDefault}
               disabled={starting || (!selectedAssistant && !clearDefault)} onClick={() => void saveDefault()}>
               {clearDefault ? '清除个人默认' : '设为个人默认'}
             </Button>}
@@ -213,11 +216,11 @@ export default function WorkspacePage({
             <p>{assistant.description || '查看助手能力，开始新的会话。'}</p>
             <div className="wr-assistant-capabilities">
               <span><BookOpen size={14}/>{assistant.knowledge_base_ids?.length || 0} 个知识库</span>
-              <span><Network size={14}/>已配置 {assistant.connections.length} 个 MCP</span>
-              <span><Sparkles size={14}/>{assistant.skill_ids?.length ?? 0} 个 Skills</span>
+              <span><Network size={14}/>已配置 {assistant.connections.length} 个{fixed ? '数据连接' : ' MCP'}</span>
+              <span><Sparkles size={14}/>{assistant.skill_ids?.length ?? 0} 个{fixed ? '技能' : ' Skills'}</span>
             </div>
             <div className="wr-assistant-footer">{canCreate && onNew && <Button variant="secondary" onClick={() => onNew(assistant)}>开始会话</Button>}</div>
-          </article>)}</div> : assistantsRead.loaded && !assistantsRead.loading && !assistantsRead.error ? <div className="wr-empty-panel"><EmptyState icon={<Layers3 size={26}/>} title="还没有可用助手" description={canManage ? '先配置一个助手，再开始业务会话。' : '管理员开放助手后，可以在这里开始工作。'} action={canManage ? <Button onClick={() => onNavigate('assistants')}>配置助手</Button> : undefined}/></div> : null}
+          </article>)}</div> : assistantsRead.loaded && !assistantsRead.loading && !assistantsRead.error ? <div className="wr-empty-panel"><EmptyState icon={<Layers3 size={26}/>} title={fixed ? '业务助手暂不可用' : '还没有可用助手'} description={fixed ? '请刷新页面或联系管理员确认助手配置。' : canManage ? '先配置一个助手，再开始业务会话。' : '管理员开放助手后，可以在这里开始工作。'} action={!fixed && canManage ? <Button onClick={() => onNavigate('assistants')}>配置助手</Button> : undefined}/></div> : null}
         </section>
 
         </div>

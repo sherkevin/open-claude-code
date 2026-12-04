@@ -5,8 +5,9 @@ import { Button, ErrorNotice, Field, Loader, Modal } from './components';
 import { connectionSetupContext, connectionTrialQuestion, loadConnectionHandoff, loadConnectionTrialOptions, type ConnectionSetupContext } from './connectionHandoff';
 import type { Assistant } from './types';
 
-export default function ConnectionTrialDialog({ target, onClose, onStart, onConfigure }: {
+export default function ConnectionTrialDialog({ target, pinnedId, onClose, onStart, onConfigure }: {
   target: Readonly<ConnectionSetupContext>;
+  pinnedId?: string;
   onClose: () => void;
   onStart: (assistant: Assistant, target: Readonly<ConnectionSetupContext>, question: string) => void;
   onConfigure?: (target: Readonly<ConnectionSetupContext>) => void;
@@ -25,6 +26,7 @@ export default function ConnectionTrialDialog({ target, onClose, onStart, onConf
     setLoading(true); setError(''); setOptions(null); setSelected('');
     loadConnectionTrialOptions(target.id, controller.signal).then(result => {
       if (controller.signal.aborted) return;
+      if (pinnedId !== undefined) result.assistants = result.assistants.filter(item => item.id === pinnedId);
       setOptions(result);
       if (result.assistants.length === 1) setSelected(result.assistants[0].id);
     }).catch(cause => {
@@ -33,7 +35,7 @@ export default function ConnectionTrialDialog({ target, onClose, onStart, onConf
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => { controller.abort(); request.current?.abort(); };
-  }, [target.id, retry]);
+  }, [target.id, retry, pinnedId]);
   const connection = options?.connection;
   const discovered = Boolean(connection?.enabled && connection.status === 'connected' && connection.tools.length);
   const ready = discovered && options?.assistants.some(a => a.id === selected) && Boolean(question.trim());

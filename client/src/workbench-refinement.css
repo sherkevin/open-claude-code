@@ -143,6 +143,8 @@
 .wr-workspace .wr-question-panel textarea{flex:1;min-width:0;height:42px;min-height:42px;max-height:160px;padding:9px 12px;border:1px solid var(--control-border);border-radius:5px;font-size:14px;line-height:22px}
 .wr-workspace .wr-question-footer{position:relative;flex-shrink:0;padding:0;border:0;background:transparent;gap:8px}
 .wr-workspace .wr-assistant-select>svg{display:none}
+.wr-workspace span.wr-assistant-select{padding:6px 12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.wr-workspace span.wr-assistant-select>svg{display:block}
 .wr-workspace .wr-assistant-select select{min-width:0;max-width:180px;min-height:36px;font-size:14px;border-color:var(--control-border)}
 
 .wr-workspace .wr-overview{grid-template-columns:minmax(0,1fr) 280px;margin-top:30px}
