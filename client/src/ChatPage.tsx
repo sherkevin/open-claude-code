@@ -982,7 +982,7 @@ export function LiveActivity({ run, events, stage, connectionState, inlineSubage
     const state = toolResultState(latestTool);
     const sourceCount = reportedSourceCount(latestTool);
     title = `${toolResultLabels[state]} · ${toolLabel(String(latestTool.data.tool_name || '业务工具'))}`;
-    detail = state === 'failed' ? (typeof latestTool?.data.error_message==='string' ? latestTool.data.error_message : '本次工具调用失败，正在整理已有信息。') : state === 'unknown' ? '未收到明确的调用结果，暂不报告业务结果。' : typeof sourceCount === 'number' && sourceCount > 0 ? `已登记 ${sourceCount} 个来源，内容仍需核对。` : '工具已返回，但未提供来源。';
+    detail = state === 'failed' ? (toolFailureDetail(latestTool) || '本次工具调用失败，正在整理已有信息。') : state === 'unknown' ? '未收到明确的调用结果，暂不报告业务结果。' : typeof sourceCount === 'number' && sourceCount > 0 ? `已登记 ${sourceCount} 个来源，内容仍需核对。` : '工具已返回，但未提供来源。';
     icon = state === 'failed' ? <XCircle size={16}/> : state === 'succeeded' ? <CheckCircle2 size={16}/> : <Circle size={16}/>;
   } else if (['scoping', 'routing', 'evidence', 'preparing_attachments', 'delivering_attachments'].includes(stage)) {
     const presentation = latestStage ? evidenceStagePresentation(latestStage, events) : runStagePresentation({ stage });
@@ -1044,6 +1044,17 @@ function ApprovalCard({ approval, busy, onDecision }: { approval: Approval; busy
 }
 
 type ToolResultState = 'succeeded' | 'failed' | 'unknown';
+const connectionCheckFailed = {
+  label: '数据连接校验未通过',
+  detail: '未能确认业务工具的最新定义，本次未取得查询结果。请联系管理员重新测试数据连接后再提问。',
+  confirmed: false,
+};
+const failedConnectionCheck = (event?: StreamEvent) =>
+  event?.data.success === false && event.data.error_code === 'HARNESS_MCP_SCHEMA_CHANGED';
+function toolFailureDetail(event?: StreamEvent) {
+  if (failedConnectionCheck(event)) return connectionCheckFailed.detail;
+  return typeof event?.data.error_message === 'string' ? event.data.error_message : '';
+}
 const toolResultLabels: Record<ToolResultState, string> = { succeeded: '调用成功', failed: '调用失败', unknown: '结果未确认' };
 const toolResultState = (event?: StreamEvent): ToolResultState => event?.data.success === true ? 'succeeded' : event?.data.success === false ? 'failed' : 'unknown';
 
@@ -1159,11 +1170,16 @@ export function webReadEvidenceSummary(events: StreamEvent[], runId: string) {
 /** Bind the evidence stage to its adjacent completion, never a later attempt. */
 export function evidenceStagePresentation(event: StreamEvent, events: StreamEvent[]) {
   const fallback = runStagePresentation(event.data);
-  if (event.data.stage !== 'evidence' || !isWebRead(event.data.tool_name)) return fallback;
+  if (event.data.stage !== 'evidence' || typeof event.data.tool_name !== 'string' || !event.data.tool_name.trim()) return fallback;
   const following = events.filter(item => item.run_id === event.run_id && item.id > event.id).sort((a, b) => a.id - b.id);
   const boundary = following.find(item => item.type === 'tool.completed' || (item.type === 'run.stage' && item.data.stage === 'evidence'));
   if (!boundary || boundary.type !== 'tool.completed' || boundary.data.tool_name !== event.data.tool_name) return fallback;
-  return webReadEvidenceSummary(events.filter(item => item.id <= boundary.id), event.run_id) || fallback;
+  if (isWebRead(event.data.tool_name)) return webReadEvidenceSummary(events.filter(item => item.id <= boundary.id), event.run_id) || fallback;
+  if (following[0] === boundary && failedConnectionCheck(boundary)
+      && (event.data.tool_call_id === undefined || event.data.tool_call_id === boundary.data.tool_call_id)) {
+    return connectionCheckFailed;
+  }
+  return fallback;
 }
 
 export const buildExecutionEvidence = (events: StreamEvent[], _run: Run): ExecutionEvidence => {
@@ -1189,7 +1205,7 @@ const buildExecutionEvidenceForTool = (completed: StreamEvent | undefined): Exec
     originalRows: factNumber(facts, ['original_rows', 'originalRows', 'total_rows', 'totalRows']),
     sourceCount: typeof sourceCount === 'number' ? sourceCount.toLocaleString('zh-CN') : unknownFact,
     cache: typeof factValue(facts, ['cache_hit', 'cacheHit']) === 'boolean' ? (factValue(facts, ['cache_hit', 'cacheHit']) ? '命中' : '未命中') : unknownFact,
-    error: typeof completed?.data.error_message === 'string' ? completed.data.error_message : '',
+    error: toolFailureDetail(completed),
     modelInputBytes: factNumber(completed?.data || {}, ['model_input_bytes']),
   };
 };
@@ -1212,7 +1228,7 @@ export function EventRow({ event, events = [] }: { event: StreamEvent; events?: 
   if (event.type === 'run.started') { label = '开始执行'; icon = <Radio size={14}/>; }
   if (event.type === 'run.stage') { const presentation = evidenceStagePresentation(event, events); label = presentation.label; detail = presentation.detail; icon = presentation.confirmed ? <CheckCircle2 size={14}/> : <Clock3 size={14}/>; }
   if (event.type === 'tool.started') { label = toolLabel(String(event.data.tool_name || '调用工具')); icon = <ArrowUpRight size={14}/>; }
-  if (event.type === 'tool.completed') { const state = toolResultState(event); const sourceCount = reportedSourceCount(event); label = `${toolResultLabels[state]} · ${toolLabel(String(event.data.tool_name || '工具调用'))}`; detail = state === 'failed' ? (typeof event.data.error_message==='string' ? event.data.error_message : '未取得成功的工具结果。') : state === 'unknown' ? '未收到明确的调用结果，暂不报告业务结果。' : typeof sourceCount === 'number' && sourceCount > 0 ? `已登记 ${sourceCount} 个来源，内容仍需核对。` : '未提供来源。'; icon = state === 'succeeded' ? <CheckCircle2 size={14}/> : state === 'failed' ? <XCircle size={14}/> : <Circle size={14}/>; }
+  if (event.type === 'tool.completed') { const state = toolResultState(event); const sourceCount = reportedSourceCount(event); label = `${toolResultLabels[state]} · ${toolLabel(String(event.data.tool_name || '工具调用'))}`; detail = state === 'failed' ? (toolFailureDetail(event) || '未取得成功的工具结果。') : state === 'unknown' ? '未收到明确的调用结果，暂不报告业务结果。' : typeof sourceCount === 'number' && sourceCount > 0 ? `已登记 ${sourceCount} 个来源，内容仍需核对。` : '未提供来源。'; icon = state === 'succeeded' ? <CheckCircle2 size={14}/> : state === 'failed' ? <XCircle size={14}/> : <Circle size={14}/>; }
   if (event.type === 'approval.resolved') { label = event.data.decision === 'allow' ? '已允许操作' : '已拒绝操作'; const source = String(event.data.decision_source || ''); detail = source && source !== 'user' ? `决策来源：${source === 'timeout' ? '超时' : source === 'cancelled' ? '任务取消' : source === 'restart' ? '服务重启' : source === 'interrupted' ? '执行中断' : '运行结束'}` : ''; icon = <ShieldCheck size={14}/>; }
   if (event.type === 'approval.session_decided') { label = event.data.mode === 'full' ? '会话完全权限已允许操作' : '会话自动审批已允许操作'; detail = String(event.data.reason || ''); icon = <ShieldCheck size={14}/>; }
   if (event.type === 'memory.pending') { label = '记忆已暂存，尚未保存'; icon = <Clock3 size={14}/>; }

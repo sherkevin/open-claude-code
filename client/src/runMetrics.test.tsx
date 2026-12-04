@@ -82,6 +82,24 @@ describe('execution metrics boundaries',()=>{
     expect(runStagePresentation({stage:'evidence',status:'reported',source_count:2})).toEqual({label:'来源已登记',detail:'已登记 2 个来源，内容仍需核对。',confirmed:true});
     expect(runStagePresentation({stage:'evidence',status:'reported',source_count:0}).confirmed).toBe(false);
   });
+  it('shows a safe connection remedy for the matching failed tool before any source is registered', () => {
+    const stage:StreamEvent = {id:1,run_id:'run',type:'run.stage',created_at:run.created_at,data:{stage:'evidence',tool_name:'describe',status:'unknown',source_count:0}};
+    const failed:StreamEvent = {...stage,id:2,type:'tool.completed',data:{tool_name:'describe',success:false,error_code:'HARNESS_MCP_SCHEMA_CHANGED',error_message:'UNTRUSTED_REMOTE_DETAIL'}};
+    const events = [stage,failed];
+    const live = (phase:string) => renderToStaticMarkup(<LiveActivity run={{...run,status:'running'}} events={events} stage={phase} connectionState="connected"/>);
+    for (const html of [live('evidence'),live('tool'),...events.map(event=>renderToStaticMarkup(<EventRow event={event} events={events}/>))]) {
+      expect(html).toContain('重新测试数据连接');
+      expect(html).not.toMatch(/来源未提供|UNTRUSTED_REMOTE_DETAIL|已登记 0/);
+    }
+    expect(buildExecutionEvidence(events,run).error).toContain('重新测试数据连接');
+    for (const other of [{...failed,run_id:'another'}, {...failed,data:{...failed.data,tool_name:'query'}},
+      {...failed,data:{...failed.data,success:undefined}}, {...failed,data:{...failed.data,error_code:'OTHER'}}]) {
+      expect(evidenceStagePresentation(stage,[stage,other])).toEqual(runStagePresentation(stage.data));
+    }
+    expect(evidenceStagePresentation(stage,[stage,{...stage,id:2},{...failed,id:3}])).toEqual(runStagePresentation(stage.data));
+    const earlier = {...stage,data:{...stage.data,tool_call_id:'another-call'}};
+    expect(evidenceStagePresentation(earlier,[earlier,failed])).toEqual(runStagePresentation(stage.data));
+  });
   it('shows a failed webpage read ahead of the generic missing-source warning', () => {
     const events:StreamEvent[] = [
       {id:1,run_id:'run',type:'tool.completed',created_at:run.created_at,data:{tool_name:'WebSearch',success:true,source_ids:['candidate']}},
