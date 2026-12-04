@@ -552,6 +552,7 @@ class MCPBusinessTool:
         self.name = external_tool_name(self.canonical_name)
         self.stored_definition = encoded(definition)
         self.input_schema = definition["inputSchema"]
+        self.constrained = argument_constraint is not None
         self.validator = schema_validator(self.input_schema)
         from .tool_constraint_context import constrained_input_schema
         self.model_input_schema = constrained_input_schema(self.input_schema, argument_constraint)
@@ -627,10 +628,11 @@ class MCPBusinessTool:
                     async with streamable_http_client(self.route["url"], http_client=http) as streams:
                         async with ClientSession(streams[0], streams[1]) as session:
                             await session.initialize()
-                            matches, cursor = [], None
+                            matches, cursor, listed = [], None, 0
                             for _ in range(20):
                                 transport_evidence.reset()
                                 response = await session.list_tools(cursor=cursor)
+                                listed += len(response.tools)
                                 matches.extend(tool for tool in response.tools if tool.name == self.server_tool)
                                 cursor = response.nextCursor
                                 if not cursor:
@@ -641,7 +643,18 @@ class MCPBusinessTool:
                                 if not matches:
                                     raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "远端工具目录中未找到已批准的工具，请重新测试连接并发送任务")
                                 if encoded(matches[0].inputSchema) != encoded(self.input_schema):
-                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", "业务工具的远端参数定义已变化，请重新测试连接并发送任务")
+                                    message = "业务工具的远端参数定义已变化，请重新测试连接并发送任务"
+                                    if listed <= 1000 and not self.constrained:
+                                        try:
+                                            recheck()
+                                            self.current()
+                                            if await self.runtime.service.mcp_availability.remember_schema(
+                                                    row, matches[0], credential, self.runtime.current_run):
+                                                message = "业务工具的参数定义已更新，本次未执行。请重新发送任务并按提示确认。"
+                                        except Exception:
+                                            # A cache failure must not hide the original refusal or expose remote data.
+                                            pass
+                                    raise AppError(409, "HARNESS_MCP_SCHEMA_CHANGED", message)
                                 confirmation = getattr(recheck, "definition_digest", None)
                                 if confirmation:
                                     from .read_only_tools import require_eligible
