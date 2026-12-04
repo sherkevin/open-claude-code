@@ -212,6 +212,8 @@ export function AnswerMarkdown({text,citations=[],mode='answer'}:{text:string;ci
   const [selected,setSelected]=useState<string|null>(null);
   const subagent=mode==='subagent';
   const clean=answerText(text,subagent?[]:citations);
+  // Only fold standalone progress notes before a labelled conclusion. Keep the original wording available.
+  const progress=!subagent && clean.match(/^(?:(?:I['’]ll (?:start by |run |check |query |look up |fetch )|Frozen\. Now executing )[a-zA-Z ,'-]{1,160}\.\r?\n(?:\r?\n)+){1,6}(?=(?:\*\*)?(?:结论|查询结果|统计结果)[：:])/i)?.[0];
   return <><div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm,remarkChineseAutolinks]} components={{img:({src,alt,title})=>{
     if(subagent)return alt?<span>{alt}</span>:null;
     const safe=markdownImageURL(src);
@@ -220,7 +222,8 @@ export function AnswerMarkdown({text,citations=[],mode='answer'}:{text:string;ci
     if(subagent)return <span>{children}</span>;
     const id=sourceIdFromURL(href),verified=id&&citations.some(source=>source.id===id);
     return verified?<button type="button" className="source-inline" onClick={()=>setSelected(id)} title="查看来源详情">{children}</button>:isInternalSourceURL(href)?<span className="source-unverified" title="来源尚未核验">[来源]</span>:<a {...props} href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
-  }}}>{clean}</ReactMarkdown></div>
+  }}}>{progress?clean.slice(progress.length):clean}</ReactMarkdown></div>
+  {progress&&<details className="query-process"><summary>查看查询过程</summary><p>{progress.trim()}</p></details>}
   {!subagent&&citations.length>0&&<div className="answer-sources" aria-label="引用来源"><span>引用与检索记录</span>{citations.map((source,index)=><SourceCard key={source.id} source={source} index={index} onOpen={()=>setSelected(source.id)}/>)}</div>}
   {!subagent&&selected&&<SourceDialog key={selected} id={selected} onClose={()=>setSelected(null)}/>}</>;
 }

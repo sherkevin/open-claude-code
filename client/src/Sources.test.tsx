@@ -337,3 +337,14 @@ describe('source detail presentation refinements',()=>{
     expect(external).not.toContain('href="https://example.com/report"');
   });
 });
+
+it('keeps progress notes expandable after the conclusion without hiding other English text',()=>{
+  const notes="I'll start by checking the dataset.\n\nI'll run the queries now.\n\nFrozen. Now executing the three queries.";
+  const answer='**结论：已取得结果。**';
+  const render=(text:string)=>renderToStaticMarkup(<AnswerMarkdown text={text}/>);
+  const html=render(notes+'\n\n'+answer);
+  expect(html).toContain('<details class="query-process"><summary>查看查询过程</summary>');
+  expect(html.indexOf('结论')).toBeLessThan(html.indexOf('Frozen.'));
+  for(const text of [notes,'Sales fell 10%.\n\n'+answer,"I'll check 42 entries.\n\n"+answer,'查询失败。\n\n'+answer])
+    expect(render(text)).not.toContain('查看查询过程');
+});

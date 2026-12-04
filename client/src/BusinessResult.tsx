@@ -378,10 +378,12 @@ function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[]
   const notices=useMemo(()=>businessNoticesFromEvents(events,runId,status),[events,runId,status]);
   const descriptions = useMemo(() => datasetDescriptionsFromEvents(events, runId, status), [events, runId, status]);
   if (!results.length && !notices.length && !descriptions.length) return null;
+  const fields=descriptions.map(description => <DatasetDescription key={'description-' + description.eventId} description={description}/>);
   return <div id={'business-results-'+runId}>
-    {descriptions.map(description => <DatasetDescription key={'description-' + description.eventId} description={description}/>)}
+    {!results.length && fields}
     {notices.map(notice => <section key={`notice-${notice.eventId}`} className="br-business-notice" role="status" aria-label={notice.title}><strong>{notice.title}</strong><p>{notice.detail}</p><small>工具事件 {notice.eventId} · 未核验不代表数量为零。</small></section>)}
     {results.length > 0 && <RunResultViews key={runId} runId={runId} events={events} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>}
+    {results.length>0 && descriptions.length>0 && <details className="query-process"><summary>查看数据字段说明</summary>{fields}</details>}
   </div>;
 }
 
