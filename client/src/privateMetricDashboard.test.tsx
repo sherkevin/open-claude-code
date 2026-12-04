@@ -1,7 +1,7 @@
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe,expect,it} from 'vitest';
 import BusinessResults from './BusinessResult';
-import {settledDashboard,independentDashboardCounts} from './settledDashboard';
+import {settledDashboard,independentDashboardCounts,legacyComparison} from './settledDashboard';
 import themes from './dashboardThemes.json';
 import type {StreamEvent} from './types';
 
@@ -60,4 +60,36 @@ it('retains independently verified unfiltered counts without ever turning a fail
   expect(independentDashboardCounts(f.events,'own').map(m=>[m.label,m.value,m.receiptId])).toEqual([['test_0',0,2],['test_1',12,5]]);
   expect(independentDashboardCounts([...f.events,event(7,'tool.discarded',{tool_call_id:'query-1'})],'own')).toHaveLength(1);
   expect(independentDashboardCounts(f.events,'another')).toEqual([]);
+});
+
+it('compares only settled counts on explicit chart requests and retains the original cards',()=>{
+  const {events}=fixture();
+  for(const question of ['两个目录各有多少条？帮我画个图。','请画一张图','用图表展示']){
+    const html=render(events,question);
+    expect(html).toContain('记录数对比');
+    expect(html.match(/class="br-bar-row"/g)).toHaveLength(2);
+    expect(html).toContain('0 条');
+    expect(html).toContain('查看原始查询结果');
+    expect(html).toContain('账号可见范围未核实');
+  }
+  for(const question of ['怎么画图？','画个图，不用画图','只要表格','画个图，改成表格','画环形图','字段名叫“画个图”'])
+    expect(render(events,question)).not.toContain('记录数对比');
+  const invalid=render(events.filter(e=>e.id!==2),'画个图');
+  expect(invalid).not.toContain('查看原始查询结果');
+  expect(invalid).toContain('目录乙');
+});
+it('verifies both encodings of historic filtered count queries without accepting a mismatched digest',async()=>{
+  const {events,metrics}=fixture();
+  const filter={field:'kind',op:'eq',value:'甲'};
+  Object.assign(events[2].data.arguments as object,{filters:[filter]});
+  Object.assign(metrics[1],{filter_count:1,query_sha256:'3bf26fb6aa949ac76e59ee0363dc6c3baede96900892c2f2421a28dc1abab6d0'});
+  const receipt=Object.assign(events[3].data.count_receipt as object,{requested_filter_count:1,
+    request_sha256:'c547c6f6d17fbadc8af175cba9926a093c49c829e48446c5d0e29a52f7ac64c3'});
+  expect(settledDashboard(events,'own')).toBeUndefined();
+  expect((await legacyComparison(events,'own'))?.metrics[1]).toMatchObject({value:12,filterUnconfirmed:true});
+  filter.value='乙';
+  expect(await legacyComparison(events,'own')).toBeUndefined();
+  filter.value='甲';
+  receipt.request_sha256='a'.repeat(64);
+  expect(await legacyComparison(events,'own')).toBeUndefined();
 });

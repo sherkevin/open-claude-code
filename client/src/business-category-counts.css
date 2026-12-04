@@ -5,3 +5,15 @@
 .br-count-layout { display: grid; grid-template-columns: minmax(9rem,1fr) minmax(0,2fr); align-items: start; gap: 16px; margin-top: 10px; }
 .br-count-layout .br-share-legend { width: 100%; }
 @media(max-width:650px) { .br-count-layout { grid-template-columns: minmax(0,1fr); } }
+
+.br-metric-comparison { margin: 14px 0; padding: 18px 20px; border: 1px solid #dce6f2; border-radius: 16px; background: #fff; color: #192f48; }
+.br-metric-comparison .br-bar-row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 3fr) minmax(4em, auto); gap: 12px; }
+.br-metric-comparison .br-bar-row > span { white-space: normal; overflow-wrap: anywhere; }
+.br-metric-comparison .br-bar-row strong { font-weight: 600; }
+.br-metric-comparison .br-bar-track { height: 12px; border: 0; border-radius: 8px; background: #edf3fa; }
+.br-metric-comparison .br-bar-track > div { border-radius: inherit; background: linear-gradient(90deg,#186ad9,#39a1ed); }
+.br-comparison-evidence > summary { cursor: pointer; color: #32557a; font-size: 14px; padding: 10px 0; }
+@media (max-width: 520px) {
+  .br-metric-comparison { padding: 16px; }
+  .br-metric-comparison .br-bar-row { grid-template-columns: 6.5em minmax(0, 1fr) auto; gap: 8px; }
+}

@@ -54,6 +54,15 @@ export function requestedDisplay(question: string): DisplayRequest {
       && /(?:[各每](?:组|类|项|单位|部门|区域)[^，。]{0,18}(?:占比|各占多少|分别占)|(?:记录数|条数|各组)(?:的)?(?:构成|组成)占比|^(?:占比|所占比例)(?:是多少|分别是多少|呢)?$)/.test(clause)) {
       display.chart = 'donut';
     }
+    if (/^(?:请|帮我|麻烦|给我|为我|再|并|顺便)*(?:画|绘制|生成|做)(?:一?[个张幅])?图(?:吧|即可|给我)?$/.test(clause)) {
+      if (!display.table && !display.suppressChart) display.chart = 'auto';
+      continue;
+    }
+    if (/^(?:请)?(?:不用|不要|无需|不必|别|不需要)(?:再)?(?:画|做|生成|绘制)(?:一?[个张幅])?图$/.test(clause)) {
+      delete display.chart;
+      display.suppressChart = true;
+      continue;
+    }
     const names = clause.match(viewNames);
     if (!names) continue;
     const negative = /不得|禁止|不允许|拒绝|不希望|不要|不用|无需|不必|不需要|不想|取消|关闭|不(?:生成|展示|显示|打开|绘制)|(?:^|请|先|也|还是|千万|暂时|就)别(?:给|做|用|画|生成|展示|显示|打开)|\b(?:no|without|not)\b/i.test(clause);

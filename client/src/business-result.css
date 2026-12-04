@@ -72,3 +72,8 @@
 .br-object-result .br-evidence-scope>div{min-width:0;border-bottom:1px solid var(--line);padding-bottom:7px}
 .br-object-result .br-footer{background:var(--paper)}
 @media(max-width:600px){.br-object-result .business-result-heading{padding:14px}.br-object-result .business-result-heading h3{font-size:17px}.br-object-result .br-coverage,.br-object-result .br-evidence{margin-left:14px;margin-right:14px}.br-object-result .br-evidence{padding:0 10px}.br-object-result .br-object dd.br-number{font-size:21px}}
+
+.query-process { margin: 8px 0; min-width: 0; }
+.query-process > summary { cursor: pointer; color: #465f7a; font-size: 13px; line-height: 2.25; }
+.query-process > summary:hover { color: #125ec4; }
+.query-process > p { white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; color: #465f7a; }

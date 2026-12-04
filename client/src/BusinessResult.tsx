@@ -14,7 +14,7 @@ import {PrivateMetricDashboard} from './PrivateMetricDashboard';
 import {settledDashboard} from './settledDashboard';
 import {BusinessShareChart} from './BusinessShareChart';
 import {groupCountResults, type GroupCounts} from './businessGroupShares';
-import {BusinessCategoryCounts, BusinessColumns} from './BusinessCategoryCounts';
+import {BusinessCategoryCounts, BusinessColumns, MetricComparison} from './BusinessCategoryCounts';
 import { DatasetDescription, datasetDescriptionsFromEvents } from './DatasetDescriptions';
 import {queryEvidenceByEvent, queryEvidenceFields, type RequestEvidence} from './businessQueryEvidence';
 
@@ -378,10 +378,12 @@ function BusinessResults({events,runId,status,question=''}:{events:StreamEvent[]
   const notices=useMemo(()=>businessNoticesFromEvents(events,runId,status),[events,runId,status]);
   const descriptions = useMemo(() => datasetDescriptionsFromEvents(events, runId, status), [events, runId, status]);
   if (!results.length && !notices.length && !descriptions.length) return null;
+  const fields=descriptions.map(description => <DatasetDescription key={'description-' + description.eventId} description={description}/>);
   return <div id={'business-results-'+runId}>
-    {descriptions.map(description => <DatasetDescription key={'description-' + description.eventId} description={description}/>)}
+    {!results.length && fields}
     {notices.map(notice => <section key={`notice-${notice.eventId}`} className="br-business-notice" role="status" aria-label={notice.title}><strong>{notice.title}</strong><p>{notice.detail}</p><small>工具事件 {notice.eventId} · 未核验不代表数量为零。</small></section>)}
     {results.length > 0 && <RunResultViews key={runId} runId={runId} events={events} results={results} pageLabels={pageLabels} question={question} answerIncomplete={answerIncomplete}/>}
+    {results.length>0 && descriptions.length>0 && <details className="query-process"><summary>查看数据字段说明</summary>{fields}</details>}
   </div>;
 }
 
@@ -400,7 +402,7 @@ function RunResultViews({runId, events, results, pageLabels, question, answerInc
   const cards = results.map(({event, result}) => <BusinessResultCard key={event.id} requestEvidence={queryEvidence.get(event.id)}
     result={result} runId={runId} eventId={event.id} pageLabel={pageLabels.get(event.id)} question={question} answerIncomplete={answerIncomplete}
     dashboard={dashboard} requestedChart={display.chart==='donut'?undefined:display.chart} requestedShare={wantsShare} share={wantsShare ? counts.get(event.id) : undefined} categoryCounts={display.categoryCounts ? counts.get(event.id) : undefined} suppressChart={display.suppressChart} preferTable={display.table || (display.categoryCounts && !counts.has(event.id) && !!receiptGrouping(event.data.matrix_receipt,result.columns))} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
-  return <>
+  const views = <>
     <div className="br-view-controls">
       {dashboard && display.dashboard && !board && <p className="br-coverage">看板需要至少两项分别有查询回执的已结算计数。以下为本次返回的结果。</p>}
       <button type="button" aria-pressed={dashboard} onClick={() => setDashboard(!dashboard)}>
@@ -411,5 +413,7 @@ function RunResultViews({runId, events, results, pageLabels, question, answerInc
     {showBoard ? <details><summary>查看原始查询结果</summary>{cards}</details>
       : dashboard ? <section className="br-dashboard" aria-label="查询结果列表">{cards}</section> : cards}
   </>;
+  return !dashboard && !answerIncomplete && display.chart==='auto'
+    ? <MetricComparison events={events} runId={runId}>{views}</MetricComparison> : views;
 }
 export default memo(BusinessResults);
