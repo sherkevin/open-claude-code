@@ -14,7 +14,7 @@ import {PrivateMetricDashboard} from './PrivateMetricDashboard';
 import {settledDashboard} from './settledDashboard';
 import {BusinessShareChart} from './BusinessShareChart';
 import {groupCountResults, type GroupCounts} from './businessGroupShares';
-import {BusinessCategoryCounts, BusinessColumns} from './BusinessCategoryCounts';
+import {BusinessCategoryCounts, BusinessColumns, MetricComparison} from './BusinessCategoryCounts';
 import { DatasetDescription, datasetDescriptionsFromEvents } from './DatasetDescriptions';
 import {queryEvidenceByEvent, queryEvidenceFields, type RequestEvidence} from './businessQueryEvidence';
 
@@ -400,7 +400,7 @@ function RunResultViews({runId, events, results, pageLabels, question, answerInc
   const cards = results.map(({event, result}) => <BusinessResultCard key={event.id} requestEvidence={queryEvidence.get(event.id)}
     result={result} runId={runId} eventId={event.id} pageLabel={pageLabels.get(event.id)} question={question} answerIncomplete={answerIncomplete}
     dashboard={dashboard} requestedChart={display.chart==='donut'?undefined:display.chart} requestedShare={wantsShare} share={wantsShare ? counts.get(event.id) : undefined} categoryCounts={display.categoryCounts ? counts.get(event.id) : undefined} suppressChart={display.suppressChart} preferTable={display.table || (display.categoryCounts && !counts.has(event.id) && !!receiptGrouping(event.data.matrix_receipt,result.columns))} groupBy={receiptGrouping(event.data.matrix_receipt, result.columns)}/>);
-  return <>
+  const views = <>
     <div className="br-view-controls">
       {dashboard && display.dashboard && !board && <p className="br-coverage">看板需要至少两项分别有查询回执的已结算计数。以下为本次返回的结果。</p>}
       <button type="button" aria-pressed={dashboard} onClick={() => setDashboard(!dashboard)}>
@@ -411,5 +411,7 @@ function RunResultViews({runId, events, results, pageLabels, question, answerInc
     {showBoard ? <details><summary>查看原始查询结果</summary>{cards}</details>
       : dashboard ? <section className="br-dashboard" aria-label="查询结果列表">{cards}</section> : cards}
   </>;
+  return !dashboard && !answerIncomplete && display.chart==='auto'
+    ? <MetricComparison events={events} runId={runId}>{views}</MetricComparison> : views;
 }
 export default memo(BusinessResults);
