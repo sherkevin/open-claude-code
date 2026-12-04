@@ -345,6 +345,9 @@ it('keeps progress notes expandable after the conclusion without hiding other En
   const html=render(notes+'\n\n'+answer);
   expect(html).toContain('<details class="query-process"><summary>查看查询过程</summary>');
   expect(html.indexOf('结论')).toBeLessThan(html.indexOf('Frozen.'));
+  const note='图表方面，环形图需要分组回执。';
+  expect(render(notes+'\n\n'+answer+'\n\n'+note)).toContain(note+'</p></details>');
+  expect(render(answer+'\n\n'+note)).not.toContain('<details');
   for(const text of [notes,'Sales fell 10%.\n\n'+answer,"I'll check 42 entries.\n\n"+answer,'查询失败。\n\n'+answer])
     expect(render(text)).not.toContain('查看查询过程');
 });
