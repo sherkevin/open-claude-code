@@ -15,7 +15,7 @@ def _single(items):
     return items[0] if len(items) == 1 else None
 
 
-def _call(events, start):
+def _call(events, start, *, success=True):
     """Require one ordered start, dispatch and completion under the same tool and call ID."""
     call = start["data"]
     key = call.get("tool_call_id")
@@ -25,7 +25,7 @@ def _call(events, start):
              and e["type"] in {"tool.started", "tool.dispatched", "tool.completed", "tool.discarded"}]
     if ([e["type"] for e in chain] != ["tool.started", "tool.dispatched", "tool.completed"]
             or any(e["data"].get("tool_name") != call["tool_name"] or e["data"].get("subagent_child_id") for e in chain)
-            or chain[-1]["data"].get("success") is not True):
+            or chain[-1]["data"].get("success") is not success):
         return None
     return chain[1], chain[2]
 
@@ -52,6 +52,18 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
     if settlement_start is not None:
         plans = [e for e in plans if e["id"] < settlement_start
                  and e["data"].get("arguments", {}).get("operation") == "begin"]
+        # A rejected declaration never froze a plan. Only skip proven validation
+        # failures that finished before the next attempt, never an ambiguous retry.
+        for prior, retry in zip(plans, plans[1:]):
+            rejected = _call(events, prior, success=False)
+            if (not rejected or rejected[-1]["id"] >= retry["id"]
+                    or prior["data"].get("requires_approval") is not False):
+                return None
+            failure = rejected[-1]["data"]
+            if (failure.get("error_code") != "METRIC_BATCH_INVALID" or failure.get("source_ids") != []
+                    or any(k in failure for k in ("metric_batch_receipt", "business_result", "count_receipt", "matrix_receipt"))):
+                return None
+        plans = plans[-1:]
     start = _single(plans)  # Recovery without a settlement requires exactly one workspace call.
     if not start or not (chain := _call(events, start)):
         return None

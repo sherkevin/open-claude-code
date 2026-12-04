@@ -171,3 +171,43 @@ def test_unicode_settlement_history_keeps_exact_provenance(history, legacy):
         begin["query_sha256"]=end["query_sha256"]=previous
     persist(h.service,rid,events)
     assert require_readable_receipt_history(h.service,h.cid,h.owner["id"]) is None
+
+
+@pytest.mark.parametrize("case", ["rejected", "missing_dispatch", "two_successes", "unknown_failure",
+                                  "has_receipt", "has_sources", "overlap", "reused_id", "after_success", "revoked"])
+def test_settlement_after_rejected_begin(history, case):
+    h = history
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    h.service.db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?", (dump(snapshot), rid))
+    events = settled(rid, h.first, filter_value="合成区域甲")
+    prior = [{**e, "data": {**e["data"], "tool_call_id": "invalid-plan"}} for e in events[:3]]
+    if case != "two_successes":
+        prior[0]["data"]["arguments"] = {**prior[0]["data"]["arguments"], "metrics": []}
+        end = prior[-1]["data"]
+        end.pop("metric_batch_receipt")
+        end.update(success=False, error_code="METRIC_BATCH_INVALID", source_ids=[])
+        if case == "missing_dispatch":
+            del prior[1]
+        elif case == "unknown_failure":
+            end["error_code"] = "METRIC_BATCH_SOURCE_CHANGED"
+        elif case == "has_receipt":
+            end["metric_batch_receipt"] = events[2]["data"]["metric_batch_receipt"]
+        elif case == "has_sources":
+            end["source_ids"] = ["unexpected"]
+        elif case == "reused_id":
+            for e in prior:
+                e["data"]["tool_call_id"] = "freeze"
+        elif case == "revoked":
+            h.service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (h.first,))
+    if case == "overlap":
+        events.insert(1, prior.pop())
+    position = 3 if case == "after_success" else 0
+    events[position:position] = prior
+    persist(h.service, rid, events)
+    if case == "rejected":
+        require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+    else:
+        with pytest.raises(AppError) as exc:
+            require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+        assert exc.value.code == "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION"
