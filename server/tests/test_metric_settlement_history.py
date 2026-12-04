@@ -211,3 +211,66 @@ def test_settlement_after_rejected_begin(history, case):
         with pytest.raises(AppError) as exc:
             require_readable_receipt_history(h.service, h.cid, h.owner["id"])
         assert exc.value.code == "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION"
+
+
+@pytest.mark.parametrize("case", [
+    "auto", "full", "missing", "duplicate", "denied", "late", "wrong_call", "wrong_actor",
+    "wrong_conversation", "wrong_connection", "wrong_tool", "wrong_mode", "wrong_reviewer",
+    "stale_review", "changed_definition", "removed_review", "conflict", "missing_flag", "discarded",
+])
+def test_verified_session_approval_in_settled_history(history, case):
+    from app.connection_read_review import require_session_eligible
+    h = history
+    db, actor = h.service.db, h.owner["id"]
+    mode = "full" if case == "full" else "auto"
+    digest = require_session_eligible(h.service.require("connections", h.first), "query")
+    review = {"connection_revision": 1, "definition_digest": digest, "verified_by": actor,
+              "verified_at": "2025-01-01T00:00:00+00:00", "basis": "Synthetic read-only query"}
+    db.execute("UPDATE connections SET read_only_certifications=?,read_only_review_revision=1 WHERE id=?",
+               (dump({"query": review}), h.first))
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    meta = {"permission_mode": mode, "permission_mode_by": actor, "runtime_type": "harness"}
+    db.execute("UPDATE runs SET capability_snapshot=?,execution_meta=? WHERE id=?", (dump(snapshot), dump(meta), rid))
+    events = settled(rid, h.first)
+    call = events[3]["data"]
+    call["requires_approval"] = False
+    decision = {"mode": mode, "decided_by": actor, "conversation_id": h.cid, "decision": "allow",
+                "scope": "certified_read_only_connection", "reason": "当前连接的只读工具已完成一次核验",
+                "tool_name": call["tool_name"], "tool_call_id": call["tool_call_id"], "connection_id": h.first,
+                "certified_by": actor, "definition_digest": digest, "reviewed_at": review["verified_at"]}
+    event = {"type": "approval.session_decided", "data": decision}
+    manual = events[4:6]
+    events[4:6] = [event]
+    if case == "missing":
+        del events[4]
+    elif case == "duplicate":
+        events.insert(4, event)
+    elif case == "denied":
+        decision["decision"] = "deny"
+    elif case == "late":
+        events[4], events[5] = events[5], events[4]
+    elif case.startswith("wrong_"):
+        field = {"wrong_actor": "decided_by", "wrong_conversation": "conversation_id",
+                 "wrong_connection": "connection_id", "wrong_tool": "tool_name", "wrong_mode": "mode",
+                 "wrong_reviewer": "certified_by", "wrong_call": "tool_call_id"}[case]
+        decision[field] = "other"
+    elif case == "stale_review":
+        decision["reviewed_at"] = "2024-01-01T00:00:00+00:00"
+    elif case == "changed_definition":
+        db.execute("UPDATE connections SET tools='[]' WHERE id=?", (h.first,))
+    elif case == "removed_review":
+        db.execute("UPDATE connections SET read_only_certifications='{}' WHERE id=?", (h.first,))
+    elif case == "conflict":
+        events[4:4] = manual
+    elif case == "missing_flag":
+        del call["requires_approval"]
+    elif case == "discarded":
+        events.append({"type": "tool.discarded", "data": call})
+    persist(h.service, rid, events)
+    if case in {"auto", "full"}:
+        require_readable_receipt_history(h.service, h.cid, actor)
+    else:
+        with pytest.raises(AppError) as exc:
+            require_readable_receipt_history(h.service, h.cid, actor)
+        assert exc.value.code == "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION"

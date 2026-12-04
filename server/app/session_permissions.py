@@ -77,6 +77,11 @@ def automatic_decision(service, run, tool_name):
     _, binding, connection = service._business_tool_access(conversation["id"], tool_name)
     name = tool_name[len(f"mcp__c{connection['id']}__"):]
     assistant = service.usable_assistant(conversation["assistant_id"], actor)
+    return read_decision(service, run, assistant, binding, connection, name, decision)
+
+
+def read_decision(service, run, assistant, binding, connection, name, decision):
+    """Resolve the read certificate after the caller has checked the actor and binding."""
     snapshot = json.loads(run.get("capability_snapshot") or "null") or {}
     previous = next((item for item in snapshot.get("connections", []) if item["connection_id"] == connection["id"]), None)
     if not previous or name not in previous.get("allowed_tools", []):
