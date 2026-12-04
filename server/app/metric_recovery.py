@@ -30,11 +30,24 @@ def _call(events, start, *, success=True):
     return chain[1], chain[2]
 
 
-def _approved(events, source_id, start, dispatched):
+def _approved(events, source_id, start, dispatched, session_decision):
     call = start["data"]
     requests = [e for e in events if start["id"] < e["id"] < dispatched["id"]
                 and e["type"] == "approval.required" and e["data"].get("tool_name") == call["tool_name"]
                 and e["data"].get("arguments") == call["arguments"] and e["data"].get("run_id") == source_id]
+    decisions = [e for e in events if e["type"] == "approval.session_decided"
+                 and e["data"].get("tool_call_id") == call["tool_call_id"]]
+    if call.get("requires_approval") is False:
+        resolved = _single(decisions)
+        if requests or not resolved or not start["id"] < resolved["id"] < dispatched["id"] or not session_decision:
+            return False
+        expected = {**session_decision, "tool_name": call["tool_name"],
+                    "tool_call_id": call["tool_call_id"], "decision": "allow"}
+        # The reason is localized display text, not part of the grant.
+        return {k: v for k, v in resolved["data"].items() if k != "reason"} == {
+            k: v for k, v in expected.items() if k != "reason"}
+    if call.get("requires_approval") is not True or decisions:
+        return False
     request = _single(requests)
     if not request or not request["data"].get("id") or request["data"].get("subagent_child_id"):
         return False
@@ -106,16 +119,17 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
     return chain[-1]["id"], items
 
 
-def _count(events, source_id, after, name, query, readable, *, before=None, expected_call=None):
+def _count(events, source_id, after, name, query, readable, *, before=None, expected_call=None, session_decision=None):
     starts = [e for e in events if e["type"] == "tool.started" and e["data"].get("tool_name") == name
               and (before is None or e["id"] < before) and isinstance(e["data"].get("arguments"), dict)
               and canonical_query(e["data"]["arguments"]) == canonical_query(query)]
     start = _single(starts)
-    if (not start or start["id"] <= after or start["data"].get("requires_approval") is not True
+    if (not start or start["id"] <= after
             or (expected_call is not None and start["data"].get("tool_call_id") != expected_call)):
         return None
     chain = _call(events, start)
-    if not chain or (before is not None and chain[-1]["id"] >= before) or not _approved(events, source_id, start, chain[0]):
+    if not chain or (before is not None and chain[-1]["id"] >= before) or not _approved(
+            events, source_id, start, chain[0], session_decision):
         return None
     data = chain[-1]["data"]
     if any(value is not None and (not isinstance(value, list) or not all(isinstance(i, str) and i for i in value))
@@ -148,7 +162,7 @@ def _count(events, source_id, after, name, query, readable, *, before=None, expe
     return cell["value"]
 
 
-def summarize(events, source_id, canonical_tool, revision, readable):
+def summarize(events, source_id, canonical_tool, revision, readable, session_decision=None):
     if (any(e.get("run_id") != source_id or not isinstance(e.get("data"), dict) for e in events)
             or [e["id"] for e in events] != sorted({e["id"] for e in events})):
         return None
@@ -167,7 +181,7 @@ def summarize(events, source_id, canonical_tool, revision, readable):
         # A model originally supplied the label. Render only ordinary business text.
         if not re.fullmatch(r"[\w\u3400-\u9fff （）()、，。·％%：-]{1,80}", label):
             label = f"第{i}项指标"
-        value = _count(events, source_id, after, canonical_tool, q, readable)
+        value = _count(events, source_id, after, canonical_tool, q, readable, session_decision=session_decision)
         has_count = has_count or value is not None
         line = f"{i}. {label}：{value}" if value is not None else f"{i}. {label}：未取得可核实的数量"
         if value is not None and q.get("filters"):
@@ -203,17 +217,17 @@ def recovery_text(service, run, metadata):
         raise _denied()
     rows = service.db.all("SELECT id,run_id,type,data FROM events WHERE run_id=? AND type IN "
                           "('tool.started','tool.dispatched','tool.completed','tool.discarded','approval.required',"
-                          "'approval.resolved','run.completed') ORDER BY id", (source_id,))
+                          "'approval.resolved','approval.session_decided','run.completed') ORDER BY id", (source_id,))
     events = [{**row, "data": json.loads(row["data"])} for row in rows]
     plans = [e["data"].get("metric_batch_receipt") for e in events if e["type"] == "tool.completed"
              and e["data"].get("tool_name") == CANONICAL and isinstance(e["data"].get("metric_batch_receipt"), dict)]
     if len(plans) != 1 or plans[0].get("complete") is not False:
         return None
-    tool, revision = _bound_query(service, conv, user, source, plans[0])
+    tool, revision, session_decision = _bound_query(service, conv, user, source, plans[0])
     verified = set()
     def readable(completion):
         return _require_provenance(service, conv["id"], user["id"], source_id, completion, verified)
-    text = summarize(events, source_id, tool, revision, readable)
+    text = summarize(events, source_id, tool, revision, readable, session_decision)
     if text is None:
         raise AppError(409, "RECOVERY_RECEIPT_INCOMPLETE", "上次的查询项目和返回结果无法一一核对。请查看上次的业务结果。")
     return text
@@ -236,5 +250,15 @@ def _bound_query(service, conv, user, source, plan):
                 or snapshot.get("connection_revisions", {}).get(cid) != conn["revision"]
                 or plan.get("connection_revision") != conn["revision"]):
             raise _denied()
-        return tool, conn["revision"]
+        # Reconstruct the original run's read grant, never the current session's
+        # approval preference. This authorizes no new tool invocation.
+        metadata = json.loads(source.get("execution_meta") or "{}")
+        mode = metadata.get("permission_mode")
+        decision = None
+        if (mode in ("auto", "full") and metadata.get("permission_mode_by") == source["user_id"] == user["id"]
+                and user["enabled"] and (mode != "full" or user["role"] == "admin") and not service.policy.is_trial):
+            from .session_permissions import read_decision
+            decision = read_decision(service, source, assistant, bound, conn, "query", {
+                "mode": mode, "decided_by": user["id"], "conversation_id": source["conversation_id"]})
+        return tool, conn["revision"], decision
     raise _denied()

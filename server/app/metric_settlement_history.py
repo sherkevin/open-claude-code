@@ -8,7 +8,7 @@ from .private_metric_batch import CANONICAL, Metric, MetricBatch, canonical_quer
 from .security import AppError
 
 
-def _matches(events, run_id, data, query_tool, revision, readable):
+def _matches(events, run_id, data, query_tool, revision, readable, session_decision):
     """Replay a complete settlement only when its real query cells remain independently provable."""
     plan = data["metric_batch_receipt"]
     if (any(k in data for k in ("count_receipt", "matrix_receipt")) or data.get("source_ids") != []
@@ -41,7 +41,7 @@ def _matches(events, run_id, data, query_tool, revision, readable):
         if not isinstance(entry, dict) or not isinstance(entry.get("tool_call_id"), str) or not entry["tool_call_id"]:
             return False
         value = _count(events, run_id, after, query_tool, query, readable, before=before,
-                       expected_call=entry["tool_call_id"])
+                       expected_call=entry["tool_call_id"], session_decision=session_decision)
         if value is None:
             return False
         batch.metrics[canonical_query(query)] = Metric(item["label"], query)
@@ -70,7 +70,7 @@ def readable_settlement(service, conversation_id, user_id, run_id, data, verifie
                 _CANDIDATE_RUNS + " SELECT 1 FROM candidate_runs WHERE run_id=:source",
                 {"conversation": conversation_id, "user": user_id, "source": run_id}):
             return False
-        tool, revision = _bound_query(service, conv, user, source, plan)
+        tool, revision, session_decision = _bound_query(service, conv, user, source, plan)
         def readable(query):
             card = query.get("business_result")
             if (not isinstance(card, dict) or not isinstance(query.get("source_ids"), list)
@@ -79,9 +79,9 @@ def readable_settlement(service, conversation_id, user_id, run_id, data, verifie
             return _require_provenance(service, conversation_id, user_id, run_id, query, verified)
         rows = service.db.all("SELECT id,type,data FROM events WHERE run_id=? AND type IN "
                               "('tool.started','tool.dispatched','tool.completed','tool.discarded',"
-                              "'approval.required','approval.resolved') ORDER BY id", (run_id,))
+                              "'approval.required','approval.resolved','approval.session_decided') ORDER BY id", (run_id,))
         events = [{**row, "data": json.loads(row["data"])} for row in rows]
-        return _matches(events, run_id, data, tool, revision, readable)
+        return _matches(events, run_id, data, tool, revision, readable, session_decision)
     except AppError as exc:
         if exc.status not in (403, 404, 409, 422):
             raise
