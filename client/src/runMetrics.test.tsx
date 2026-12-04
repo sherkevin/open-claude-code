@@ -100,6 +100,18 @@ describe('execution metrics boundaries',()=>{
     const earlier = {...stage,data:{...stage.data,tool_call_id:'another-call'}};
     expect(evidenceStagePresentation(earlier,[earlier,failed])).toEqual(runStagePresentation(stage.data));
   });
+  it('distinguishes a successful catalog lookup without crediting it as a business source',()=>{
+    const name = 'mcp__c' + 'a'.repeat(32) + '__describe';
+    const stage:StreamEvent={id:1,run_id:'run',type:'run.stage',created_at:run.created_at,data:{stage:'evidence',status:'unknown',source_count:0,tool_name:name}};
+    const done:StreamEvent={...stage,id:2,type:'tool.completed',data:{success:true,tool_name:name,source_ids:[]}};
+    const events=[stage,done];
+    expect(evidenceStagePresentation(stage,events)).toMatchObject({label:'目录信息已读取',confirmed:false});
+    const html=renderToStaticMarkup(<LiveActivity run={{...run,status:'running'}} events={events} stage="evidence" connectionState="connected"/>);
+    expect(html).toContain('读取数据目录');
+    expect(html).not.toMatch(/来源未提供|来源已登记|__describe/);
+    const query=events.map(e=>({...e,data:{...e.data,tool_name:'query'}}));
+    expect(evidenceStagePresentation(query[0],query)).toEqual(runStagePresentation(query[0].data));
+  });
   it('shows a failed webpage read ahead of the generic missing-source warning', () => {
     const events:StreamEvent[] = [
       {id:1,run_id:'run',type:'tool.completed',created_at:run.created_at,data:{tool_name:'WebSearch',success:true,source_ids:['candidate']}},

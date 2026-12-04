@@ -951,6 +951,11 @@ export default function ChatPage({ conversation, assistant, config, models, mode
         onCompact: result => { setInspectionView(null); history.addAccepted(result.message); setRun({ id: result.run_id, conversation_id: conversation.id, status: 'queued', kind: 'compact', compaction: null, assistant_message_id: null, error: null, usage: null, approvals: [], created_at: new Date().toISOString(), completed_at: null }); void api<Run>(`/runs/${result.run_id}`).then(applyRunReadback).catch(e => { if (mounted.current) setError(errorText(e)); }); onChangedRef.current(); } }}/>} {preview && <FilePreview key={preview.id} file={preview} onClose={() => setPreview(null)}/>}{rename && <Modal title="重命名会话" onClose={() => { if (!savingTitle) setRename(false); }}><form onSubmit={e => { e.preventDefault(); void saveTitle(); }}><div className="modal-body"><Field label="会话名称"><input value={titleDraft} onChange={e => setTitleDraft(e.target.value)} disabled={savingTitle} maxLength={200} required autoFocus/></Field></div><footer className="modal-footer"><Button type="button" variant="secondary" disabled={savingTitle} onClick={() => setRename(false)}>取消</Button><Button busy={savingTitle} disabled={!titleDraft.trim()} type="submit">保存名称</Button></footer></form></Modal>}{archive && <Modal title="归档此会话" onClose={() => setArchive(false)}><div className="modal-body"><p>归档后，会话会从最近列表中移除。会话和附件仍保存在服务端。</p></div><footer className="modal-footer"><Button variant="secondary" onClick={() => setArchive(false)}>取消</Button><Button onClick={async () => { try { await patch(`/conversations/${conversation.id}`, { archived: true }); onChangedRef.current(); onArchived(); } catch (e) { setError(errorText(e)); setArchive(false); } }}>归档会话</Button></footer></Modal>}{recommendOpen && <Modal title="为当前任务推荐模型" onClose={() => { if (!recommendBusy) setRecommendOpen(false); }}><div className="modal-body"><p>根据当前问题、最近消息和助手职责推荐模型，只使用任务摘要。推荐生效后将固定使用该模型，可随时改回自动选择。</p><div className="fitness-context" role="status"><span className="eyebrow">当前会话上下文</span><p>{recommendSummary}</p></div>{recommendation && <div className="recommendation-result"><strong>推荐模型：{recommendation.model_label} · {recommendation.reasoning_level}</strong><p>{recommendation.reason}</p><small>路由器：{recommendation.router.model_id} · 输入 {recommendation.router.input_chars} 字符 · {recommendation.router.mode === 'provider' || recommendation.router.mode === 'provider_fallback' ? '已使用授权模型路由' : recommendation.router.target_status === 'unavailable' ? `目标线路不可用（${recommendation.router.target_model_id}）` : '本地备用规则'}</small></div>}</div><footer className="modal-footer"><Button type="button" variant="secondary" disabled={recommendBusy} onClick={() => setRecommendOpen(false)}>{recommendation ? '完成' : '关闭'}</Button></footer></Modal>}</div></FailedChildComposer.Provider>;
 }
 
+function activityToolName(name: unknown) {
+  const label = toolLabel(String(name || '业务工具'));
+  return label === 'describe' ? '读取数据目录' : label === 'query' ? '查询业务数据' : label;
+}
+
 export function LiveActivity({ run, events, stage, connectionState, inlineSubagents = false }: { run: Run; events: StreamEvent[]; stage: string; connectionState: 'connected' | 'reconnecting'; inlineSubagents?: boolean }) {
   const toolFinished = new Set(events.filter(event => event.type === 'tool.completed').map(event => String(event.data.tool_call_id || event.id)));
   const pendingTool = [...events].reverse().find(event => event.type === 'tool.started' && !toolFinished.has(String(event.data.tool_call_id || event.id)));
@@ -976,12 +981,12 @@ export function LiveActivity({ run, events, stage, connectionState, inlineSubage
   } else if (latestCompaction && latestCompaction.type === 'context.compaction_started') {
     title = '正在整理上下文'; detail = '原生上下文压缩已开始，完成后会继续当前任务。'; icon = <Minimize2 size={16}/>;
   } else if (pendingTool) {
-    title = `正在调用 ${toolLabel(String(pendingTool.data.tool_name || '业务工具'))}`;
+    title = `正在调用 ${activityToolName(pendingTool.data.tool_name)}`;
     detail = '已记录工具调用，正在核对授权或等待返回。'; icon = <ArrowUp size={16}/>;
   } else if (latestTool && stage === 'tool') {
     const state = toolResultState(latestTool);
     const sourceCount = reportedSourceCount(latestTool);
-    title = `${toolResultLabels[state]} · ${toolLabel(String(latestTool.data.tool_name || '业务工具'))}`;
+    title = `${toolResultLabels[state]} · ${activityToolName(latestTool.data.tool_name)}`;
     detail = state === 'failed' ? (toolFailureDetail(latestTool) || '本次工具调用失败，正在整理已有信息。') : state === 'unknown' ? '未收到明确的调用结果，暂不报告业务结果。' : typeof sourceCount === 'number' && sourceCount > 0 ? `已登记 ${sourceCount} 个来源，内容仍需核对。` : '工具已返回，但未提供来源。';
     icon = state === 'failed' ? <XCircle size={16}/> : state === 'succeeded' ? <CheckCircle2 size={16}/> : <Circle size={16}/>;
   } else if (['scoping', 'routing', 'evidence', 'preparing_attachments', 'delivering_attachments'].includes(stage)) {
@@ -1005,8 +1010,8 @@ export function LiveActivity({ run, events, stage, connectionState, inlineSubage
     if (event.type === 'memory.pending') return '记忆已暂存，等待任务成功后保存';
     if (event.type === 'memory.updated') return '记忆已正式保存';
     if (event.type === 'memory.aborted') return '记忆未保存，暂存已废弃';
-    if (event.type === 'tool.started') return `调用 ${toolLabel(String(event.data.tool_name || '业务工具'))}`;
-    if (event.type === 'tool.completed') return `${toolResultLabels[toolResultState(event)]} · ${toolLabel(String(event.data.tool_name || '业务工具'))}`;
+    if (event.type === 'tool.started') return `调用 ${activityToolName(event.data.tool_name)}`;
+    if (event.type === 'tool.completed') return `${toolResultLabels[toolResultState(event)]} · ${activityToolName(event.data.tool_name)}`;
     if (event.type === 'approval.required') return '等待操作确认';
     if (event.type === 'approval.resolved') return event.data.decision === 'allow' ? '已允许操作' : '未获授权';
     if (event.type === 'approval.model_decided') return event.data.decision === 'allow' ? '模型代审允许低风险操作' : '模型代审拒绝操作';
@@ -1046,7 +1051,7 @@ function ApprovalCard({ approval, busy, onDecision }: { approval: Approval; busy
 type ToolResultState = 'succeeded' | 'failed' | 'unknown';
 const connectionCheckFailed = {
   label: '数据连接校验未通过',
-  detail: '未能确认业务工具的最新定义，本次未取得查询结果。请联系管理员重新测试数据连接后再提问。',
+  detail: '数据连接的工具信息未通过校验，本次没有取得查询结果。请重新提问，若仍失败，请联系管理员重新测试数据连接。',
   confirmed: false,
 };
 const failedConnectionCheck = (event?: StreamEvent) =>
@@ -1175,9 +1180,11 @@ export function evidenceStagePresentation(event: StreamEvent, events: StreamEven
   const boundary = following.find(item => item.type === 'tool.completed' || (item.type === 'run.stage' && item.data.stage === 'evidence'));
   if (!boundary || boundary.type !== 'tool.completed' || boundary.data.tool_name !== event.data.tool_name) return fallback;
   if (isWebRead(event.data.tool_name)) return webReadEvidenceSummary(events.filter(item => item.id <= boundary.id), event.run_id) || fallback;
-  if (following[0] === boundary && failedConnectionCheck(boundary)
-      && (event.data.tool_call_id === undefined || event.data.tool_call_id === boundary.data.tool_call_id)) {
-    return connectionCheckFailed;
+  if (following[0] !== boundary || (event.data.tool_call_id !== undefined && event.data.tool_call_id !== boundary.data.tool_call_id)) return fallback;
+  if (failedConnectionCheck(boundary)) return connectionCheckFailed;
+  if (!fallback.confirmed && boundary.data.success === true && toolLabel(event.data.tool_name) === 'describe'
+      && event.data.status === 'unknown' && event.data.source_count === 0 && reportedSourceCount(boundary) === 0) {
+    return {label:'目录信息已读取', detail:'这一步只核对数据目录和字段，统计结果以查询回执为准。', confirmed:false};
   }
   return fallback;
 }
