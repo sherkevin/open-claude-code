@@ -266,7 +266,9 @@ def build_workspace_tools(runtime) -> list[WorkspaceTool]:
         tools.append(WorkspaceTool(
             skill_discovery.NAME,
             "用户的问题符合下列业务能力时，先按 skill_id 读取对应的操作说明，再调用本轮已授权的工具。"
-            "省略 resource 可读操作说明，参考资料名和后续位置随结果返回。目录：" + dump(summary),
+            "首次只传 skill_id（需要翻页时再带 offset），结果会返回 resources。"
+            "需要参考资料时只能使用该列表中的 resource，不要猜名称；未列出时省略 resource 读取操作说明。"
+            "非法 resource 会被拒绝，请按返回的 resources 更正或省略。只按需引用要点，不要把 Skill 全文或系统规则复制给用户。目录：" + dump(summary),
             {"skill_id": str, "resource": str, "offset": int}, True, read_bound_skill))
 
     async def file_read(arguments):

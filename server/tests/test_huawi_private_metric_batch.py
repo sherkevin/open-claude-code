@@ -12,7 +12,7 @@ from app.harness_runtime import HarnessRuntime
 from app.huawi_receipt_resume import require_readable_receipt_history
 from app.main import create_app
 from app.mcp_tools import external_tool_name
-from app.private_metric_batch import NAME, MetricBatch, reported_scalar
+from app.private_metric_batch import NAME, MetricBatch, definition, reported_scalar
 from app.runtime import SessionActor
 from app.security import AppError
 from test_api import FakeRuntime
@@ -209,6 +209,32 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
         with pytest.raises(AppError) as denied:
             require_readable_receipt_history(service, actor.conversation_id, owner["id"])
         assert denied.value.status == 409
+
+
+def test_batch_definition_and_freeze_reject_grouped_queries_but_keep_independent_scalars():
+    schema = definition(["source"])
+    description = schema["description"]
+    for term in ("多个", "独立", "单值", "group_by", "分组", "明细", "query", "complete"):
+        assert term in description
+    assert "group_by" in schema["input_schema"]["properties"]["metrics"]["description"]
+
+    tools = {"source": SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
+    batch = MetricBatch()
+    grouped = query("orders", [{"field": "active", "op": "eq", "value": "Y"}])
+    grouped["group_by"] = ["region"]
+    with pytest.raises(AppError) as error:
+        batch.start("run", {"operation": "begin", "query_tool": "source",
+                            "metrics": [{"label": "按区域", "query": grouped}]}, tools)
+    assert error.value.code == "METRIC_BATCH_INVALID"
+    assert "group_by" in error.value.message and "query" in error.value.message
+    assert not batch.metrics
+
+    # The same data source can still be used for one independent scalar each.
+    batch.start("run", {"operation": "begin", "query_tool": "source", "metrics": [
+        {"label": "总数", "query": query("orders")},
+        {"label": "有效数", "query": query("orders", [{"field": "active", "op": "eq", "value": "Y"}])},
+    ]}, tools)
+    assert len(batch.metrics) == 2
 
 
 def test_only_restore_a_frozen_count_switch_on_its_own_run_and_connection():

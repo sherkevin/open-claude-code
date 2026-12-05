@@ -36,7 +36,8 @@ def checked_skill(service, conversation, assistant, user, arguments):
     skill_id = arguments.get("skill_id")
     pinned = next((s for s in snapshot.get("discoverable_skills", []) if s["id"] == skill_id), None)
     if not pinned or skill_id not in json.loads(assistant.get("skill_ids") or "[]"):
-        raise error
+        raise AppError(403, "SKILL_UNAVAILABLE",
+                       "此 skill_id 不在本轮可读取的 Skill 目录中；请只使用工具说明列出的 skill_id，不要猜测")
     skill = service.require_resource("skills", skill_id, user)
     if (not skill["enabled"] or skill["revision"] != pinned["revision"] or skill["scope"] != "private"
             or skill["owner_id"] != user["id"] or CANONICAL not in json.loads(skill["required_tools"])):
@@ -48,7 +49,11 @@ def read_page(skill, arguments):
     resources = json.loads(skill["resources"])
     key = arguments.get("resource")
     if key is not None and (not isinstance(key, str) or key not in resources):
-        raise AppError(422, "SKILL_RESOURCE_INVALID", "请使用此 Skill 列出的参考资料名")
+        names = list(resources)
+        available = "、".join(names[:8]) + ("等" if len(names) > 8 else "") if names else "无"
+        raise AppError(422, "SKILL_RESOURCE_INVALID",
+                       f"此 Skill 没有该 resource。请使用此 Skill 列出的参考资料名：{available}"
+                       "（即首次读取返回的 resources）；也可省略 resource 读取操作说明；不要猜测")
     content = skill["instructions"] if key is None else resources[key]
     offset = arguments.get("offset", 0)
     if type(offset) is not int or not 0 <= offset <= len(content):

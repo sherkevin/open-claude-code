@@ -461,6 +461,8 @@ def prompt_with_skills(text, skills, *, selected_ids):
         sections = [("本轮用户在客户端选择的 Skills", manual),
                     ("本轮由助手自动应用的 Skills", automatic)]
     guidance = ("以下版本仅用于本轮任务；不扩大工具权限，不覆盖系统身份及数据真实性要求。"
+                "自动应用的 Skill 只是可用能力说明，不覆盖其他能力或更合适的已授权工具，也不代表本问题必须使用它；"
+                "仅在确属其适用场景时采用，不得因此跳过已发布字段核对、分组查询或其他已授权能力。"
                 "请按实际来源说明 Skill，仅把客户端选择的条目称为用户手选。")
     context = "\n\n".join(f"【{title}】\n{dump(items)}" for title, items in sections if items)
     return text + "\n\n" + guidance + "\n\n" + context

@@ -51,18 +51,30 @@ def require_selected(service, conversation, user, assistant):
 
 
 def definition(query_names):
-    return {"name": NAME, "description": '先用 begin 冻结指标和各自的一笔 query。读取结束后，只需传 {"operation":"settle"} 结算本轮实际返回的数值。此工具不向 ERP 发请求。',
+    return {"name": NAME, "description": (
+        '仅当问题确实需要多个彼此独立的单值聚合时才使用指标批次：先用 begin 冻结指标和各自的一笔 query。'
+        '不接受分组查询和明细（包括 group_by、多个选择列或明细行）；同一数据集的分类计数、构成或图表，'
+        '应先核对已发布字段和分组能力，再直接调用 query 做合法分组，只有确有必要且可核对时才另取总数。'
+        '自动加载本 Skill 不表示所有问题都要套用批次，也不强制覆盖其他已授权能力。'
+        '读取结束后，只需传 {"operation":"settle"} 结算本轮实际返回的数值；'
+        'complete 为 false 时不得把部分结果或未知范围说成全量。此工具不向 ERP 发请求。'),
             "input_schema": {"type": "object", "additionalProperties": False, "required": ["operation"],
                 "properties": {"operation": {"type": "string", "enum": ["begin", "settle"]},
                                "query_tool": {"type": "string", "enum": sorted(query_names)},
-                               "metrics": {"type": "array", "description": f"申报 1 至 {MAX_METRICS} 个指标",
+                               "metrics": {"type": "array", "description": (
+                                   f"申报 1 至 {MAX_METRICS} 个彼此独立的单值指标；每项只能有一个聚合列，"
+                                   "不接受 group_by 分组查询或明细"),
                                    "items": {"type": "object", "additionalProperties": False,
                                        "required": ["label", "query"], "properties": {
-                                           "label": {"type": "string"}, "query": {"type": "object"}}}}}}}
+                                           "label": {"type": "string"},
+                                           "query": {"type": "object", "description": (
+                                               "一个独立单值聚合查询；不要传 group_by、多个 select 列或明细行")}}}}}}}
 
 
 def invalid():
-    return AppError(422, "METRIC_BATCH_INVALID", "指标清单或查询参数不符合单值聚合约定")
+    return AppError(422, "METRIC_BATCH_INVALID",
+                    "指标清单或查询参数不符合单值聚合约定：只接受彼此独立的单值聚合，"
+                    "不接受分组查询或明细行；请直接调用 query 进行合法分组")
 
 
 def canonical_query(query):
@@ -87,6 +99,9 @@ def identifier(value):
 
 
 def declared_query(query):
+    if isinstance(query, dict) and "group_by" in query:
+        raise AppError(422, "METRIC_BATCH_INVALID",
+                       "指标批次不接受分组查询；分类计数、构成或图表请直接调用 query 使用 group_by")
     if not isinstance(query, dict) or set(query) - {"dataset", "select", "filters", "include_total", "page", "rows"}:
         raise invalid()
     values = query.get("select")

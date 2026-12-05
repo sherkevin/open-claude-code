@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.harness_runtime import HarnessRuntime
+from app.harness_runtime import HarnessRuntime, prompt_with_skills
 from app.main import create_app
 from app.runtime import SessionActor
 from app.security import AppError
@@ -46,6 +46,8 @@ def test_bound_skill_pages_follow_active_member_snapshot(tmp_path, monkeypatch):
         tool = next(t for t in rt.bridge.definitions() if t["name"] == NAME)
         assert skill["id"] in tool["description"] and explicit["id"] not in tool["description"]
         assert tool["input_schema"]["required"] == ["skill_id"]
+        assert "首次只传 skill_id" in tool["description"]
+        assert "resources" in tool["description"] and "不要猜" in tool["description"]
 
         def read(call, **args):
             payload = {"schema": "workspace-tool/v1", "sessionId": rt.session_id, "callId": call,
@@ -59,6 +61,13 @@ def test_bound_skill_pages_follow_active_member_snapshot(tmp_path, monkeypatch):
         last = read("next", offset=first["next_offset"])
         assert last["text"] == "第二页" and last["next_offset"] is None
         assert read("resource", resource="字段")["text"] == "数量单位"
+        invalid = asyncio.run(rt.bridge.invoke({
+            "schema": "workspace-tool/v1", "sessionId": rt.session_id, "callId": "invalid-resource",
+            "toolName": NAME, "arguments": {"skill_id": skill["id"], "resource": "猜测的名称"}}))
+        assert invalid["is_error"] is True
+        guidance = invalid["content"][0]["text"]
+        assert "resource" in guidance and "resources" in guidance
+        assert "字段" in guidance and "不要猜" in guidance
         with pytest.raises(AppError):
             svc.authorize_tool(cid, CANONICAL, {"skill_id": explicit["id"]})
         with pytest.raises(AppError):
@@ -68,3 +77,11 @@ def test_bound_skill_pages_follow_active_member_snapshot(tmp_path, monkeypatch):
             svc.authorize_tool(cid, CANONICAL, {"skill_id": skill["id"]})
 
         assert svc.runtime_config(cid)["assistant_snapshot"]["discoverable_skills"] == []
+
+
+def test_automatic_skill_guidance_does_not_override_other_capabilities():
+    text = prompt_with_skills("分类计数", [{"id": "auto", "name": "单值批次", "description": "多个独立指标"}],
+                              selected_ids=set())
+    assert "自动应用的 Skills" in text
+    assert "不代表本问题必须使用它" in text
+    assert "分组查询" in text and "已授权工具" in text
