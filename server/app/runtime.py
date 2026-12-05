@@ -1605,6 +1605,9 @@ class SessionActor:
             elif kind == "usage.updated":
                 self.service.db.execute("UPDATE runs SET usage=? WHERE id=?", (dump(data), run_id))
             self.service.db.event(run_id, kind, data)
+            if kind == "tool.completed" and guarded_call_id is not None and data.get("success") is True:
+                from .huawi_receipt_resume import require_publishable_receipt
+                require_publishable_receipt(self.service, run, data)
 
     def _recover_metric_counts(self, run_id):
         from .metric_recovery import recovery_text
@@ -1697,6 +1700,10 @@ class SessionActor:
                 else:
                     self.service.db.execute("INSERT INTO approvals(id,run_id,user_id,tool_name,arguments,status,created_at,expires_at,subagent_child_id) VALUES(?,?,?,?,?,?,?,?,?)", (approval_id, run["id"], run["user_id"], tool, stored_arguments, "pending", now(), expiry, subagent_child_id))
 
+                # Capture the request before a fast reviewer can change its status.
+                if not dual_denied:
+                    return approval_view(self.service.require("approvals", approval_id))
+
         # Register the waiting future before the row becomes visible.  A dual
         # administrator can vote as soon as the pending row exists; without
         # the future already registered a terminal vote would be persisted but
@@ -1704,7 +1711,7 @@ class SessionActor:
         future = asyncio.get_running_loop().create_future()
         self.manager.approvals[approval_id] = future
         try:
-            await offload_write(insert_approval)
+            required_view = await offload_write(insert_approval)
         except asyncio.CancelledError:
             self.manager.approvals.pop(approval_id, None)
             await offload_write(self.service.db.execute,
@@ -1726,7 +1733,6 @@ class SessionActor:
         try:
             if not subagent_child_id:
                 await offload_write(self.service.db.execute, "UPDATE runs SET status='awaiting_approval' WHERE id=? AND status='running'", (run["id"],))
-            required_view = await offload(lambda: approval_view(self.service.require("approvals", approval_id)))
             await self._emit_tool_approval(run["id"], subagent_child_id, "required",
                 {"approval_id": approval_id, "approval": required_view} if subagent_child_id else required_view)
             # Shield the waiter: a timeout must not cancel the future itself.
