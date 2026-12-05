@@ -274,3 +274,136 @@ def test_verified_session_approval_in_settled_history(history, case):
         with pytest.raises(AppError) as exc:
             require_readable_receipt_history(h.service, h.cid, actor)
         assert exc.value.code == "BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION"
+
+
+@pytest.mark.parametrize("case", [
+    "failed", "denied", "not_called", "unverified", "multiple_calls", "pending", "before_begin",
+    "fake_zero", "bad_note", "missing_dispatch", "wrong_call", "unexpected_source", "hidden_card",
+    "fake_failure", "fake_denial", "unapproved", "false_complete", "missing_start", "revoked",
+])
+def test_incomplete_settlement_replays_actual_outcomes(history, case):
+    h = history
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    h.service.db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?", (dump(snapshot), rid))
+    events = settled(rid, h.first)
+    start, request, verdict, dispatch, end = events[3:8]
+    done = end["data"]
+    result = events[-1]["data"]
+    plan = result["metric_batch_receipt"]
+    metric = plan["metrics"][0]
+    batch = MetricBatch()
+    batch.start(rid, events[0]["data"]["arguments"], {
+        plan["query_tool"]: SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})})
+    if case == "before_begin":
+        from copy import deepcopy
+        earlier = deepcopy(events[3:8])
+        for e in earlier:
+            if "tool_call_id" in e["data"]:
+                e["data"]["tool_call_id"] = "earlier"
+        earlier[1]["data"]["id"] = earlier[2]["data"]["approval_id"] = "prior"
+        events[:0] = earlier
+    else:
+        metric.pop("value")
+        metric.pop("value_precision")
+        plan["complete"] = False
+        metric["status"] = "failed"
+        done.pop("count_receipt")
+        done.pop("business_result")
+        done.update(success=False, error_code="HARNESS_MCP_TOOL_ERROR", result_facts={})
+        if case in ("denied", "fake_denial"):
+            done["error_code"] = "HARNESS_APPROVAL_DENIED"
+            verdict["data"]["decision"] = "deny" if case == "denied" else "allow"
+            events.remove(dispatch)
+            next(iter(batch.metrics.values())).approval_denied = True
+        elif case == "not_called":
+            del events[3:8]
+            metric["status"] = "not_called"
+            del metric["tool_call_id"]
+        elif case == "unverified":
+            done.update(success=True)
+            del done["error_code"]
+            metric["status"] = "unverified"
+        elif case == "multiple_calls":
+            from copy import deepcopy
+            again = deepcopy(events[3:8])
+            for e in again:
+                if "tool_call_id" in e["data"]:
+                    e["data"]["tool_call_id"] = "retry"
+            again[1]["data"]["id"] = again[2]["data"]["approval_id"] = "retry-approval"
+            events[8:8] = again
+            metric["status"] = "multiple_calls"
+            del metric["tool_call_id"]
+        elif case == "pending":
+            events.append(events.pop(7))
+            metric["status"] = "pending"
+        elif case == "fake_zero":
+            metric["value"] = 0
+        elif case == "missing_dispatch":
+            events.remove(dispatch)
+        elif case == "wrong_call":
+            metric["tool_call_id"] = "other"
+        elif case == "unexpected_source":
+            done["source_ids"] = ["extra"]
+        elif case == "hidden_card":
+            done["business_result"] = {"rows": [{"value": "1"}]}
+        elif case == "fake_failure":
+            done["success"] = True
+        elif case == "unapproved":
+            verdict["data"]["decision"] = "deny"
+        elif case == "false_complete":
+            plan["complete"] = True
+        elif case == "missing_start":
+            events.remove(start)
+        elif case == "revoked":
+            h.service.db.execute("UPDATE connections SET enabled=0 WHERE id=?", (h.first,))
+        result.update(batch.completion_metadata("settle", plan))
+        if case == "bad_note":
+            result["business_result"]["rows"][0]["note"] = "other"
+    persist(h.service, rid, events)
+    if case in {"failed", "denied", "not_called", "unverified", "multiple_calls", "pending", "before_begin"}:
+        require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+    else:
+        with pytest.raises(AppError, match="历史业务结果"):
+            require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+
+
+@pytest.mark.parametrize("case", ["exact", "forged", "moved", "conflict", "unverified", "value_as_unverified"])
+def test_query_proof_without_standard_count_projection(history, case):
+    h = history
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    h.service.db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?", (dump(snapshot), rid))
+    events = settled(rid, h.first)
+    args = events[0]["data"]["arguments"]
+    batch = MetricBatch()
+    batch.start(rid, args, {args["query_tool"]: SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})})
+    query = args["metrics"][0]["query"]
+    item = batch.register_call(rid, args["query_tool"], query, "other" if case == "moved" else "count")
+    body = {"structuredContent": {"dataset": query["dataset"], "page": 1, "rows": 20, "has_more": False,
+            "columns": [{"name": "total", "label": "Total", "type": "number"}], "data": [[0]]}}
+    done, result = events[7]["data"], events[-1]["data"]
+    if case in {"unverified", "value_as_unverified"}:
+        body["structuredContent"]["columns"] = ["total"]
+        done.update(batch.scalar_proof(item, body, done))
+        if case == "unverified":
+            plan = result["metric_batch_receipt"]
+            entry = plan["metrics"][0]
+            entry.pop("value")
+            entry.pop("value_precision")
+            entry["status"], plan["complete"] = "unverified", False
+            result.update(batch.completion_metadata("settle", plan))
+    else:
+        if case != "conflict":
+            done.pop("business_result")
+            done.pop("count_receipt")
+        done.update(batch.scalar_proof(item, body, {}))
+        if case == "forged":
+            result["metric_batch_receipt"]["metrics"][0]["value"] = 88
+            result["business_result"]["rows"][0]["value"] = "88"
+    persist(h.service, rid, events)
+    if case in {"exact", "unverified"}:
+        require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+    else:
+        with pytest.raises(AppError, match="历史业务结果"):
+            require_readable_receipt_history(h.service, h.cid, h.owner["id"])

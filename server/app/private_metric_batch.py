@@ -1,10 +1,11 @@
 """Local receipts for independent scalar queries made by an opted-in private Skill."""
 
+import hashlib
 import json
 import math
 from decimal import Decimal, InvalidOperation
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .huawi_aggregate_receipt import query_receipt_digest
 from .security import AppError
@@ -66,6 +67,10 @@ def invalid():
 
 def canonical_query(query):
     return json.dumps(query, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def scalar_digest(run_id, call_id, query, value, precision):
+    return hashlib.sha256(canonical_query([run_id, call_id, query, value, precision]).encode()).hexdigest()
 
 
 def bounded_arguments(args):
@@ -296,6 +301,18 @@ class MetricBatch:
             metric.state = "unverified"
         else:
             metric.state = "returned"
+
+    def scalar_proof(self, metric, result, facts):
+        # The batch and the count projector accept different result shapes.
+        # Bind values lacking a count receipt to the independent query event.
+        observed = replace(metric)
+        self.finish_call(observed, True, result)
+        if observed.state == "unverified":
+            return {"metric_scalar_unverified": True}
+        if observed.state != "returned" or "count_receipt" in facts:
+            return {}
+        return {"metric_scalar_sha256": scalar_digest(
+            self.run_id, observed.event, observed.query, observed.value, observed.precision)}
 
     def completion_metadata(self, operation, receipt):
         metadata = {"metric_batch_receipt": receipt}
