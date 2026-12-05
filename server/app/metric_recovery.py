@@ -30,7 +30,7 @@ def _call(events, start, *, success=True):
     return chain[1], chain[2]
 
 
-def _approved(events, source_id, start, dispatched, session_decision):
+def _approved(events, source_id, start, dispatched, session_decision, *, decision="allow"):
     call = start["data"]
     requests = [e for e in events if start["id"] < e["id"] < dispatched["id"]
                 and e["type"] == "approval.required" and e["data"].get("tool_name") == call["tool_name"]
@@ -39,7 +39,7 @@ def _approved(events, source_id, start, dispatched, session_decision):
                  and e["data"].get("tool_call_id") == call["tool_call_id"]]
     if call.get("requires_approval") is False:
         resolved = _single(decisions)
-        if requests or not resolved or not start["id"] < resolved["id"] < dispatched["id"] or not session_decision:
+        if decision != "allow" or requests or not resolved or not start["id"] < resolved["id"] < dispatched["id"] or not session_decision:
             return False
         expected = {**session_decision, "tool_name": call["tool_name"],
                     "tool_call_id": call["tool_call_id"], "decision": "allow"}
@@ -57,7 +57,7 @@ def _approved(events, source_id, start, dispatched, session_decision):
     verdict = _single([e for e in events if e["type"] == "approval.resolved"
                        and e["data"].get("approval_id") == request["data"]["id"]])
     return bool(verdict and request["id"] < verdict["id"] < dispatched["id"]
-                and verdict["data"].get("decision") == "allow" and not verdict["data"].get("subagent_child_id"))
+                and verdict["data"].get("decision") == decision and not verdict["data"].get("subagent_child_id"))
 
 
 def _frozen(events, canonical_tool, revision, *, settlement_start=None):
@@ -119,10 +119,14 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
     return chain[-1]["id"], items
 
 
+def _query_starts(events, name, query, after, before):
+    return [e for e in events if e["type"] == "tool.started" and e["data"].get("tool_name") == name
+            and (before is None or after < e["id"] < before) and isinstance(e["data"].get("arguments"), dict)
+            and canonical_query(e["data"]["arguments"]) == canonical_query(query)]
+
+
 def _count(events, source_id, after, name, query, readable, *, before=None, expected_call=None, session_decision=None):
-    starts = [e for e in events if e["type"] == "tool.started" and e["data"].get("tool_name") == name
-              and (before is None or e["id"] < before) and isinstance(e["data"].get("arguments"), dict)
-              and canonical_query(e["data"]["arguments"]) == canonical_query(query)]
+    starts = _query_starts(events, name, query, after, before)
     start = _single(starts)
     if (not start or start["id"] <= after
             or (expected_call is not None and start["data"].get("tool_call_id") != expected_call)):

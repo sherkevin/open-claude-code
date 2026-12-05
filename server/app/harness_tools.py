@@ -658,6 +658,10 @@ class HarnessToolBridge:
                     result = {"is_error": True, "content": [{"type": "text", "text": exc.message}]}
             description = (public_dataset_description(arguments, result)
                            if success and business and business.server_tool == "describe" else None)
+            facts = result_fact_metadata(success, result, sources,
+                                         arguments if business and business.server_tool == "query" else None)
+            if success and batch_metric:
+                facts.update(self.metric_batch.scalar_proof(batch_metric, result, facts))
             await runtime.emit("tool.completed", {"tool_call_id": event_id, "tool_name": tool_name,
                                "_expected_run_id": run_id,
                                **({"_expected_tool_call_id": call_id} if success else {}),
@@ -666,8 +670,7 @@ class HarnessToolBridge:
                                **(self.metric_batch.completion_metadata(arguments["operation"], result["structuredContent"])
                                   if success and name == private_metric_batch.NAME else {}),
                                **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
-                               **result_fact_metadata(success, locals().get("result"), sources,
-                                                      locals().get("arguments") if business and business.server_tool == "query" else None),
+                               **facts,
                                **(count_metadata if success else {}),
                                **({"dataset_description_receipt": description} if description is not None else {})})
         with service.db.lock:

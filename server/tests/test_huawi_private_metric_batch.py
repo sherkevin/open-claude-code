@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.harness_runtime import HarnessRuntime
+from app.huawi_receipt_resume import require_readable_receipt_history
 from app.main import create_app
 from app.mcp_tools import external_tool_name
 from app.private_metric_batch import NAME, MetricBatch, reported_scalar
@@ -125,6 +126,7 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [row["status"] for row in card["rows"]] == ["已取得", "未取齐", "未取齐"]
             assert [row["note"] for row in card["rows"]][1:] == ["查询未成功，未取得数值", "本次查询未获批准"]
         asyncio.run(scenario())
+        require_readable_receipt_history(service, actor.conversation_id, owner["id"])
 
         rt = prepare([])
         async def invalid_planned_count():
@@ -147,6 +149,7 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert settled["complete"] is False and metric["status"] == "not_called"
             assert "tool_call_id" not in metric and "value" not in metric
         asyncio.run(invalid_planned_count())
+        require_readable_receipt_history(service, actor.conversation_id, owner["id"])
 
         rt = prepare([])
         async def complete_batch():
@@ -180,6 +183,15 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [r["value"] for r in cards[0]["rows"]] == ["0", "12.34"]
             assert [r["metric"] for r in cards[0]["rows"]] == ["Zero in period", "Amount"]
         asyncio.run(complete_batch())
+        require_readable_receipt_history(service, actor.conversation_id, owner["id"])
+        updated = service.db.execute(
+            "UPDATE events SET data=json_set(data,'$.metric_scalar_sha256','invalid') "
+            "WHERE run_id=? AND type='tool.completed' AND json_type(data,'$.metric_scalar_sha256')='text'",
+            (actor.current_run_id,))
+        assert updated.rowcount == 1
+        with pytest.raises(AppError) as denied:
+            require_readable_receipt_history(service, actor.conversation_id, owner["id"])
+        assert denied.value.status == 409
 
 
 def test_only_restore_a_frozen_count_switch_on_its_own_run_and_connection():
