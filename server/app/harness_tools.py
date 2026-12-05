@@ -662,17 +662,34 @@ class HarnessToolBridge:
                                          arguments if business and business.server_tool == "query" else None)
             if success and batch_metric:
                 facts.update(self.metric_batch.scalar_proof(batch_metric, result, facts))
-            await runtime.emit("tool.completed", {"tool_call_id": event_id, "tool_name": tool_name,
-                               "_expected_run_id": run_id,
-                               **({"_expected_tool_call_id": call_id} if success else {}),
-                               "success": success, "duration_ms": round((time.monotonic() - started) * 1000),
-                               **(error or {}),
-                               **(self.metric_batch.completion_metadata(arguments["operation"], result["structuredContent"])
-                                  if success and name == private_metric_batch.NAME else {}),
-                               **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
-                               **facts,
-                               **(count_metadata if success else {}),
-                               **({"dataset_description_receipt": description} if description is not None else {})})
+            completion = {"tool_call_id": event_id, "tool_name": tool_name,
+                          "_expected_run_id": run_id,
+                          **({"_expected_tool_call_id": call_id} if success else {}),
+                          "success": success, "duration_ms": round((time.monotonic() - started) * 1000),
+                          **(error or {}),
+                          **(self.metric_batch.completion_metadata(arguments["operation"], result["structuredContent"])
+                             if success and name == private_metric_batch.NAME else {}),
+                          **({"model_input_bytes": model_input_bytes} if success and model_input_bytes is not None else {}),
+                          **facts,
+                          **(count_metadata if success else {}),
+                          **({"dataset_description_receipt": description} if description is not None else {})}
+            try:
+                if (success and name == private_metric_batch.NAME and arguments.get("operation") == "settle"
+                        and not isinstance(completion.get("business_result"), dict)):
+                    raise AppError(409, "BUSINESS_RECEIPT_UNVERIFIED", "汇总结果缺少核验信息")
+                await runtime.emit("tool.completed", completion)
+            except AppError as exc:
+                if not success or exc.code not in {"BUSINESS_CONTEXT_REQUIRES_NEW_CONVERSATION", "BUSINESS_RECEIPT_UNVERIFIED"}:
+                    raise
+                # The event transaction rolled back. Return no unverified values
+                # to the native session, and never repeat an external operation.
+                success = False
+                message = "本次结果未通过核验，请仅使用已核实的单项结果，缺失项标为未取得。不要重复调用。"
+                result = {"is_error": True, "content": [{"type": "text", "text": message}]}
+                await runtime.emit("tool.completed", {
+                    "_expected_run_id": run_id, "tool_call_id": event_id, "tool_name": tool_name,
+                    "success": False, "duration_ms": completion["duration_ms"], "source_ids": [], "result_facts": {},
+                    "error_code": "BUSINESS_RECEIPT_UNVERIFIED", "error_message": message})
         with service.db.lock:
             try:
                 if success:

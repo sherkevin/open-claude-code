@@ -407,3 +407,45 @@ def test_query_proof_without_standard_count_projection(history, case):
     else:
         with pytest.raises(AppError, match="历史业务结果"):
             require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+
+
+@pytest.mark.parametrize("case", ["repeat", "invalid", "unknown", "hidden_value", "two_plans", "reordered",
+                                  "removed_other", "removed_query", "narrowed", "changed_confirmation", "ambiguous"])
+def test_recheck_uses_unique_frozen_plan_and_specific_query_grant(history, case):
+    h = history
+    rid = completed_run(h)
+    snapshot = {"id": h.assistant, "connections": h.bindings, "connection_revisions": {h.first: 1}}
+    h.service.db.execute("UPDATE runs SET capability_snapshot=? WHERE id=?", (dump(snapshot), rid))
+    events = settled(rid, h.first)
+    if case in {"repeat", "invalid", "unknown", "hidden_value", "two_plans"}:
+        repeat = [{**e, "data": {**e["data"], "tool_call_id": "repeat"}} for e in events[:3]]
+        if case != "two_plans":
+            failure = repeat[-1]["data"]
+            failure.pop("metric_batch_receipt")
+            failure.update(success=False, source_ids=[], result_facts={}, error_code="METRIC_BATCH_ALREADY_STARTED")
+            if case == "invalid":
+                repeat[0]["data"]["arguments"] = {**repeat[0]["data"]["arguments"], "metrics": []}
+                failure["error_code"] = "METRIC_BATCH_INVALID"
+            if case == "unknown":
+                failure["error_code"] = "METRIC_BATCH_SOURCE_CHANGED"
+            if case == "hidden_value":
+                failure["value"] = 0
+        events[8:8] = repeat
+    else:
+        binding = dict(h.bindings[0], allowed_tools=["describe", "query"])
+        if case == "removed_other":
+            binding["allowed_tools"] = ["query"]
+        elif case == "removed_query":
+            binding["allowed_tools"] = ["describe"]
+        elif case == "narrowed":
+            binding["argument_constraints"] = {"query": {"type": "object"}}
+        elif case == "changed_confirmation":
+            binding["read_only_confirmations"] = {"query": {"definition_digest": "new"}}
+        h.service.db.execute("UPDATE assistants SET connections=? WHERE id=?",
+                             (dump([binding, binding] if case == "ambiguous" else [binding]), h.assistant))
+    persist(h.service, rid, events)
+    if case in {"repeat", "invalid", "reordered", "removed_other"}:
+        require_readable_receipt_history(h.service, h.cid, h.owner["id"])
+    else:
+        with pytest.raises(AppError, match="历史业务结果"):
+            require_readable_receipt_history(h.service, h.cid, h.owner["id"])

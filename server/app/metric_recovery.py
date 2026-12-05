@@ -65,18 +65,31 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
     if settlement_start is not None:
         plans = [e for e in plans if e["id"] < settlement_start
                  and e["data"].get("arguments", {}).get("operation") == "begin"]
-        # A rejected declaration never froze a plan. Only skip proven validation
-        # failures that finished before the next attempt, never an ambiguous retry.
-        for prior, retry in zip(plans, plans[1:]):
-            rejected = _call(events, prior, success=False)
-            if (not rejected or rejected[-1]["id"] >= retry["id"]
-                    or prior["data"].get("requires_approval") is not False):
+        # Only a successful begin freezes the plan. Failed retries must have
+        # finished without publishing anything or overlapping another begin.
+        frozen = None
+        for index, attempt in enumerate(plans):
+            end = plans[index + 1]["id"] if index + 1 < len(plans) else settlement_start
+            accepted = _call(events, attempt)
+            chain = accepted or _call(events, attempt, success=False)
+            if (not chain or chain[-1]["id"] >= end
+                    or attempt["data"].get("requires_approval") is not False):
                 return None
-            failure = rejected[-1]["data"]
-            if (failure.get("error_code") != "METRIC_BATCH_INVALID" or failure.get("source_ids") != []
-                    or any(k in failure for k in ("metric_batch_receipt", "business_result", "count_receipt", "matrix_receipt"))):
+            if accepted:
+                if frozen is not None:
+                    return None
+                frozen = attempt
+                continue
+            failure = chain[-1]["data"]
+            code = failure.get("error_code")
+            if (code not in {"METRIC_BATCH_INVALID", "METRIC_BATCH_ALREADY_STARTED", "METRIC_BATCH_ARGUMENTS_TRUNCATED"}
+                    or (code == "METRIC_BATCH_ALREADY_STARTED" and frozen is None)
+                    or (frozen is not None and failure.get("result_facts") != {})
+                    or failure.get("result_facts", {}) != {} or failure.get("source_ids") != []
+                    or set(failure) - {"tool_call_id", "tool_name", "success", "error_code", "error_message",
+                                       "duration_ms", "source_ids", "result_facts"}):
                 return None
-        plans = plans[-1:]
+        plans = [frozen] if frozen else []
     start = _single(plans)  # Recovery without a settlement requires exactly one workspace call.
     if not start or not (chain := _call(events, start)):
         return None
@@ -250,7 +263,12 @@ def _bound_query(service, conv, user, source, plan):
         if external_tool_name(tool) != plan.get("query_tool"):
             continue
         conn = service.require_resource("connections", cid, user)
-        if (not conn["enabled"] or bound not in bindings or "query" not in bound["allowed_tools"]
+        current = _single([item for item in bindings if item["connection_id"] == cid])
+        if (not conn["enabled"] or not current or "query" not in bound["allowed_tools"]
+                or "query" not in current["allowed_tools"]
+                or any(canonical_query(bound.get(key, {}).get("query")) != canonical_query(current.get(key, {}).get("query"))
+                       for key in ("argument_constraints", "read_only_confirmations"))
+                or ("query" in bound.get("auto_approved_tools", [])) != ("query" in current.get("auto_approved_tools", []))
                 or snapshot.get("connection_revisions", {}).get(cid) != conn["revision"]
                 or plan.get("connection_revision") != conn["revision"]):
             raise _denied()
@@ -262,7 +280,7 @@ def _bound_query(service, conv, user, source, plan):
         if (mode in ("auto", "full") and metadata.get("permission_mode_by") == source["user_id"] == user["id"]
                 and user["enabled"] and (mode != "full" or user["role"] == "admin") and not service.policy.is_trial):
             from .session_permissions import read_decision
-            decision = read_decision(service, source, assistant, bound, conn, "query", {
+            decision = read_decision(service, source, assistant, current, conn, "query", {
                 "mode": mode, "decided_by": user["id"], "conversation_id": source["conversation_id"]})
         return tool, conn["revision"], decision
     raise _denied()

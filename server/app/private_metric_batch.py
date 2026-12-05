@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from .huawi_aggregate_receipt import query_receipt_digest
-from .security import AppError
+from .security import AppError, public_tool_arguments
 
 SKILL = "huawi-metric-batch"
 NAME = "metric_batch_receipt"
@@ -226,6 +226,10 @@ class MetricBatch:
             raise invalid()
         if self.run_id == run_id:
             raise AppError(409, "METRIC_BATCH_ALREADY_STARTED", "本轮指标清单已冻结")
+        # A shortened audit view cannot prove which filters the batch used.
+        if public_tool_arguments(CANONICAL, args) != args:
+            raise AppError(422, "METRIC_BATCH_ARGUMENTS_TRUNCATED",
+                           "筛选条件超出汇总核验范围。请保留全部原始条件逐项查询，不要截短、拆分累加或重复提交汇总。")
         metrics, labels = {}, set()
         for item in args["metrics"]:
             if not isinstance(item, dict) or set(item) != {"label", "query"}:

@@ -418,3 +418,28 @@ def test_missing_event_tool_name_falls_back_to_sibling_tool_started(history):
     assert check(history) is None
     revoke(history, history.first)
     assert_new_conversation_required(history)
+
+
+@pytest.mark.parametrize("case", ["plain", "registered", "revoked", "mismatch", "other_tool", "malformed", "empty_id", "count"])
+def test_directory_card_requires_its_own_read_grant(history, case):
+    rid = completed_run(history)
+    sources = [registered(history, rid, history.first, "query" if case == "other_tool" else "describe")]
+    card = result_fact_metadata(True, {"structuredContent": {"records": [{"name": "quantity"}]}},
+                                [] if case in {"plain", "revoked"} else sources)
+    assert "business_result" in card
+    card.update(success=True, tool_name=f"mcp__c{history.first}__describe", tool_call_id=uid())
+    if case == "revoked":
+        history.service.save_assistant({"connections": [dict(history.bindings[0], allowed_tools=["query"])]},
+                                       history.assistant, user=history.owner)
+    elif case == "mismatch":
+        other = registered(history, rid, history.second, "describe")
+        card["source_ids"] = [other["id"]]
+    elif case in {"malformed", "empty_id"}:
+        card["source_ids"] = card["business_result"]["source_ids"] = [1 if case == "malformed" else ""]
+    elif case == "count":
+        card["count_receipt"] = {}
+    history.service.db.event(rid, "tool.completed", card)
+    if case in {"plain", "registered"}:
+        assert check(history) is None
+    else:
+        assert_new_conversation_required(history)

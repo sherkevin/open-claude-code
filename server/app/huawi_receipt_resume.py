@@ -69,16 +69,16 @@ _BUSINESS_RESULTS = _CANDIDATE_RUNS + """
 
 def _identifiers(value):
     """Return a non-empty array of opaque IDs, or None for absent provenance."""
-    if not isinstance(value, list) or not value:
+    if value == []:
         return None
-    if any(not isinstance(item, str) for item in value):
-        return None
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise _denied()
     return value
 
 
 def _connection_readable(service, conversation_id, user_id, tool_name):
-    """Recheck the exact query connection recorded on a legacy source-less event."""
-    match = re.fullmatch(r"mcp__c([A-Za-z0-9_-]{1,100})__query", tool_name) \
+    """Recheck the recorded read tool on a source-less event."""
+    match = re.fullmatch(r"mcp__c([A-Za-z0-9_-]{1,100})__(query|describe)", tool_name) \
         if isinstance(tool_name, str) else None
     if match is None:
         return False
@@ -99,7 +99,7 @@ def _connection_readable(service, conversation_id, user_id, tool_name):
         return False
     bound = next((item for item in bindings if isinstance(item, dict)
                   and item.get("connection_id") == connection["id"]), None)
-    return bool(connection["enabled"] and bound and "query" in bound.get("allowed_tools", []))
+    return bool(connection["enabled"] and bound and match.group(2) in bound.get("allowed_tools", []))
 
 
 def _event_tool_name(service, run_id, data):
@@ -127,17 +127,23 @@ def _require_provenance(service, conversation_id, user_id, run_id, data, verifie
     if tool_name == CANONICAL:
         from .metric_settlement_history import readable_settlement
         return readable_settlement(service, conversation_id, user_id, run_id, data, verified)
-    event_ids = _identifiers(data.get("source_ids"))
     card = data.get("business_result")
+    operation = "query"
+    if isinstance(tool_name, str) and tool_name.endswith("__describe"):
+        if not isinstance(card, dict) or any(k in data for k in (
+                "count_receipt", "matrix_receipt", "metric_batch_receipt", "paged_count_receipt")):
+            return False
+        operation = "describe"
+    event_ids = _identifiers(data.get("source_ids", []))
     if card is not None and not isinstance(card, dict):
         return False
-    card_ids = _identifiers(card.get("source_ids")) if card is not None else None
+    card_ids = _identifiers(card.get("source_ids", [])) if card is not None else None
     if card is not None:
         if event_ids is None and card_ids is None:
-            # Legacy card with no provenance at all: the host-recorded query
+            # Legacy card with no provenance at all: the host-recorded read
             # connection is the only remaining authorization boundary.
             return _connection_readable(service, conversation_id, user_id, tool_name)
-        if event_ids is None or card_ids is None:
+        if event_ids != card_ids:
             return False  # One side declares IDs; incomplete binding is not proven.
         declared = (*event_ids, *card_ids)
     else:
@@ -148,8 +154,8 @@ def _require_provenance(service, conversation_id, user_id, run_id, data, verifie
         source = service.db.one(
             "SELECT * FROM evidence_sources WHERE id=? AND run_id=?", (source_id, run_id))
         if (not source or source["kind"] != "data" or source["resource_type"] != "connection"
-                or source["tool_name"] != "query"
-                or tool_name != "mcp__c" + str(source["resource_id"]) + "__query"):
+                or source["tool_name"] != operation
+                or tool_name != "mcp__c" + str(source["resource_id"]) + "__" + operation):
             return False
         key = (run_id, source_id)
         if key not in verified:
@@ -161,6 +167,19 @@ def _require_provenance(service, conversation_id, user_id, run_id, data, verifie
                 return False
             verified.add(key)
     return True
+
+
+def require_publishable_receipt(service, run, data):
+    """Check the new result inside the event transaction, before delivery to the model."""
+    from .private_metric_batch import CANONICAL
+    name = data.get("tool_name", "")
+    if (name != CANONICAL and not re.fullmatch(r"mcp__c[A-Za-z0-9_-]{1,100}__(query|describe)", name)):
+        return
+    if data.get("subagent_child_id") or not any(
+            isinstance(data.get(k), dict) for k in ("business_result", "count_receipt", "matrix_receipt")):
+        return
+    if not _require_provenance(service, run["conversation_id"], run["user_id"], run["id"], data, set()):
+        raise _denied()
 
 
 def _denied():

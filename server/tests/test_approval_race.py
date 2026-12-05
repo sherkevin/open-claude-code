@@ -287,3 +287,34 @@ def test_dual_vote_wakes_the_waiter_on_the_event_loop_thread():
         assert callback_threads == [threading.get_ident()]
 
     asyncio.run(scenario())
+
+
+def test_immediate_decision_does_not_rewrite_original_request(tmp_path, monkeypatch):
+    import app.runtime as runtime
+
+    settings = Settings(data_dir=tmp_path, provider_settings="", origins=("http://testserver",),
+                        mcp_hosts=("localhost", "127.0.0.1"), approval_seconds=0.5)
+    with TestClient(create_app(settings, runtime_factory=FakeRuntime)) as client:
+        service = client.app.state.service
+        owner = service.create_user({"username": "admin", "display_name": "Admin", "password": PASSWORD, "role": "admin"})
+        login(client)
+        cid = conversation(client)["id"]
+        write = runtime.offload_write
+
+        async def fast_decision(fn, *args):
+            result = await write(fn, *args)
+            if getattr(fn, "__name__", "") == "insert_approval":
+                changed = service.db.execute(
+                    "UPDATE approvals SET status='allowed',decided_at=?,decided_by=?,decision_source='user' "
+                    "WHERE status='pending'", (datetime.now(timezone.utc).isoformat(), owner["id"]))
+                assert changed.rowcount == 1
+            return result
+
+        monkeypatch.setattr(runtime, "offload_write", fast_decision)
+        rid = send(client, cid, "approval", "immediate-approval")["run_id"]
+        assert poll(client, rid)["status"] == "succeeded"
+        events = service.db.events(rid, 0)
+        request, = [e["data"] for e in events if e["type"] == "approval.required"]
+        decision, = [e["data"] for e in events if e["type"] == "approval.resolved"]
+        assert request["status"] == "pending" and request["decided_at"] is None
+        assert decision["approval_id"] == request["id"] and decision["decision"] == "allow"

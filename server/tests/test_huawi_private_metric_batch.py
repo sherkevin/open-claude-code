@@ -184,6 +184,23 @@ def test_private_member_registration_and_manual_queries(tmp_path, monkeypatch, m
             assert [r["metric"] for r in cards[0]["rows"]] == ["Zero in period", "Amount"]
         asyncio.run(complete_batch())
         require_readable_receipt_history(service, actor.conversation_id, owner["id"])
+        # A bad projection must not poison the next turn or reissue the query.
+        with monkeypatch.context() as patch:
+            original = rt.bridge.metric_batch.completion_metadata
+            def corrupt(operation, receipt):
+                data = original(operation, receipt)
+                data["business_result"]["rows"][0]["value"] = "9001"
+                return data
+            patch.setattr(rt.bridge.metric_batch, "completion_metadata", corrupt)
+            calls = len(mcp_server.calls)
+            assert asyncio.run(invoke(NAME, "bad-projection", {"operation": "settle"}))["is_error"]
+            assert len(mcp_server.calls) == calls
+            last = service.db.events(actor.current_run_id, 0)[-1]["data"]
+            assert last["error_code"] == "BUSINESS_RECEIPT_UNVERIFIED" and "business_result" not in last
+            patch.setattr(rt.bridge.metric_batch, "completion_metadata", lambda op, receipt: {"metric_batch_receipt": receipt})
+            assert asyncio.run(invoke(NAME, "missing-card", {"operation": "settle"}))["is_error"]
+            assert len(mcp_server.calls) == calls
+            require_readable_receipt_history(service, actor.conversation_id, owner["id"])
         updated = service.db.execute(
             "UPDATE events SET data=json_set(data,'$.metric_scalar_sha256','invalid') "
             "WHERE run_id=? AND type='tool.completed' AND json_type(data,'$.metric_scalar_sha256')='text'",
@@ -321,3 +338,17 @@ def test_batch_and_count_receipts_share_filtered_query_digest(value):
     assert settled["metrics"][0]["value"] == 0
     changed = {**spec,"filters":[{"field":"region","op":"eq","value":value+"-other"}]}
     assert project_count_receipt(changed,result)["request_sha256"] != expected
+
+def test_lossy_plan_cannot_freeze_or_replace_full_conditions():
+    tools = {"q": SimpleNamespace(server_tool="query", current=lambda: {"revision": 1})}
+    batch = MetricBatch()
+    ids = list(range(101))
+    body = {"operation": "begin", "query_tool": "q", "metrics": [
+        {"label": "IDs", "query": query("orders", [{"field": "code", "op": "in", "value": ids}])}]}
+    with pytest.raises(AppError) as exc:
+        batch.start("r", body, tools)
+    assert exc.value.code == "METRIC_BATCH_ARGUMENTS_TRUNCATED"
+    assert not batch.metrics and len(ids) == 101
+    ids.pop()
+    batch.start("r", body, tools)
+    assert next(iter(batch.metrics.values())).query["filters"][0]["value"] == ids
