@@ -1,5 +1,5 @@
 import { composerOwnerPrefix, composerScope } from './browserDraftStorage';
-import { useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { clearCodexDrafts } from './codexDraft';
 import type { StoredFile } from './types';
 
@@ -55,18 +55,19 @@ function makeStore(key: string | null, initial: string, initialSubmission?: Subm
   let value = readDraft(key, initial, initialSubmission);
   let disposed = false;
   const callbacks = new Set<() => void>();
-  const update = (mutate: (previous: Draft) => Draft) => {
-    if (disposed) return;
-    const next = mutate(value);
-    value = next;
+  const persist = () => {
+    if (!key || disposed) return;
     try {
-      if (key) {
-        if (next.text || next.files.length || next.skills.length || next.preview || next.submission) sessionStorage.setItem(key, JSON.stringify(next));
-        else sessionStorage.removeItem(key);
-      }
+      if (value.text || value.files.length || value.skills.length || value.preview || value.submission) sessionStorage.setItem(key, JSON.stringify(value));
+      else sessionStorage.removeItem(key);
     } catch {
       // Draft editing keeps working if storage is unavailable or full.
     }
+  };
+  const update = (mutate: (previous: Draft) => Draft) => {
+    if (disposed) return;
+    value = mutate(value);
+    persist();
     for (const callback of callbacks) callback();
   };
   return {
@@ -75,6 +76,7 @@ function makeStore(key: string | null, initial: string, initialSubmission?: Subm
       return () => { callbacks.delete(callback); };
     },
     read: () => value,
+    persistInitial() { if (initial || initialSubmission) persist(); },
     setText: (next: DraftValue<string>) => update(previous => ({ ...previous, text: typeof next === 'function' ? next(previous.text) : next })),
     setFiles: (next: DraftValue<DraftAttachment[]>) => update(previous => ({ ...previous, files: typeof next === 'function' ? next(previous.files) : next })),
     setSkills: (next: DraftValue<string[]>) => update(previous => ({ ...previous, skills: typeof next === 'function' ? next(previous.skills) : next })),
@@ -102,6 +104,8 @@ export function useComposerDraft(owner: string | undefined, conversationId: stri
     drafts.set(key, created);
     return created;
   });
+  // A transferred draft or uncertain first send may be refreshed before any edit.
+  useLayoutEffect(store.persistInitial, [store]);
   const draft = useSyncExternalStore(store.subscribe, store.read, store.read);
   return { draft, readDraft: store.read, setText: store.setText, setFiles: store.setFiles, setSkills: store.setSkills,
     setPreview: store.setPreview, setSubmission: store.setSubmission, finishSubmission: store.finishSubmission };
