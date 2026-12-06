@@ -123,7 +123,7 @@ def local_mcp_server():
 @pytest.fixture
 def local_model_server():
     """Stream selected calls through actual Harness model HTTP handling."""
-    actions, failure_actions, requests = {}, {}, []
+    actions, failure_actions, result_actions, requests = {}, {}, {}, []
     faults = {"disconnect_after_result": False, "overflow_after_result": False, "rate_limit_after_result": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -141,6 +141,9 @@ def local_model_server():
             result = next((item for item in blocks if item["type"] == "tool_result"), None)
             text = " ".join(item.get("text", "") for item in blocks)
             action = next((value for case, value in actions.items() if case in text), None)
+            if result:
+                result_text = json.dumps(result, ensure_ascii=False)
+                action = next((value for case, value in result_actions.items() if case in result_text), action)
             if result and result.get("is_error") is True:
                 result_text = json.dumps(result, ensure_ascii=False)
                 action = next((value for case, value in failure_actions.items() if case in result_text), action)
@@ -214,7 +217,7 @@ def local_model_server():
     thread.start()
     try:
         yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/v1", actions=actions,
-                              failure_actions=failure_actions, requests=requests, faults=faults)
+                              failure_actions=failure_actions, result_actions=result_actions, requests=requests, faults=faults)
     finally:
         server.shutdown()
         server.server_close()

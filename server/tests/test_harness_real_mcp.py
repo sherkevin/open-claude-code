@@ -727,3 +727,37 @@ def test_real_scheduled_agent_executes_with_existing_approval_boundary(mcp_app,k
     meta=json.loads(env.service.require("runs",run)["execution_meta"])
     assert meta["schedule_id"]==identity and meta["schedule_execution_mode"]=="agent"
     assert env.service.db.one("SELECT count(*) n FROM runs WHERE conversation_id=? AND client_request_id=?",(env.cid,identity))["n"]==1
+
+def test_real_business_clarification_before_query_and_expired_question(mcp_app):
+    """Local synthetic model/MCP: real question UI, approval and dispatch boundaries."""
+    env = mcp_app
+    # The model emits an actual question; its result then deliberately proposes a query.
+    env.model.actions["CLARIFY_POSITIVE"] = ("ask_user", {"question": "选择要查询的对象？", "options": ["设备", "其他对象"]})
+    env.model.result_actions["CONFIRMED_SYNTHETIC_ASSETS"] = (env.alias("query"), {"dataset": "assets"})
+    rid = send(env.client, env.cid, "CLARIFY_POSITIVE", "clarification-positive")["run_id"]
+    route = f"/api/v1/runs/{rid}/interactions"
+    deadline = time.monotonic() + 25
+    while not (interactions := env.client.get(route).json()):
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert env.mcp.calls == []
+    question, = interactions
+    assert env.client.post(f"{route}/{question['id']}", json={"answer": "CONFIRMED_SYNTHETIC_ASSETS"}).status_code == 200
+    pending = approval(env, rid, "query")
+    assert env.mcp.calls == []
+    decide(env, pending, "allow")
+    completed(env, rid)
+    assert env.mcp.calls == [{"tool": "query", "arguments": {"dataset": "assets"}}]
+    assert "若多个合理解释会改变结果" in json.dumps(env.model.requests[0], ensure_ascii=False)
+    # A new synthetic run has its own unanswered/expired clarification record.
+    # Shorten ONLY this isolated local test's waiting time, never production.
+    env.settings.approval_seconds = 2
+    env.model.actions["CLARIFY_EXPIRED"] = ("ask_user", {"question": "未确认对象", "options": ["设备", "其他对象"]})
+    env.model.result_actions["本项未获确认"] = (env.alias("query"), {"dataset": "assets"})
+    rid2 = send(env.client, env.cid, "CLARIFY_EXPIRED", "clarification-expired")["run_id"]
+    result = wait_run(env.client, rid2)
+    assert result["status"] in {"succeeded", "failed"}
+    assert env.mcp.calls == [{"tool": "query", "arguments": {"dataset": "assets"}}]
+    events = env.service.db.events(rid2, 0)
+    assert not any(e["type"] == "tool.dispatched" and e["data"].get("tool_name") == env.canonical("query") for e in events)
+    assert any("QUERY_CLARIFICATION_REQUIRED" in json.dumps(e, ensure_ascii=False) or "未确认的问题" in json.dumps(e, ensure_ascii=False) for e in events)
