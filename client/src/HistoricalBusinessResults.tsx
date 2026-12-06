@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Database, RefreshCw } from 'lucide-react';
 import { api, errorText } from './api';
 import { Button, ErrorNotice, Loader, Modal } from './components';
-import BusinessResults, { businessNoticesFromEvents, resultsFromEvents } from './BusinessResult';
+import BusinessResults, { BusinessResultCard, businessNoticesFromEvents, resultsFromEvents } from './BusinessResult';
 import {DashboardAnswer} from './DashboardAnswer';
-import {requestedDisplay} from './businessChartDisplay';
+import {receiptGrouping, requestedDisplay} from './businessChartDisplay';
+import {groupCountResults} from './businessGroupShares';
 import {MetricComparison} from './BusinessCategoryCounts';
 import { datasetDescriptionsFromEvents } from './DatasetDescriptions';
 import type { Message, StreamEvent } from './types';
@@ -50,6 +51,24 @@ export default function HistoricalBusinessResults(props: ResultTarget) {
   return <HistoricalResultAction key={`${props.conversationId}:${props.runId}:${props.messageId}`} {...props}/>;
 }
 
+// Historical answers use the same run-bound cards as live responses. A
+// grouped query is not a batch of unrelated scalar metrics.
+export function HistoricalRequestedChart({result,question}: {result: HistoricalResult; question: string}) {
+  const display=requestedDisplay(question);
+  if(result.status!=='succeeded'||!display.chart||display.table||display.suppressChart)return null;
+  const cards=resultsFromEvents(result.events,result.runId,result.status);
+  const grouped=cards.filter(({event,result:card})=>
+    (receiptGrouping(event.data.matrix_receipt,card.columns)?.length??0)>0 && card.rows.length>=2);
+  const shares=display.chart==='donut'?groupCountResults(result.events,result.runId,grouped,'share'):new Map();
+  const counts=display.chart==='auto'?groupCountResults(result.events,result.runId,grouped,'categories'):new Map();
+  if(grouped.length)return <>{grouped.map(({event,result:card})=>
+    <BusinessResultCard key={event.id} result={card} runId={result.runId} eventId={event.id}
+      question={question} groupBy={receiptGrouping(event.data.matrix_receipt,card.columns)}
+      requestedChart={display.chart==='donut'?undefined:display.chart}
+      requestedShare={display.chart==='donut'} share={shares.get(event.id)} categoryCounts={counts.get(event.id)}/>)}</>;
+  return display.chart==='auto'?<MetricComparison events={result.events} runId={result.runId}/>:null;
+}
+
 function HistoricalResultAction(target: ResultTarget) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -61,7 +80,7 @@ function HistoricalResultAction(target: ResultTarget) {
   const {conversationId,runId,messageId}=target;
   const hasAnswer=target.dashboardAnswer!==undefined;
   const display=requestedDisplay(target.question??'');
-  const compare=!hasAnswer && display.chart==='auto' && !display.table && !display.suppressChart;
+  const compare=!hasAnswer && !!display.chart && !display.table && !display.suppressChart;
   const inline=hasAnswer||compare;
   const load=useCallback(async (show=true)=>{
     request.current?.abort();
@@ -93,7 +112,7 @@ function HistoricalResultAction(target: ResultTarget) {
     || datasetDescriptionsFromEvents(result.events, result.runId, result.status).length > 0);
   return <>
     {hasAnswer&&<div ref={probe}><DashboardAnswer runId={target.runId} events={result?.events} status={result?.status} unavailable={!!error} hasResultAction>{target.dashboardAnswer}</DashboardAnswer></div>}
-    {compare&&<div ref={probe}>{result?.status==='succeeded'&&<MetricComparison events={result.events} runId={result.runId}/>}</div>}
+    {compare&&<div ref={probe}>{result?.status==='succeeded'&&<HistoricalRequestedChart result={result} question={target.question??''}/>}</div>}
     <Button variant="ghost" onClick={() => void load()}><Database size={15}/>查看本次业务结果</Button>
     {open && <Modal title="本次业务结果" description="历史查询结果。数据时间与查询范围见各结果卡片。" wide onClose={close}>
       <div className="modal-body">

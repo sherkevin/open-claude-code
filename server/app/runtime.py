@@ -2473,6 +2473,14 @@ class RunManager:
                 from .business_facts import check_answer, conflict_answer
                 from .business_results import oversized_only_reply, uncertain_write_reply
                 run_events = self.service.db.events(run_id, 0)
+                from .business_results import concise_business_answer
+                question_row = self.service.db.one("SELECT text FROM messages WHERE id=? AND conversation_id=? AND role='user'",
+                                                   (run.get("message_id"), run["conversation_id"]))
+                user_question = question_row["text"] if question_row else ""
+                concise = concise_business_answer(answer_text, user_question, run_events)
+                if concise != answer_text:
+                    self.service.db.event(run_id, "business.presentation", {"removed_process_preamble": True})
+                    answer_text = concise
                 failure_reply = oversized_only_reply(run_events)
                 if failure_reply:
                     self.service.db.event(run_id, "business.failure_answer", {

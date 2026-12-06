@@ -27,8 +27,8 @@ describe('composition of source-bound grouped record counts',()=>{
     expect(out).toContain(ring);
     expect(out).toContain('箱，2 条，占 25%');
     expect(out).toContain('件，6 条，占 75%');
-    expect(out).toContain('第 1 页返回记录');
-    expect(out).toContain('未核实全部分组');
+    expect(out).toContain('本次查询返回结果');
+    expect(out).toContain('占比以本次查询返回的各组记录数之和为分母');
     expect(out).toContain('aria-label="分组记录数和占比"');
     expect(out).toContain('tabindex="0"');
   });
@@ -94,8 +94,8 @@ describe('recommended category statistics from an authenticated grouped count',(
     expect(out).toContain(table); expect(out).toContain(columns);
     expect(out).toContain('<th scope="row">箱</th><td>2</td>');
     expect(out).toContain('<th scope="row">件</th><td>6</td>');
-    expect(out).toContain('第 1 页返回结果 · 2 组 · 合计 8 条');
-    expect(out).toContain('全部分组尚未核实'); expect(out).not.toContain(ring);
+    expect(out).toContain('本次查询返回结果 · 2 组 · 合计 8 条');
+    expect(out).toContain('图表以本次查询返回的各组为准'); expect(out).not.toContain(ring);
   });
   it('preserves explicit tables, instructions against graphics, and questions about how statistics work',()=>{
     const f=fixture(); const events=[f.start,f.end];

@@ -84,3 +84,23 @@ describe('bounded customer-visible business diagnostics', () => {
     expect(render(result.events,result.status)).toContain('计数暂无法核验');
   });
 });
+
+
+it('does not call a successfully recovered aggregate refusal an unresolved failure',()=>{
+  const runId='r-paged',tool='mcp__c'+'a'.repeat(32)+'__query';
+  const dataset='erp_pur_bill';
+  const make=(id:number,type:string,data:Record<string,unknown>)=>({id,type,run_id:runId,created_at:'',data});
+  const events=[
+    make(1,'tool.started',{tool_call_id:'bad',tool_name:tool,arguments:{dataset}}),
+    make(2,'tool.completed',{tool_call_id:'bad',tool_name:tool,success:false,error_code:'HARNESS_MCP_TOOL_ERROR',upstream_error:{code:'QUERY_NOT_SUPPORTED'}}),
+    make(3,'tool.started',{tool_call_id:'p1',tool_name:tool,arguments:{dataset}}),
+    make(4,'tool.completed',{tool_call_id:'p1',tool_name:tool,success:true}),
+    make(5,'tool.started',{tool_call_id:'p2',tool_name:tool,arguments:{dataset}}),
+    make(6,'tool.completed',{tool_call_id:'p2',tool_name:tool,success:true,
+      paged_count_receipt:{kind:'host_count_from_list_pages',run_id:runId,dataset,has_more:false,aggregate_failure_call:'bad',page_calls:['p1','p2']},
+      business_result:{schema_version:'business-result/v1',columns:[{key:'n',label:'订单数'}],rows:[{n:384}]}}),
+  ];
+  expect(businessNoticesFromEvents(events,runId,'succeeded')).toHaveLength(0);
+  expect(businessNoticesFromEvents(events.slice(0,-1),runId,'succeeded')).toHaveLength(1);
+  expect(businessNoticesFromEvents(events.map(e=>e.id===6?{...e,data:{...e.data,paged_count_receipt:{...(e.data.paged_count_receipt as Record<string,unknown>),dataset:'other'}}}:e),runId,'succeeded')).toHaveLength(1);
+});

@@ -87,8 +87,8 @@ def test_real_group_matrix_approved_mismatch_and_denied(aggregate_harness_app,va
         if case=="allow":
             assert current_results, "current approved call never reached model"
         response_text=json.dumps(current_results,ensure_ascii=False)
-        assert ("若结果卡提供图表选项" in response_text) == (case=="allow" and variant=="count")
-        assert ("不跨单位比较、求和或绘制共用数轴" in response_text) == (case=="allow" and variant=="stock_sum")
+        assert ("工作台使用同一份返回数据展示" in response_text) == (case=="allow" and variant=="count")
+        assert ("不跨单位混算或共用数轴" in response_text) == (case=="allow" and variant=="stock_sum")
 
 
 def test_ordinary_page_and_empty_are_distinct_and_do_not_certify_total():
@@ -129,14 +129,32 @@ def test_group_chart_guidance_is_conditional_and_does_not_claim_rendering_or_cop
     payload["data"][0][0]="UNTRUSTED_DIMENSION_VALUE"
     meta=result_fact_metadata(True,{"content":[],"structuredContent":payload},[],QUERY)
     note=matrix_presentation_receipt(meta)
-    assert "若结果卡提供图表选项" in note
-    assert "切换图表" in note and "无需额外调用工具" in note
-    assert "不重新聚合" in note and "不跨单位" in note
-    assert "不得声称已渲染" in note
-    assert "分组及聚合值未经独立核验" in note
+    assert "工作台使用同一份返回数据展示" in note
+    assert "不额外查询" in note and "不必让用户自己切换" in note
+    assert "不得声称尚未确认的图表已经渲染" in note
+    assert "不能把部分结果当全部" in note
+    assert "不要复述回执结构" in note
     assert "UNTRUSTED_DIMENSION_VALUE" not in note
     for size in (0,1):
         limited=copy.deepcopy(payload);limited["data"]=limited["data"][:size];limited["has_more"]=False;limited["total"]=size
         info=result_fact_metadata(True,{"content":[],"structuredContent":limited},[],QUERY)
-        assert "若结果卡提供图表选项" not in matrix_presentation_receipt(info)
+        assert "工作台使用同一份返回数据展示" not in matrix_presentation_receipt(info)
     assert matrix_presentation_receipt(None) is None
+
+
+def test_group_count_binding_rejects_duplicate_groups_and_distinct_sums():
+    q=copy.deepcopy(QUERY)
+    payload=copy.deepcopy(PAYLOAD)
+    payload.update(data=[["末级",2],["非末级",8]],has_more=False,total=2)
+    result={"content":[],"structuredContent":payload}
+    meta=result_fact_metadata(True,result,[],q)
+    proof=meta["matrix_receipt"]["group_count_binding"]
+    assert proof == {"metric":"cnt","group_by":["category"],"returned_groups":2,
+                     "returned_group_sum":10,"terminal_first_page":True,"scope_verified":False}
+    assert meta["matrix_receipt"]["aggregate_value_verified"] is False
+    assert not meta["business_result"]["warnings"]
+    assert "独立核验" in "".join(meta["matrix_receipt"]["diagnostic_warnings"])
+    duplicate=copy.deepcopy(payload);duplicate["data"]=[["末级",2],["末级",8]]
+    assert "matrix_receipt" not in result_fact_metadata(True,{"content":[],"structuredContent":duplicate},[],q)
+    q["select"][1]={"field":"category","aggregate":"count_distinct","alias":"cnt"}
+    assert "group_count_binding" not in result_fact_metadata(True,result,[],q)["matrix_receipt"]

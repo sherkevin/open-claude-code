@@ -112,3 +112,21 @@ it('keeps an unsupported model success claim behind a closed disclosure, and doe
     expect(out).not.toContain('<strong>本次看板已生成</strong>');
   }
 });
+
+
+it('shows a historical grouped chart inline for the original draw request, without mixing scalar metrics', async()=>{
+  const {HistoricalRequestedChart}=await import('./HistoricalBusinessResults');
+  const tool='mcp__c'+'a'.repeat(32)+'__query';
+  const value=trace();
+  const start={id:3,run_id:'run-1',type:'tool.started',created_at:'',data:{tool_call_id:'group',tool_name:tool,arguments:{
+    dataset:'fin_fam_type',group_by:['Is_Last'],select:[{field:'Is_Last'},{field:'*',aggregate:'count',alias:'n'}],page:1,rows:20}}};
+  const end={id:4,run_id:'run-1',type:'tool.completed',created_at:'',data:{success:true,tool_call_id:'group',tool_name:tool,
+    matrix_receipt:{dataset:'fin_fam_type',grouped:true,group_by:['Is_Last'],returned_rows:2,page:1,page_size:20,has_more:false,select_column_binding:'exact_selected_field_or_alias'},
+    business_result:{schema_version:'business-result/v1',title:'固定资产类别',columns:[{key:'Is_Last',label:'是否末级'},{key:'n',label:'数量',type:'number'}],
+      rows:[{Is_Last:'是',n:2},{Is_Last:'否',n:8}],warnings:[]}}};
+  const result=parseHistoricalResult({...value,events:[start,end,{...value.events[1],id:5}]},target);
+  const html=renderToStaticMarkup(<HistoricalRequestedChart result={result} question="末级和非末级各有多少个？帮我画个图。"/>);
+  expect(html).toContain('各组记录数');expect(html).toContain('合计 10 条');
+  expect(html).toContain('柱状图');expect(html).toContain('本次查询返回结果');
+  expect(renderToStaticMarkup(<HistoricalRequestedChart result={result} question="只要表格，不用画图。"/>)).toBe('');
+});

@@ -97,6 +97,29 @@ export function businessNoticesFromEvents(events: StreamEvent[], runId: string, 
   const discarded = new Set(scoped.filter(event => event.type === 'tool.discarded' && typeof event.data.tool_call_id === 'string').map(event => event.data.tool_call_id));
   const seen = new Set<number>();
   const dispatched = new Set(scoped.filter(event => event.type === 'tool.dispatched' && typeof event.data.tool_call_id === 'string').map(event => event.data.tool_call_id));
+  // A rejected aggregate is not an unresolved business failure when the
+  // same run has a successfully audited, complete paged-list calculation.
+  // Preserve the failed tool event in the trace, and match it exactly.
+  const recovered=new Set<string>();
+  const starts=new Map(scoped.filter(e=>e.type==='tool.started'&&typeof e.data.tool_call_id==='string').map(e=>[e.data.tool_call_id,e]));
+  const completions=scoped.filter(e=>e.type==='tool.completed');
+  for(const end of completions){
+    const p=end.data.paged_count_receipt;
+    if(end.data.success!==true||!object(p)||p.kind!=='host_count_from_list_pages'||p.run_id!==runId
+      ||p.has_more!==false||typeof p.aggregate_failure_call!=='string'||!Array.isArray(p.page_calls)
+      ||p.page_calls.length===0||!parseBusinessResult(end.data.business_result)
+      ||new Set(p.page_calls).size!==p.page_calls.length||p.page_calls[p.page_calls.length-1]!==end.data.tool_call_id
+      ||discarded.has(end.data.tool_call_id)|| (terminal&&end.id>=terminal.id))continue;
+    const failure=completions.find(e=>e.data.tool_call_id===p.aggregate_failure_call && e.data.success===false);
+    const start=starts.get(p.aggregate_failure_call);
+    if(!failure||!start||failure.id>=end.id||failure.data.tool_name!==end.data.tool_name
+      ||!object(failure.data.upstream_error)||failure.data.upstream_error.code!=='QUERY_NOT_SUPPORTED'
+      ||!object(start.data.arguments)||start.data.arguments.dataset!==p.dataset)continue;
+    if(p.page_calls.every(id=>typeof id==='string'&&!discarded.has(id)&&completions.some(e=>
+      e.data.tool_call_id===id&&e.id>failure.id&&e.id<=end.id&&e.data.success===true&&e.data.tool_name===end.data.tool_name
+      &&object(starts.get(id)?.data.arguments)&& (starts.get(id)!.data.arguments as Record<string,unknown>).dataset===p.dataset)))
+      recovered.add(p.aggregate_failure_call);
+  }
   let validationNoticeAdded = false;
   return scoped.filter(event => event.type === 'tool.completed' && (!terminal || event.id < terminal.id)).sort((a,b)=>a.id-b.id).flatMap(event => {
     if (seen.has(event.id) || event.data.subagent_child_id || discarded.has(event.data.tool_call_id)
@@ -109,6 +132,7 @@ export function businessNoticesFromEvents(events: StreamEvent[], runId: string, 
       if (detail) return [{eventId:event.id, title:'计数暂无法核验', detail:detail + ' 本次没有可核验的计数结果卡。'}];
     }
     if (event.data.success === false) {
+      if(typeof event.data.tool_call_id==='string'&&recovered.has(event.data.tool_call_id))return [];
       if (event.data.error_code === 'HARNESS_ARGUMENTS_INVALID' && event.data.error_stage === 'argument_validation'
           && typeof event.data.tool_call_id === 'string' && event.data.tool_call_id
           && typeof event.data.tool_name === 'string' && /^mcp__c[0-9a-f]{32}__(query|describe)$/.test(event.data.tool_name)) {
@@ -339,7 +363,7 @@ export function BusinessResultCard({result, runId, eventId, question = '', answe
     {!!primaryScope.length&&<div className="br-condition-tags" aria-label="主要查询条件">{primaryScope.map(([key,value])=><span key={key}><small>{scopeLabel[key]||key}</small>{scopeText(value)}</span>)}</div>}
     {result.summary&&<p className="br-summary">{result.summary}</p>}
     <p className="br-coverage">{pageLabel && <>{pageLabel} · </>}已返回 {result.rows.length} 行{result.total_rows!==null?` · 数据源报告共 ${result.total_rows} 行`:' · 结果总行数未提供'} · {result.truncated?'结果已截取':result.complete===true?'数据源标记为完整':result.complete===false?'部分结果':'完整性未说明'}</p>
-    {!!result.warnings.length && ((requestedShare && share || categoryCounts) && view==='chart'
+    {!!result.warnings.length && (view==='chart'
       ? <details className="br-share-notes"><summary>查看数据源的查询说明（{result.warnings.length}）</summary><div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div></details>
       : <div className="br-warnings">{result.warnings.map((w,i)=><p key={i}>{w}</p>)}</div>)}
     {requestedShare && !share && !preferTable && !suppressChart && result.rows.length>0 && <p className="br-coverage">当前回执不能核实可绘制的构成。环形图需要同一次查询的一组或多组记录数，最多 12 组，合计须大于零。请按原表核对。</p>}

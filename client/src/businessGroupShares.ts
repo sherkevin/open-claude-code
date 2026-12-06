@@ -2,7 +2,7 @@ import type {BusinessResult} from './BusinessResult';
 import type {StreamEvent} from './types';
 
 type Slice = {label: string; value: number};
-export type GroupCounts = {slices: Slice[]; total: number; complete: boolean; page?: number};
+export type GroupCounts = {slices: Slice[]; total: number; complete: boolean; page?: number; noFurtherPages?: boolean};
 
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const field = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(v);
@@ -52,6 +52,7 @@ function verifiedGroups(start: StreamEvent, end: StreamEvent, result: BusinessRe
   const receipt = end.data.matrix_receipt;
   let complete = false;
   let page: number | undefined;
+  let noFurtherPages=false;
   if (receipt !== undefined) {
     if (!record(receipt) || receipt.grouped !== true || receipt.dataset !== args.dataset || receipt.returned_rows !== result.rows.length
         || receipt.select_column_binding !== 'exact_selected_field_or_alias' || !equalKeys(receipt.group_by,keys)
@@ -60,7 +61,8 @@ function verifiedGroups(start: StreamEvent, end: StreamEvent, result: BusinessRe
         || (args.page ?? 1) !== receipt.page || (args.rows !== undefined && args.rows !== receipt.page_size)
         || typeof receipt.has_more !== 'boolean') return;
     page = receipt.page;
-    // The native matrix contract deliberately does not certify completeness.
+    noFurtherPages=page===1&&receipt.has_more===false;
+    // No further returned page is not a proof of global scope/completeness.
   } else {
     // Canonical business-result cards can carry the source's explicit coverage,
     // independently of the number of rows the tool chose to return.
@@ -88,7 +90,7 @@ function verifiedGroups(start: StreamEvent, end: StreamEvent, result: BusinessRe
     slices.push({label,value});
   }
   if (!Number.isSafeInteger(total) || (view === 'share' && total === 0)) return;
-  return {slices,total,complete,page};
+  return {slices,total,complete,page,...(noFurtherPages?{noFurtherPages:true}:{})};
 }
 
 export function groupCountResults(events: StreamEvent[], runId: string, cards: {event: StreamEvent; result: BusinessResult}[], view: CountView) {

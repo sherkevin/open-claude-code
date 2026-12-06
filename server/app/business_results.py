@@ -120,17 +120,14 @@ def count_presentation_receipt(receipt):
                 or item.get("aggregate") not in ("count", "count_distinct")):
             return None
         pairs.append(f"{item['alias']}={item['value']}（{item['aggregate']}）")
+    note = ("【ERP 计数回执，仅供作答】本次已授权查询返回：" + "；".join(pairs)
+            + "。按用户问题直接报告本次返回的数字和业务口径。"
+            "如未登记可引用的来源ID，使用“数据来源：本次ERP查询”，不要伪造引用。"
+            "不要复述内部核验过程；不能把返回的指标改成另一种统计口径，"
+            "不能把本次返回数扩大为全公司范围。零值不同于空结果。")
     if receipt.get("applied_filters_status") == "not_reported":
-        return ("【工作台显示回执 工具报告聚合值】本次带筛选条件的查询已经返回计数，结果卡为 "
-                + "、".join(pairs)
-                + "。可按用户所问的指标直接报告本次工具返回的数值。业务系统未回显实际生效的筛选条件，"
-                "如需说明核验边界，用这句话即可。此回执不证明账号的全部可见范围。")
-    return ("【工作台显示回执 工具报告聚合值】本次同一条已授权查询的聚合单元格已作为结果卡提供："
-            + "；".join(pairs) + "。这些数值由业务工具报告；宿主只核对了请求与结果的同一 dataset、"
-            "唯一别名、单行、无分组或过滤、page=1 和 has_more=false。"
-            "它们不是独立真值，也不证明数据完整性、权限范围或全量。"
-            "回答可直接引用结果卡中的数值，但不得改称为记录数、客户数或原始明细数量，"
-            "也不要自行重新汇总、相减或外推全量；零值不等于空结果。")
+        note += "筛选条件实际生效与否影响答案时，说明ERP未回显生效条件。"
+    return note
 
 
 _COUNT_ABSENCE_TEXT = {
@@ -274,3 +271,30 @@ def project_business_result(result, source_ids=()):
     if size > MAX_RESULT_BYTES:
         return None
     return output
+
+
+def concise_business_answer(text, question, events):
+    """Keep the customer's answer, not standalone tool-plan narration."""
+    if (not isinstance(text, str) or not isinstance(question, str)
+            or not re.search(r"[\u3400-\u9fff]", question)
+            or re.search(r"英文|英语|English|翻译|原文|逐字|执行过程", question, re.I)
+            or not any(e.get("type") == "tool.completed"
+                       and isinstance(e.get("data"), dict)
+                       and e["data"].get("success") is True
+                       and isinstance(e["data"].get("tool_name"), str)
+                       and (re.fullmatch(r"mcp__c[0-9a-f]{32}__(query|describe)", e["data"]["tool_name"])
+                            or e["data"]["tool_name"].endswith("__manual_search"))
+                       for e in events)):
+        return text
+    paragraphs = re.split(r"\n\s*\n", text.strip())
+    lead = re.compile(r"^(?:I(?:['’]ll| will| am going to)|Let me|First,? I(?:['’]ll| will)|"
+                      r"Two independent record counts\s*[—-]\s*I(?:['’]ll| will))\s+"
+                      r"(?:first |now )?(?:start|locate|find|search|check|query|count|export|read|freeze|follow|look|verify|use|collect)\b",
+                      re.I)
+    index = 0
+    while index < len(paragraphs) - 1 and len(paragraphs[index]) <= 500 and lead.match(paragraphs[index].strip()):
+        if "\n" in paragraphs[index] or re.search(r"(?i)\b(?:result|returned|failed|error|not supported)\b", paragraphs[index]):
+            break
+        index += 1
+    remaining = "\n\n".join(paragraphs[index:])
+    return remaining if index and re.search(r"[\u3400-\u9fff]", remaining) else text

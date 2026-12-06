@@ -966,6 +966,11 @@ class HarnessRuntime(WorkspaceRuntime):
 
         self.bridge.calls.clear()
         self.bridge.paged_counts.reset()
+        from .paged_counts import wants_nonblank_purchase_order_ids
+        self.bridge.paged_counts.exclude_blank_order_ids = wants_nonblank_purchase_order_ids(message["text"])
+        self.bridge.paged_counts.explicit_full_order_list = (
+            self.bridge.paged_counts.exclude_blank_order_ids
+            and any(marker in message["text"] for marker in ("所有页", "全部页", "查完", "完整分页")))
         answer_only = json.loads(run.get("execution_meta") or "{}").get("recovery_mode") == "answer_only"
         currency_mode = None if answer_only else mode_for(message["text"])
         previous_currency = None
@@ -1008,6 +1013,10 @@ class HarnessRuntime(WorkspaceRuntime):
         prompt = prompt_with_skills(recovery_prompt(run, message["text"]),
                                    json.loads(run.get("skill_snapshots") or "[]"),
                                    selected_ids=selected_ids)
+        if self.bridge.paged_counts.exclude_blank_order_ids:
+            prompt += ("\n\n本题明确排除无订单号记录：统计订单张数须排除NULL、空串和纯空白，"
+                       "读取行数仍按实际读取的行数报告。用户要求查完所有页时按已授权订单号列逐页读取并去重；"
+                       "直接聚合或只排除NULL不能证明空订单号已排除。若工具不支持，不补猜结果。")
         if clarification is not None:
             prompt += ("\n\n【宿主已获得本轮用户明确确认】统计对象：" + clarification[1]
                        + "；仅允许对象编码：" + "、".join(sorted(clarification[0]))

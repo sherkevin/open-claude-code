@@ -469,6 +469,25 @@ def project_matrix_result(query, result):
     grouped = bool(group_by)
     if not _consistent(returned, page, rows_field, has_more, total, grouped):
         return None
+    group_count = None
+    if grouped and not stock_unit_sum:
+        group_indices = [normalized["select_outputs"].index(field) for field in group_by]
+        # Every complete group tuple must identify at most one returned group.
+        group_keys = [json.dumps([row[i] for i in group_indices], ensure_ascii=False,
+                                 separators=(",", ":"), allow_nan=False) for row in data]
+        if len(set(group_keys)) != len(group_keys):
+            return None
+        aggregates = normalized["select_aggregates"]
+        if (returned > 0 and len(aggregates) == 1 and len(columns) == len(group_by) + 1
+                and aggregates[0]["field"] == "*" and aggregates[0]["aggregate"] == "count"):
+            metric = aggregates[0]["alias"]
+            idx = normalized["select_outputs"].index(metric)
+            group_sum = sum(row[idx] for row in data)
+            if group_sum <= MAX_SAFE_INTEGER:
+                group_count = {"metric": metric, "group_by": list(group_by),
+                               "returned_groups": returned, "returned_group_sum": group_sum,
+                               "terminal_first_page": page == 1 and not has_more,
+                               "scope_verified": False}
     if returned == 0 and has_more:
         return None  # an empty page cannot announce a further page
     if returned == 0 and page == 1 and total is not None and total > 0:
@@ -583,6 +602,8 @@ def project_matrix_result(query, result):
         "aggregate_value_verified": False,
         "warnings": warnings,
     }
+    if group_count is not None:
+        projection["group_count_binding"] = group_count
     if stock_unit_sum:
         projection["stock_unit_sum"] = True
         projection["group_output_columns"] = [normalized["select_outputs"][0]]
@@ -617,11 +638,22 @@ def matrix_receipt_metadata(query, result, source_ids=()):
                 {"key": p["columns"][1]["name"], "label": "库存现有量（SUM）", "type": "number"}]
                if stock_unit_sum else
                [{"key": c["name"], "label": c["name"]} for c in p["columns"]])
+    # Technical projection diagnostics stay in the receipt. The business
+    # card reports only limitations that affect use of the returned data.
+    warnings = []
+    if p["has_more"] or p["page"] > 1:
+        warnings.append("本次展示当前查询页，不能当作全部结果。")
+    if p["filtered"]:
+        warnings.append("ERP 未回显实际生效的筛选条件。")
+    if stock_unit_sum:
+        warnings.append("不同计量单位分别展示，不合并或比较数量。")
+    if not p["rows"]:
+        warnings.append("本次查询未返回记录，不代表业务数量为零。")
     card = project_business_result({"structuredContent": {
-        "title": "工具报告查询结果（当前页）",
+        "title": "ERP 查询结果",
         "columns": columns,
         "rows": p["rows"],
-        "warnings": p["warnings"],
+        "warnings": warnings,
     }}, source_ids)
     if card is None:
         return None
@@ -630,6 +662,9 @@ def matrix_receipt_metadata(query, result, source_ids=()):
         "has_more", "total_basis", "grouped", "group_by", "filtered", "scope_verified",
         "aggregate_value_verified", "pagination_completeness", "select_column_binding"
     )}
+    receipt["diagnostic_warnings"] = p["warnings"]
+    if p.get("group_count_binding") is not None:
+        receipt["group_count_binding"] = p["group_count_binding"]
     if stock_unit_sum:
         # The frontend consumes output column names as its grouping keys.
         # Keep the requested source field separately for diagnostics.
@@ -640,24 +675,26 @@ def matrix_receipt_metadata(query, result, source_ids=()):
 
 
 def matrix_presentation_receipt(metadata):
-    """No remote strings in the host-generated model instruction."""
+    """Give business facts and material limits, not internal audit prose."""
     if not metadata:
         return None
     p = metadata["matrix_receipt"]
-    return (
-        "【工作台显示回执：当前查询页】"
-        f"页码={p['page']}，页大小={p['page_size']}，"
-        f"返回行数={p['returned_rows']}，has_more={str(p['has_more']).lower()}。"
-        "仅显示本次工具报告的已选列；空页不是业务零，"
-        "输出行数不等于底层记录数，分组及聚合值未经独立核验。"
-        "不得据此声称权限范围、完整性或全量；若需全量，"
-        "须先核实业务口径和分页规则。"
-        + ("若结果卡提供图表选项，可提示用户直接切换图表，无需额外调用工具或生成文件。"
-           "图表仅使用本次返回行，不重新聚合、不跨单位混算。"
-           "不得声称已渲染或保证图表可用，也不要因模型不能直接绘图就断言工作台没有图表。"
-           if p["grouped"] and p["returned_rows"] >= 2
-           and not p.get("stock_unit_sum") else "")
-        + ("库存现有量只按本页主计量单位分别展示，请使用表格。"
-           "不跨单位比较、求和或绘制共用数轴，不将空页解释为库存零。"
-           if p.get("stock_unit_sum") else "")
-    )
+    note = ("【ERP 查询回执，仅供作答】本次请求与返回的字段、分组和结果卡已绑定。"
+            "直接回答所问的业务数字；没有登记的文档来源标记时，写“数据来源：本次ERP查询”，"
+            "不要编造引用标记或内部链接。不要复述回执结构、技术核验过程或审计术语。")
+    if p["has_more"] or p["page"] > 1:
+        note += "本次只取得当前页，仍需其他页才可回答全量问题；不能把部分结果当全部。"
+    elif p["grouped"]:
+        note += "可直接报告本次返回的各组数值；没有独立全量或权限证明，不扩大为全公司数据。"
+    if p.get("group_count_binding"):
+        note += "分组计数按唯一分组键和COUNT(*)列绑定；只允许合计这些返回组，不把分组小计或一致性当成独立真值。"
+    if p["filtered"]:
+        note += "若实际筛选范围影响结论，只需说明ERP未回显生效筛选条件。"
+    if not p["returned_rows"]:
+        note += "空结果不是业务为零。"
+    if p.get("stock_unit_sum"):
+        note += "不同计量单位分别用表格展示，不跨单位混算或共用数轴。"
+    elif p["grouped"] and p["returned_rows"] >= 2:
+        note += ("用户要求图表时由工作台使用同一份返回数据展示，不额外查询或生成文件；"
+                 "不必让用户自己切换。不得声称尚未确认的图表已经渲染。")
+    return note

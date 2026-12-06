@@ -187,3 +187,15 @@ def test_real_http_oversize_is_failure_before_sources_or_display(system):
     assert "business_result" not in event and event["source_ids"] == []
     assert len(system.server.calls) == 1
     assert not system.service.evidence.list(system.actor.current_run_id, system.owner)
+
+
+def test_chinese_business_answer_drops_only_leading_english_process_narration():
+    from app.business_results import concise_business_answer
+    events=[{"type":"tool.completed","data":{"success":True,"tool_name":"mcp__c"+"a"*32+"__query"}}]
+    original="I'll start by locating the fixed asset category directory and checking its fields.\n\nI'll now query the total and the breakdown by 是否末级.\n\n固定资产类别共10个。\n\n本次仅覆盖当前账号。"
+    expected="固定资产类别共10个。\n\n本次仅覆盖当前账号。"
+    assert concise_business_answer(original,"固定资产类别多少个？",events)==expected
+    assert concise_business_answer(original,"请用英文回答。",events)==original
+    assert concise_business_answer(original,"固定资产类别多少个？",[])==original
+    error="I'll check the fields.\n\nThe result was rejected.\n\n查询失败。"
+    assert "The result was rejected." in concise_business_answer(error,"查一下",events)

@@ -209,8 +209,9 @@ class CountReceiptTests(unittest.TestCase):
         text = count_presentation_receipt(project_count_receipt(q, r))
         self.assertIn("cnt=17", text)
         self.assertIn("kinds=5", text)
-        self.assertIn("不是独立真值", text)
-        self.assertIn("不得改称为记录数", text)
+        self.assertIn("不能把本次返回数扩大为全公司范围", text)
+        self.assertIn("不能把返回的指标改成另一种统计口径", text)
+        self.assertIn("不要伪造引用", text)
         self.assertNotIn("已验证", text)
 
     def test_result_card_rejects_a_tampered_receipt(self):

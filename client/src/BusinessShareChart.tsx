@@ -13,7 +13,7 @@ const percent = (value: number,total: number) => value > 0 && value/total < 0.00
 export function BusinessShareChart({data}:{data: GroupCounts}) {
   const titleId = useId();
   const [active,setActive] = useState<number | null>(null);
-  const caption = data.complete ? '本次查询完整结果' : data.page ? `第 ${data.page} 页返回记录` : '本次返回记录';
+  const caption = data.complete ? '本次查询完整结果' : data.noFurtherPages ? '本次查询返回结果' : data.page ? `第 ${data.page} 页返回记录` : '本次返回记录';
   let cumulative = 0;
   return <figure className="br-share-chart" aria-labelledby={titleId}>
     <figcaption id={titleId}><strong>分组记录数构成</strong><span>{caption} · 合计 {number.format(data.total)} 条</span></figcaption>
@@ -42,6 +42,6 @@ export function BusinessShareChart({data}:{data: GroupCounts}) {
           <td>{number.format(slice.value)}</td><td>{percent(slice.value,data.total)}</td></tr>)}</tbody>
       </table>
     </div>
-    <p>{data.complete?'占比以数据源标明完整的本次查询结果为分母。':'占比仅以这张结果卡中各组记录数之和为分母，未核实全部分组。'}</p>
+    <p>{data.complete?'占比以数据源标明完整的本次查询结果为分母。':data.noFurtherPages?'占比以本次查询返回的各组记录数之和为分母。':'占比仅以这张结果卡中各组记录数之和为分母，未核实全部分组。'}</p>
   </figure>;
 }

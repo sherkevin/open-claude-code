@@ -27,7 +27,15 @@ def valid_name(value):
     return isinstance(value, str) and NAME.fullmatch(value) and value not in {"constructor", "prototype", "__proto__"}
 
 
-def count_plan(query):
+def wants_nonblank_purchase_order_ids(text):
+    if not isinstance(text, str) or len(text) > 4000 or "采购订单" not in text:
+        return False
+    compact = re.sub(r"\s+", "", text)
+    return bool(re.search(r"(?:没有|没|无|空|缺少)(?:采购)?订单号(?:的)?(?:不算|不计|不统计|排除)"
+                          r"|(?:排除|不计|不算|不统计)(?:没有|没|无|空|缺少)(?:采购)?订单号", compact))
+
+
+def count_plan(query, *, exclude_blank_order_ids=False):
     if not isinstance(query, dict) or set(query) - {"dataset", "select", "filters", "group_by", "order_by", "page", "rows", "include_total"}:
         return None
     dataset, selectors = query.get("dataset"), query.get("select")
@@ -59,7 +67,9 @@ def count_plan(query):
     if len(fields) > 1:
         # One narrow list projection must satisfy every requested measure.
         return None
-    return Plan(dataset, fields.pop() if fields else None, encoded(query.get("filters", [])), tuple(selectors))
+    key = fields.pop() if fields else None
+    return Plan(dataset, key, encoded(query.get("filters", [])), tuple(selectors),
+                exclude_blank_keys=(exclude_blank_order_ids and dataset == "erp_pur_bill" and key == "Order_No"))
 
 
 @dataclass
@@ -68,6 +78,8 @@ class Plan:
     key: str | None
     filters: str
     selectors: tuple
+    exclude_blank_keys: bool = False
+    explicit_full_list: bool = False
     pages: int = 0
     size: int = 0
     row_count: int = 0
@@ -149,15 +161,17 @@ class Plan:
         # A repeated boundary value may represent another row. Require the
         # new page to advance beyond the previous maximum: a replay, or a
         # constant page indistinguishable from one, cannot prove progress.
+        def eligible(key):
+            return bool(key[0] and not (self.exclude_blank_keys and key[0] == 1 and not key[1].strip()))
         shared_distinct = 0
         if more or self.pages:
             require(all(a <= b for a, b in zip(keys, keys[1:])))
             if self.last is not None:
                 require(keys and self.last <= keys[0] and self.last < keys[-1])
                 require(self.last[0] == 0 or keys[0][0] == self.last[0])
-                if self.last == keys[0] and self.last[0] != 0:
+                if self.last == keys[0] and eligible(self.last):
                     shared_distinct = 1
-        nonnull = [key for key in keys if key[0]]
+        nonnull = [key for key in keys if eligible(key)]
         return replace(self, pages=query["page"], size=query["rows"], row_count=observed_rows,
                        nonnull=self.nonnull + len(nonnull), distinct=self.distinct + len(set(nonnull)) - shared_distinct,
                        total=total, schema=schema, last=keys[-1] if keys else None, ask_total=query.get("include_total"),
@@ -181,11 +195,15 @@ class PagedCounts:
         self.plans = {}
         self.pending = {}
         self.sortable = {}
+        self.exclude_blank_order_ids = False
+        self.explicit_full_order_list = False
 
     def reset(self):
         self.plans.clear()
         self.pending.clear()
         self.sortable.clear()
+        self.exclude_blank_order_ids = False
+        self.explicit_full_order_list = False
 
     def cancel(self, binding):
         self.plans.pop(binding, None)
@@ -198,7 +216,7 @@ class PagedCounts:
 
     def refused(self, binding, args, event_id, validate=None):
         self.cancel(binding)
-        plan = count_plan(args)
+        plan = count_plan(args, exclude_blank_order_ids=self.exclude_blank_order_ids)
         if plan is None:
             return None
         plan.first_receipt = event_id
@@ -246,6 +264,19 @@ class PagedCounts:
             self.cancel(binding)
             return ("分页请求同时完成，顺序无法核实，未得到可信计数。", {}, None)
         plan = self.plans.get(binding)
+        if (plan is None and self.explicit_full_order_list
+                and isinstance(query, dict) and query.get("dataset") == "erp_pur_bill"
+                and query.get("page") == 1 and query.get("select") == [{"field": "Order_No"}]
+                and query.get("order_by") == [{"field": "Order_No", "direction": "asc"}]
+                and query.get("filters", []) == []):
+            direct = count_plan({
+                "dataset": "erp_pur_bill", "filters": query.get("filters", []),
+                "select": [{"field": "*", "aggregate": "count", "alias": "rows_read"},
+                           {"field": "Order_No", "aggregate": "count_distinct", "alias": "order_no_distinct_count"}]},
+                exclude_blank_order_ids=self.exclude_blank_order_ids)
+            if direct and direct.matches(query):
+                plan = replace(direct, explicit_full_list=True, ask_total=query.get("include_total"))
+                self.plans[binding] = plan
         if plan is not None and plan.key is None:
             select = query.get("select")
             if not isinstance(select, list) or len(select) != 1 or not isinstance(select[0], dict):
@@ -271,6 +302,10 @@ class PagedCounts:
                 next_plan.distinct if item["aggregate"] == "count_distinct" else next_plan.nonnull)
             values.append({**item, "value": n})
         scope = "本次同一连接、相同筛选的完整列表回执。字段计数排除 NULL；去重按返回值精确相等计算，保留空字符串。"
+        if next_plan.exclude_blank_keys:
+            scope = (f"本次共读取{next_plan.row_count}行；"
+                     f"{next_plan.row_count-next_plan.nonnull}行订单号为空，不计入订单张数。"
+                     "订单号按非空原值去重，排除NULL、空字符串和纯空白，读取行数仍包括这些行。")
         if next_plan.pages > 1:
             scope += "跨页结果反映本次遍历，ERP 未出具同一时点的快照。"
         receipt = {"kind": "host_count_from_list_pages", "dataset": plan.dataset, "field": plan.key,
@@ -278,6 +313,13 @@ class PagedCounts:
                    "rows_observed": next_plan.row_count, "has_more": False, "counts": values,
                    "aggregate_failure_call": plan.first_receipt, "page_calls": list(next_plan.page_calls),
                    "page_shape_sha256": next_plan.page_shape, "snapshot_verified": False, "scope_verified": False}
+        if next_plan.explicit_full_list:
+            receipt.pop("aggregate_failure_call", None)
+            receipt["execution_basis"] = "explicit_complete_list_request"
+        if next_plan.exclude_blank_keys:
+            receipt.update(blank_identifier_excluded=True,
+                           blank_rows_observed=next_plan.row_count-next_plan.nonnull,
+                           nonblank_rows_observed=next_plan.nonnull)
         card = project_business_result({"structuredContent": {"title": "本次列表核算结果",
                 "columns": [{"key": it["alias"], "label": it["alias"], "type": "number"} for it in values],
                 "rows": [{it["alias"]:it["value"] for it in values}], "warnings": [scope]}})

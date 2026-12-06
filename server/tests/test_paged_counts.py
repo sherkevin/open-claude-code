@@ -183,3 +183,47 @@ def test_interleaved_page_before_first_audit_invalidates_chain():
     assert not meta
     counts.commit("scope", staged)
     assert counts.observe("scope", second, page(second, ["C"], False, 3), "stale") is None
+
+
+def test_explicit_purchase_order_fallback_excludes_blank_ids_but_counts_all_rows():
+    from app.paged_counts import wants_nonblank_purchase_order_ids
+    text = "采购订单一共有多少张？同一个订单号只算一次，没订单号的不算。帮我把所有页都查完。"
+    assert wants_nonblank_purchase_order_ids(text)
+    assert not wants_nonblank_purchase_order_ids("采购订单一共有多少张？")
+    q = {"dataset": "erp_pur_bill", "select": [
+        {"field": "*", "aggregate": "count", "alias": "rows_read"},
+        {"field": "Order_No", "aggregate": "count_distinct", "alias": "orders"}]}
+    counts = PagedCounts()
+    counts.exclude_blank_order_ids = True
+    counts.refused("scope", q, "rejected")
+    plan = count_plan(q)
+    a, b = plan.arguments(1, 5), plan.arguments(2, 5)
+    def body(args, values, more):
+        value = page(args, values, more, 9)
+        value["structuredContent"]["columns"][0]["name"] = "Order_No"
+        return value
+    _, _, pending = counts.observe("scope", a, body(a,[None,""," ","A","A"],True), "page-1")
+    assert pending
+    counts.commit("scope",pending)
+    _, meta, _ = counts.observe("scope", b, body(b,["A","B","B","C"],False), "page-2")
+    assert meta["business_result"]["rows"] == [{"rows_read":9,"orders":3}]
+    proof = meta["paged_count_receipt"]
+    assert proof["rows_observed"] == 9 and proof["blank_rows_observed"] == 3
+    assert proof["nonblank_rows_observed"] == 6 and proof["snapshot_verified"] is False
+    assert proof["aggregate_failure_call"] == "rejected"
+
+
+def test_explicit_direct_full_order_list_needs_no_fake_aggregate_failure():
+    state = PagedCounts()
+    state.exclude_blank_order_ids = state.explicit_full_order_list = True
+    args = {"dataset":"erp_pur_bill","select":[{"field":"Order_No"}],
+            "order_by":[{"field":"Order_No","direction":"asc"}],"page":1,"rows":4}
+    reply = page(args,["","A","A","B"],False,4)
+    reply["structuredContent"]["columns"][0]["name"]="Order_No"
+    _, meta, _ = state.observe("scope",args,reply,"direct-page")
+    assert meta["business_result"]["rows"] == [{"rows_read":4,"order_no_distinct_count":2}]
+    assert meta["paged_count_receipt"]["blank_rows_observed"]==1
+    assert "aggregate_failure_call" not in meta["paged_count_receipt"]
+    assert meta["paged_count_receipt"]["execution_basis"] == "explicit_complete_list_request"
+    state.reset()
+    assert state.observe("scope",args,reply,"unrelated") is None

@@ -21,7 +21,7 @@ export function BusinessColumns({points, metricColumn}: {points: Point[]; metric
 
 export function BusinessCategoryCounts({data}: {data: GroupCounts}) {
   const titleId = useId();
-  const scope = data.complete ? '本次查询完整结果' : data.page ? `第 ${data.page} 页返回结果` : '本次返回结果';
+  const scope = data.complete ? '本次查询完整结果' : data.noFurtherPages ? '本次查询返回结果' : data.page ? `第 ${data.page} 页返回结果` : '本次返回结果';
   return <figure className="br-count-comparison" aria-labelledby={titleId}>
     <figcaption id={titleId}><strong>各组记录数</strong><span>{scope} · {data.slices.length} 组 · 合计 {displayBusinessCell(data.total)} 条</span></figcaption>
     <div className="br-count-layout">
@@ -31,7 +31,7 @@ export function BusinessCategoryCounts({data}: {data: GroupCounts}) {
       </table>
       <BusinessColumns points={data.slices}/>
     </div>
-    {!data.complete && <p>图表和合计只包含本次返回的分组，全部分组尚未核实。</p>}
+    {!data.complete && <p>{data.noFurtherPages?'图表以本次查询返回的各组为准。':'图表和合计只包含本次返回的分组，全部分组尚未核实。'}</p>}
   </figure>;
 }
 
