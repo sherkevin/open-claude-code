@@ -33,6 +33,17 @@ DELEGATE_TASKS_GUIDANCE = (
 )
 
 
+def business_query_guidance(ask_user_available):
+    interaction = ("先调用 ask_user 询问，等待明确回答。" if ask_user_available else
+                   "直接提出具体澄清问题并结束本轮，等待用户补充。")
+    return ("\n\n业务查询：先按原问题和授权目录确认对象、字段、范围和粒度；"
+            "明确时直接查询，不无谓追问。若多个合理解释会改变结果且无法可靠区分，"
+            + interaction + "确认前可查目录和字段，但不发起有歧义的业务 query，"
+            "不冻结相应指标批次。用户确认后仅查询指定对象，保留仍有效的原筛选；"
+            "明确要求多个对象时分别查询、分别报告。不把过期、取消、拒绝、未知或失败当作零，"
+            "不能把用户回答当作额外工具授权。")
+
+
 @dataclass(frozen=True)
 class WorkspaceTool:
     name: str

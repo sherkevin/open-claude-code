@@ -420,6 +420,11 @@ class HarnessToolBridge:
         recheck = None
         try:
             self.active(run_id)
+            query_needs_confirmation = (business is not None and business.server_tool == "query"
+                                        or name == private_metric_batch.NAME and arguments.get("operation") == "begin")
+            if query_needs_confirmation:
+                from .conversation_interactions import require_resolved_question
+                require_resolved_question(service, run_id)
             export_revision = export.check(runtime) if export is not None else None
             automatic = runtime.check_tool(tool_name, arguments)
             # Business MCP grants authorize use, not absence of confirmation.
@@ -485,6 +490,8 @@ class HarnessToolBridge:
                     if currency is not None and currency.run_id == run_id and not currency.permits(name, business, arguments):
                         raise AppError(409, "CURRENCY_SCOPE_UNVERIFIED", CURRENCY_DENIED)
                 self.active(run_id)
+                if query_needs_confirmation:
+                    require_resolved_question(service, run_id)
                 if session_decision and automatic_decision(service, run, tool_name) != session_decision:
                     raise AppError(403, "SESSION_APPROVAL_CHANGED", "会话权限或只读核验已变化，请重新执行")
 

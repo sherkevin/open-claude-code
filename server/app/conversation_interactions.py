@@ -26,6 +26,20 @@ def _awaiting(service, run_id, user):
     return run
 
 
+def require_resolved_question(service, run_id):
+    """A current-turn unanswered or expired question is not permission to query.
+
+    A later user turn may supply the missing context; the old question must
+    never be treated as an answer, or as a grant of tool permissions.
+    """
+    row = service.db.one(
+        "SELECT id FROM conversation_interactions WHERE run_id=? AND kind='question' AND status!='answered' LIMIT 1",
+        (run_id,),
+    )
+    if row:
+        raise AppError(409, "QUERY_CLARIFICATION_REQUIRED", "本轮仍有未确认的问题，不能继续业务取数；请先明确对象或开启补充说明的新一轮。")
+
+
 async def request_interaction(runtime, run_id, kind, arguments):
     service = runtime.service
     prompt = arguments.get("question" if kind == "question" else "plan")

@@ -549,6 +549,10 @@ class HarnessRuntime(WorkspaceRuntime):
             system_prompt += "\n\n" + WEB_SEARCH_GUIDANCE
         if "web_read" in tool_names:
             system_prompt += "\n\n" + WEB_READ_GUIDANCE + "。"
+        if any(name in tool_names and tool.server_tool == "query"
+               for name, tool in self.bridge.business_tools.items()):
+            from .workspace_tools import business_query_guidance
+            system_prompt += business_query_guidance("ask_user" in tool_names)
         if "delegate_tasks" in tool_names:
             system_prompt += DELEGATE_TASKS_GUIDANCE
         native_state = (settings.harness_native_state_enabled
