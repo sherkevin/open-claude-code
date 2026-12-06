@@ -761,3 +761,47 @@ def test_real_business_clarification_before_query_and_expired_question(mcp_app):
     events = env.service.db.events(rid2, 0)
     assert not any(e["type"] == "tool.dispatched" and e["data"].get("tool_name") == env.canonical("query") for e in events)
     assert any("QUERY_CLARIFICATION_REQUIRED" in json.dumps(e, ensure_ascii=False) or "未确认的问题" in json.dumps(e, ensure_ascii=False) for e in events)
+
+
+def test_host_asks_before_model_can_guess_explicit_receivable_alternatives(mcp_app):
+    """Owner opted-in private Skill, actual question API and real loopback MCP."""
+    env = mcp_app
+    markdown = (Path(__file__).resolve().parents[2] / "examples/huawi-metric-batch/SKILL.md").read_text()
+    skill = env.client.post("/api/v1/skills/import", json={"markdown": markdown, "scope": "private"})
+    assert skill.status_code == 201, skill.text
+    assistant = env.client.post("/api/v1/assistants", json={
+        "name": "Synthetic private receivable fixture", "scope": "private",
+        "skill_ids": [skill.json()["id"]], "connections": [{
+            "connection_id": env.connection["id"], "allowed_tools": ["query", "describe"],
+            "auto_approved_tools": []}]})
+    assert assistant.status_code == 201, assistant.text
+    cid = env.client.post("/api/v1/conversations", json={
+        "assistant_id": assistant.json()["id"], "permission_mode": "manual"}).json()["id"]
+    text = "应收相关单据有多少条？这里的口径可能是客户来款，也可能是其他应收单（发票）。只需要计数。"
+    # Deliberately make the model propose a query immediately. The host must
+    # not even ask the model until the real owner interaction is answered.
+    env.model.actions["应收相关单据有多少条"] = (env.alias("query"), {"dataset": "fin_arm_receive"})
+    rid = send(env.client, cid, text, "host-explicit-ambiguity")["run_id"]
+    route = f"/api/v1/runs/{rid}/interactions"
+    deadline = time.monotonic() + 25
+    while not (interactions := env.client.get(route).json()):
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert not env.model.requests and not env.mcp.calls
+    question, = interactions
+    assert "客户来款" in question["prompt"] and "其他应收单" in question["prompt"]
+    assert env.client.post(f"{route}/{question['id']}", json={"answer": "客户来款"}).status_code == 200
+    pending = approval(env, rid, "query")
+    assert not env.mcp.calls
+    decide(env, pending, "allow")
+    completed(env, rid)
+    assert env.mcp.calls == [{"tool": "query", "arguments": {"dataset": "fin_arm_receive"}}]
+    assert any("宿主已获得本轮用户明确确认" in json.dumps(r, ensure_ascii=False) for r in env.model.requests)
+    before = len(env.model.requests)
+    env.settings.approval_seconds = 2
+    rid2 = send(env.client, cid, text, "host-explicit-ambiguity-unanswered")["run_id"]
+    completed(env, rid2)
+    assert len(env.model.requests) == before
+    assert len(env.mcp.calls) == 1
+    events = env.service.db.events(rid2, 0)
+    assert any(e["type"] == "business.clarification" and e["data"].get("phase") == "unresolved" for e in events)

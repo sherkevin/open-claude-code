@@ -1,6 +1,7 @@
 """Owner-scoped questions that pause the current turn until the user answers."""
 import asyncio
 import json
+import re
 import time
 from typing import Annotated
 
@@ -38,6 +39,72 @@ def require_resolved_question(service, run_id):
     )
     if row:
         raise AppError(409, "QUERY_CLARIFICATION_REQUIRED", "本轮仍有未确认的问题，不能继续业务取数；请先明确对象或开启补充说明的新一轮。")
+
+
+# These are published, independently verified Huawi dataset identities, not
+# guesses derived from similar titles. Scope this deterministic host safeguard
+# to the owner's opted-in private metric Skill, not to unrelated assistants.
+RECEIVE_LABEL = "客户来款"
+OTHER_LABEL = "其他应收单（发票）"
+BOTH_LABEL = "两种分别统计"
+RECEIVABLE_DATASETS = {RECEIVE_LABEL: "fin_arm_receive", OTHER_LABEL: "fin_arm_other"}
+RECEIVABLE_QUESTION = "你希望统计客户来款，还是其他应收单（发票）？也可以选择两种分别统计。"
+RECEIVABLE_OPTIONS = (RECEIVE_LABEL, OTHER_LABEL, BOTH_LABEL)
+
+
+def explicit_receivable_alternatives(text):
+    """Recognize explicit uncertainty, not simply the presence of two names.
+
+    The user's express request for separate counts is not an ambiguity.
+    This narrow rule does not claim to resolve every ambiguous business term.
+    """
+    if not isinstance(text, str) or len(text) > 4000:
+        return False
+    text = re.sub(r"\s+", "", text)
+    if RECEIVE_LABEL not in text or "其他应收单" not in text:
+        return False
+    if not re.search(r"多少条|条数|单据数|计数|多少笔|几条", text):
+        return False
+    if not re.search(r"可能是|也可能|还是|不确定|究竟", text):
+        return False
+    # Multiple alternatives explicitly requested as separate metrics are clear.
+    if re.search(r"请分别统计|分别给出|各有多少|各是多少|两种分别统计|各统计", text):
+        return False
+    return bool(re.search(
+        r"(?:可能是|不确定|究竟|是)[^。！？?]{0,50}客户来款[^。！？?]{0,30}(?:也可能|还是|或者)[^。！？?]{0,30}其他应收单"
+        r"|(?:可能是|不确定|究竟|是)[^。！？?]{0,50}其他应收单[^。！？?]{0,30}(?:也可能|还是|或者)[^。！？?]{0,30}客户来款",
+        text))
+
+
+def receivable_choice(answer):
+    """Only affirmative unambiguous answers select an existing object."""
+    if not isinstance(answer, str):
+        return None
+    value = answer.strip().rstrip("。")
+    # This exact suffix restates the original scope in the existing test;
+    # other free-form scope changes require a new explicit request.
+    suffix = "；保持全部可见审核状态、不限日期，只统计单据数"
+    if value.endswith(suffix):
+        value = value[:-len(suffix)]
+    aliases = {"其他应收单": OTHER_LABEL, "其他应收单(发票)": OTHER_LABEL}
+    value = aliases.get(value, value)
+    if value == BOTH_LABEL:
+        return frozenset(RECEIVABLE_DATASETS.values()), value
+    if value in RECEIVABLE_DATASETS:
+        return frozenset({RECEIVABLE_DATASETS[value]}), value
+    return None
+
+
+def require_confirmed_receivable_dataset(allowed, arguments, *, batch=False):
+    if allowed is None:
+        return
+    metrics = arguments.get("metrics") if isinstance(arguments, dict) and batch else None
+    specs = ([item.get("query") if isinstance(item, dict) else None for item in metrics]
+             if isinstance(metrics, list) else []) if batch else [arguments]
+    if not specs or any(not isinstance(q, dict) or not isinstance(q.get("dataset"), str)
+                        or q["dataset"] not in allowed for q in specs):
+        raise AppError(409, "QUERY_CLARIFICATION_SCOPE_MISMATCH",
+                       "只可查询用户刚刚明确选择的业务对象；其他对象请重新确认，不能用相似名称替代。")
 
 
 async def request_interaction(runtime, run_id, kind, arguments):

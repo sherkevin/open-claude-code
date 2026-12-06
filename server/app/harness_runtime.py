@@ -848,6 +848,8 @@ class HarnessRuntime(WorkspaceRuntime):
                 if task is not None and not task.done():
                     task.cancel()
             await asyncio.gather(*(task for task in (watcher, operation) if task is not None), return_exceptions=True)
+            self.bridge.confirmed_receivable_datasets = None
+            self.bridge.aging_currency = None
             self.current_run = None
 
     async def _execute_goal_round(self, run, message):
@@ -973,11 +975,43 @@ class HarnessRuntime(WorkspaceRuntime):
                                   tools=self.bridge.business_tools.values())
                     if currency_mode or previous_currency else None)
         self.bridge.aging_currency = currency
+        # An explicit unresolved choice must reach the real owner interaction
+        # even when the model would have skipped ask_user. No model call, batch
+        # declaration, or business query precedes this host confirmation.
+        from .conversation_interactions import (
+            explicit_receivable_alternatives, receivable_choice, request_interaction,
+            RECEIVABLE_QUESTION, RECEIVABLE_OPTIONS,
+        )
+        clarification = None
+        if not self.subagent_child_id:
+            self.bridge.confirmed_receivable_datasets = None
+        if (not answer_only and not self.subagent_child_id
+                and self.bridge.metric_batch is not None
+                and explicit_receivable_alternatives(message["text"])):
+            if "ask_user" in self.mounted_tools:
+                await self.emit("business.clarification", {"phase": "awaiting_owner", "rule": "explicit_receivable_alternatives"})
+                answer = await request_interaction(self, run["id"], "question", {
+                    "question": RECEIVABLE_QUESTION, "options": list(RECEIVABLE_OPTIONS),
+                })
+                if answer.get("status") == "answered":
+                    clarification = receivable_choice(answer.get("answer"))
+            if clarification is None:
+                await self.emit("business.clarification", {"phase": "unresolved", "rule": "explicit_receivable_alternatives"})
+                await self.emit("message.delta", {"message_id": run["assistant_message_id"],
+                    "text": RECEIVABLE_QUESTION + " 本次未执行相关查询，请先明确对象。"})
+                return
+            self.bridge.confirmed_receivable_datasets, choice = clarification
+            await self.emit("business.clarification", {"phase": "confirmed", "rule": "explicit_receivable_alternatives",
+                "datasets": sorted(self.bridge.confirmed_receivable_datasets)})
         client = self.client
         selected_ids = {skill["id"] for skill in json.loads(message.get("skills") or "[]")}
         prompt = prompt_with_skills(recovery_prompt(run, message["text"]),
                                    json.loads(run.get("skill_snapshots") or "[]"),
                                    selected_ids=selected_ids)
+        if clarification is not None:
+            prompt += ("\n\n【宿主已获得本轮用户明确确认】统计对象：" + clarification[1]
+                       + "；仅允许对象编码：" + "、".join(sorted(clarification[0]))
+                       + "。保留原问题其他筛选、权限及统计粒度；不要重新猜测、重复取数或替换对象。")
         await offload_write(self.service.db.execute, "UPDATE conversations SET context_usage=NULL WHERE id=?", (self.conversation_id,))
         receipt = await asyncio.to_thread(attachments.dispatch, client, self.session_id, prompt)
         accepted, finish, model_started = False, None, False
@@ -1136,6 +1170,7 @@ class HarnessRuntime(WorkspaceRuntime):
         finally:
             self.bridge.paged_counts.reset()
             self.bridge.aging_currency = None
+            self.bridge.confirmed_receivable_datasets = None
             self.current_run = None
 
     async def _compact_before(self):

@@ -104,6 +104,8 @@ class HarnessToolBridge:
         self.calls = set()
         self.paged_counts = PagedCounts()
         self.aging_currency = None
+        self.confirmed_receivable_datasets = (parent_bridge.confirmed_receivable_datasets
+                                              if parent_bridge is not None else None)
         self.response_guards = {}
         self.handoff_call_events = {}
 
@@ -423,8 +425,10 @@ class HarnessToolBridge:
             query_needs_confirmation = (business is not None and business.server_tool == "query"
                                         or name == private_metric_batch.NAME and arguments.get("operation") == "begin")
             if query_needs_confirmation:
-                from .conversation_interactions import require_resolved_question
+                from .conversation_interactions import require_resolved_question, require_confirmed_receivable_dataset
                 require_resolved_question(service, run_id)
+                require_confirmed_receivable_dataset(self.confirmed_receivable_datasets, arguments,
+                                                     batch=name == private_metric_batch.NAME)
             export_revision = export.check(runtime) if export is not None else None
             automatic = runtime.check_tool(tool_name, arguments)
             # Business MCP grants authorize use, not absence of confirmation.
@@ -492,6 +496,8 @@ class HarnessToolBridge:
                 self.active(run_id)
                 if query_needs_confirmation:
                     require_resolved_question(service, run_id)
+                    require_confirmed_receivable_dataset(self.confirmed_receivable_datasets, arguments,
+                                                         batch=name == private_metric_batch.NAME)
                 if session_decision and automatic_decision(service, run, tool_name) != session_decision:
                     raise AppError(403, "SESSION_APPROVAL_CHANGED", "会话权限或只读核验已变化，请重新执行")
 

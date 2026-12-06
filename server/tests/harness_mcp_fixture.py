@@ -46,8 +46,8 @@ def local_mcp_server():
         return source_payload()
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    def query(dataset: Annotated[str, Field(pattern=r"^assets$")]) -> dict:
-        """Query the synthetic asset dataset."""
+    def query(dataset: Annotated[str, Field(pattern=r"^(assets|fin_arm_receive|fin_arm_other)$")]) -> dict:
+        """Query the synthetic asset or synthetic receivable dataset."""
         called("query", {"dataset": dataset})
         return source_payload()
 
