@@ -254,9 +254,10 @@ class MetricBatch:
                 raise invalid()
             try:
                 signature = declared_query(item["query"])
-            except (ValueError, TypeError, RecursionError):
+                signature_bytes = signature.encode("utf-8")
+            except (ValueError, TypeError, RecursionError, UnicodeError):
                 raise invalid() from None
-            if signature in metrics or label in labels or len(signature.encode()) > 4096:
+            if signature in metrics or label in labels or len(signature_bytes) > 4096:
                 raise invalid()
             labels.add(label)
             metrics[signature] = Metric(label, json.loads(signature))

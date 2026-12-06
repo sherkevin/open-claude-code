@@ -115,13 +115,14 @@ def _frozen(events, canonical_tool, revision, *, settlement_start=None):
         q, label = item.get("query"), item.get("label")
         try:
             signature = declared_query(q)
-        except (AppError, ValueError, TypeError, RecursionError):
+            # Preserve both exact encodings; malformed Unicode, non-finite
+            # values or other non-JSON query values are not recoverable.
+            valid_digests = (query_receipt_digest(q), hashlib.sha256(signature.encode("utf-8")).hexdigest())
+        except (AppError, ValueError, TypeError, RecursionError, UnicodeError):
             return None
-        # Earlier batches hashed the UTF-8 signature. Accept that exact
-        # historical digest or the shared receipt encoding, never a digest
-        # from another query. Every other frozen field still matches exactly.
+        # Neither encoding can authenticate a different query; all frozen
+        # fields and the original approval/provenance must still match.
         digest = metric.get("query_sha256")
-        valid_digests = (query_receipt_digest(q), hashlib.sha256(signature.encode()).hexdigest())
         if (not isinstance(label, str) or not label.strip() or len(label) > 80 or label in labels
                 or signature in signatures or digest not in valid_digests
                 or metric != {"label": label, "status": "not_called", "dataset": q["dataset"],
