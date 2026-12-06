@@ -185,3 +185,31 @@ def test_unicode_filtered_plan_recovery_preserves_exact_legacy_or_current_proof(
     assert "库存数量：0" in answer()
     metric["query_sha256"] = "f" * 64
     assert answer() is None
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), "\ud800"])
+def test_malformed_historical_filter_is_rejected_without_exception(bad_value):
+    events = receipts("r", "c", filtered=True)
+    events[0]["data"]["arguments"]["metrics"][0]["query"]["filters"][0]["value"] = bad_value
+    assert summarize(events, "r", "mcp__cc__query", 1, lambda _: True) is None
+
+@pytest.mark.parametrize("bad_metric", [None, [], "invalid", 1])
+def test_malformed_metric_record_is_rejected_without_exception(bad_metric):
+    events = receipts("r", "c", filtered=True)
+    events[2]["data"]["metric_batch_receipt"]["metrics"][0] = bad_metric
+    assert summarize(events, "r", "mcp__cc__query", 1, lambda _: True) is None
+
+@pytest.mark.parametrize("value", ["合成区域甲", "合成区域😀"])
+def test_new_and_legacy_writer_receipts_match_the_exact_query(value):
+    from app.huawi_aggregate_receipt import query_receipt_digest
+    from app.private_metric_batch import canonical_query
+    events = receipts("r", "c", filtered=True, filter_value=value)
+    query = events[0]["data"]["arguments"]["metrics"][0]["query"]
+    metric = events[2]["data"]["metric_batch_receipt"]["metrics"][0]
+    new = query_receipt_digest(query)
+    old = hashlib.sha256(canonical_query(query).encode("utf-8")).hexdigest()
+    assert old != new
+    for digest in (old, new):
+        metric["query_sha256"] = digest
+        assert "库存数量：0" in summarize(events, "r", "mcp__cc__query", 1, lambda _: True)
+    query["filters"][0]["value"] = value + "-different"
+    assert summarize(events, "r", "mcp__cc__query", 1, lambda _: True) is None
